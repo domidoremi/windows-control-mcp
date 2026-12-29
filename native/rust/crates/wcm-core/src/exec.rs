@@ -218,7 +218,10 @@ pub(crate) fn run_validated_command(args: ValidatedExecArgs) -> Result<JsonObjec
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);
     }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // The MCP host owns stdin; exec.run accepts argv only.
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| ProcessError {
         code: "provider_unavailable",
@@ -314,6 +317,44 @@ mod tests {
             capture(std::io::ErrorKind::Other),
             (b"prefix".to_vec(), true)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_argv_command_preserves_host_stdin() {
+        use std::io::Write;
+
+        const HOST: &str = "WCM_TEST_EXEC_STDIN_HOST";
+        const NEXT_LINE: &str = "next-request\n";
+        if std::env::var_os(HOST).is_some() {
+            let mut args = JsonObject::new();
+            args.insert("argv".to_string(), json!(["findstr", "next-request"]));
+            args.insert("timeoutMs".to_string(), json!(2000));
+            let result = run_argv_command(&args).unwrap();
+            assert_eq!(result["timedOut"], false);
+            assert_eq!(result["stdout"], "");
+
+            let mut next = String::new();
+            std::io::stdin().read_line(&mut next).unwrap();
+            assert_eq!(next, NEXT_LINE);
+            return;
+        }
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("exec::tests::run_argv_command_preserves_host_stdin")
+            .env(HOST, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(NEXT_LINE.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "stdout={stdout}\nstderr={stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
     }
 
     #[cfg(windows)]

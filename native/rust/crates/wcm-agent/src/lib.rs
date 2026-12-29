@@ -4,7 +4,7 @@ pub mod process;
 pub mod server;
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -30,15 +30,28 @@ pub fn session_file_path(env: &RuntimeEnv) -> PathBuf {
 }
 
 pub fn read_session(env: &RuntimeEnv) -> Option<AgentSession> {
-    let text = fs::read_to_string(session_file_path(env)).ok()?;
-    serde_json::from_str(&text).ok()
+    read_session_result(env).ok().flatten()
+}
+
+fn read_session_result(env: &RuntimeEnv) -> io::Result<Option<AgentSession>> {
+    let text = match fs::read_to_string(session_file_path(env)) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(io::Error::new(
+                err.kind(),
+                "agent session state could not be read",
+            ));
+        }
+    };
+    serde_json::from_str(&text).map(Some).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "agent session state is invalid")
+    })
 }
 
 fn running_session(env: &RuntimeEnv) -> io::Result<Option<AgentSession>> {
-    if let Some(session) = read_session(env) && process::session_running(&session)? {
-        return Ok(Some(session));
-    }
-    Ok(None)
+    let (running, session) = status_result(env)?;
+    Ok(session.filter(|_| running))
 }
 
 fn lock_session(env: &RuntimeEnv) -> io::Result<fs::File> {
@@ -63,7 +76,22 @@ pub fn claim_session(env: &RuntimeEnv, session: &AgentSession) -> io::Result<fs:
     if running_session(env)?.is_some() {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "agent already running"));
     }
-    fs::write(session_file_path(env), serde_json::to_string_pretty(session)?)?;
+    // Startup and status read without taking the server's lifetime lock.
+    // Publish a complete record so readers never see a truncated JSON file.
+    let path = session_file_path(env);
+    let pending = path.with_extension(format!("{}.tmp", trace_id()));
+    let data = serde_json::to_vec_pretty(session)?;
+    let mut file = fs::File::create_new(&pending)?;
+    let written = file.write_all(&data);
+    drop(file);
+    if let Err(err) = written.and_then(|()| fs::rename(&pending, &path)) {
+        if let Err(cleanup) = fs::remove_file(&pending)
+            && cleanup.kind() != io::ErrorKind::NotFound
+        {
+            return Err(io::Error::new(err.kind(), format!("{err}; remove pending session: {cleanup}")));
+        }
+        return Err(err);
+    }
     Ok(owner)
 }
 
@@ -75,7 +103,7 @@ fn remove_session(env: &RuntimeEnv, expected: &AgentSession) -> io::Result<bool>
     // Only called after exit. Do not let a replacement publish between the
     // identity check and removal of the previous session.
     let _owner = lock_session(env)?;
-    if read_session(env).as_ref() != Some(expected) {
+    if read_session_result(env)?.as_ref() != Some(expected) {
         return Ok(false);
     }
     fs::remove_file(session_file_path(env))?;
@@ -83,21 +111,43 @@ fn remove_session(env: &RuntimeEnv, expected: &AgentSession) -> io::Result<bool>
 }
 
 pub fn status(env: &RuntimeEnv) -> (bool, Option<AgentSession>) {
-    let session = read_session(env);
-    let running = session.as_ref().is_some_and(|s| process::session_running(s).unwrap_or(false));
-    (running, session)
+    status_result(env).unwrap_or((false, None))
+}
+
+pub fn status_result(env: &RuntimeEnv) -> io::Result<(bool, Option<AgentSession>)> {
+    let session = read_session_result(env)?;
+    let running = match &session {
+        Some(session) => process::session_running(session)?,
+        None => false,
+    };
+    Ok((running, session))
 }
 
 pub fn stop(env: &RuntimeEnv) -> bool {
+    stop_result(env).unwrap_or(false)
+}
+
+pub fn stop_result(env: &RuntimeEnv) -> io::Result<bool> {
     stop_with(env, process::stop_session)
 }
 
-fn stop_with(env: &RuntimeEnv, stop_process: impl FnOnce(&AgentSession) -> io::Result<()>) -> bool {
-    let Some(session) = read_session(env) else {
-        return false;
+fn stop_with(
+    env: &RuntimeEnv,
+    stop_process: impl FnOnce(&AgentSession) -> io::Result<()>,
+) -> io::Result<bool> {
+    let Some(session) = read_session_result(env)? else {
+        return Ok(false);
     };
     // Keep the record for a retry on failure, and leave a replacement session alone.
-    stop_process(&session).is_ok() && matches!(remove_session(env, &session), Ok(true))
+    stop_process(&session)?;
+    match remove_session(env, &session) {
+        Ok(true) => Ok(true),
+        Ok(false) => Err(io::Error::other("agent exited but the session changed; check status")),
+        Err(err) => Err(io::Error::new(
+            err.kind(),
+            format!("agent exited but session cleanup failed: {err}"),
+        )),
+    }
 }
 
 pub fn start_background(env: &RuntimeEnv, port: u16) -> std::io::Result<AgentSession> {
@@ -142,7 +192,11 @@ fn wait_for_startup(
         }
         // Only the child writes the session, after binding its listener. A TCP
         // connection alone could succeed against an unrelated process.
-        if let Some(session) = read_session(env).filter(matches_child)
+        let observed = match read_session_result(env) {
+            Ok(session) => session,
+            Err(err) => break err,
+        };
+        if let Some(session) = observed.filter(matches_child)
             && session.host == DEFAULT_AGENT_HOST
             && session.port != 0
             && (port == 0 || session.port == port)
@@ -158,7 +212,7 @@ fn wait_for_startup(
     if let Err(err) = reap_failed_start(child) {
         return Err(io::Error::new(failure.kind(), format!("{failure}; startup cleanup: {err}")));
     }
-    if let Some(failed) = read_session(env).filter(matches_child) {
+    if let Some(failed) = read_session_result(env)?.filter(matches_child) {
         remove_session(env, &failed).map_err(|err| {
             io::Error::new(failure.kind(), format!("{failure}; remove failed session: {err}"))
         })?;
@@ -194,7 +248,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn startup_timeout_reaps_child_without_removing_a_different_session() {
+    fn failed_start_reaps_child_and_preserves_unrelated_or_invalid_state() {
         const CHILD: &str = "WCM_TEST_DELAYED_AGENT_START";
         if std::env::var_os(CHILD).is_some() {
             thread::sleep(Duration::from_secs(30));
@@ -204,12 +258,13 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let mut env = RuntimeEnv::new();
         env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::startup_timeout_reaps_child_without_removing_a_different_session"])
+        let spawn = || Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::failed_start_reaps_child_and_preserves_unrelated_or_invalid_state"])
             .env(CHILD, "1")
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
+        let mut child = spawn();
         let other = AgentSession {
             pid: child.id(),
             host: DEFAULT_AGENT_HOST.into(),
@@ -220,10 +275,22 @@ mod tests {
         write_session(&env, &other).unwrap();
         let result = wait_for_startup(&env, &mut child, "current", DEFAULT_AGENT_PORT, Duration::ZERO);
         let saved = read_session(&env);
-        fs::remove_dir_all(dir).unwrap();
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(child.try_wait().unwrap().is_some());
         assert!(saved.is_some_and(|s| s.token == other.token));
+
+        let mut child = spawn();
+        fs::write(session_file_path(&env), b"invalid").unwrap();
+        let result = wait_for_startup(&env, &mut child, "current", DEFAULT_AGENT_PORT, Duration::ZERO);
+        let reaped = child.try_wait().unwrap().is_some();
+        if !reaped {
+            reap_failed_start(&mut child).unwrap();
+        }
+        let retained = fs::read(session_file_path(&env)).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(reaped);
+        assert_eq!(retained, b"invalid");
     }
 
     #[test]
@@ -263,13 +330,13 @@ mod tests {
         replacement.token = "next-agent".into();
         let err = write_session(&env, &replacement).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
-        assert!(!stop_with(&env, |_| Ok(())));
+        assert_eq!(stop_with(&env, |_| Ok(())).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert!(read_session(&env).as_ref() == Some(&session));
         drop(owner);
         let next = claim_session(&env, &replacement).unwrap();
         assert!(read_session(&env).as_ref() == Some(&replacement));
         drop(next);
-        assert!(stop_with(&env, |_| Ok(())));
+        assert!(stop_with(&env, |_| Ok(())).unwrap());
         fs::remove_dir_all(wcm_core::audit::runtime_dir(&env)).unwrap();
     }
 
@@ -290,10 +357,10 @@ mod tests {
         let path = session_file_path(&env);
         let original = fs::read(&path).unwrap();
         for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::TimedOut] {
-            assert!(!stop_with(&env, |_| Err(kind.into())));
+            assert_eq!(stop_with(&env, |_| Err(kind.into())).unwrap_err().kind(), kind);
             assert_eq!(fs::read(&path).unwrap(), original);
         }
-        assert!(stop_with(&env, |_| Ok(())));
+        assert!(stop_with(&env, |_| Ok(())).unwrap());
         assert!(!path.exists());
         assert!(!stop(&env));
         fs::remove_file(path.with_extension("lock")).unwrap();
@@ -304,7 +371,8 @@ mod tests {
     fn stop_preserves_session_replaced_during_exit_wait() {
         let (env, mut replacement) = stop_fixture();
         replacement.token = "next-agent".into();
-        assert!(!stop_with(&env, |_| write_session(&env, &replacement)));
+        let err = stop_with(&env, |_| write_session(&env, &replacement)).unwrap_err();
+        assert!(err.to_string().contains("session changed"));
         assert!(read_session(&env).as_ref() == Some(&replacement));
         fs::remove_dir_all(wcm_core::audit::runtime_dir(&env)).unwrap();
     }
@@ -322,6 +390,28 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn blocked_session_replace_preserves_previous_record_and_removes_pending_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let (env, session) = stop_fixture();
+        let dir = wcm_core::audit::runtime_dir(&env);
+        let reader = fs::OpenOptions::new().read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .open(session_file_path(&env)).unwrap();
+        let replacement = AgentSession { token: "next-agent".into(), ..session.clone() };
+        let result = write_session(&env, &replacement);
+        drop(reader);
+        let saved = read_session(&env);
+        let entries = fs::read_dir(&dir).unwrap().count();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(result.is_err());
+        assert!(saved.as_ref() == Some(&session));
+        assert_eq!(entries, 2); // Session and lifetime lock only.
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn stop_reports_session_removal_failure_and_allows_retry() {
         use std::os::windows::fs::OpenOptionsExt;
         use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
@@ -330,9 +420,9 @@ mod tests {
         let path = session_file_path(&env);
         let reader = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0)
             .open(&path).unwrap();
-        assert!(!stop_with(&env, |_| Ok(())));
+        assert!(stop_with(&env, |_| Ok(())).is_err());
         drop(reader);
-        assert!(stop_with(&env, |_| Ok(())));
+        assert!(stop_with(&env, |_| Ok(())).unwrap());
         fs::remove_file(path.with_extension("lock")).unwrap();
         fs::remove_dir(path.parent().unwrap()).unwrap();
     }

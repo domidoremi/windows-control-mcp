@@ -588,12 +588,35 @@ mod tests {
 
     #[test]
     fn enforces_concurrency_limit_with_503_and_recovers() {
-        let (addr, shutdown, handle) = start_test_server("tok-503", 1);
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let srv = AgentServer::bind("127.0.0.1", 0, runtime, "tok-503".to_string())
+            .unwrap()
+            .with_max_concurrent_connections(1);
+        let active_connections = Arc::clone(&srv.active_connections);
+        let addr = srv.local_addr();
+        let shutdown = srv.shutdown_handle();
+        let handle = thread::spawn(move || {
+            let _ = srv.serve();
+        });
+        let wait_for_active_connections = |expected: usize| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let observed = active_connections.load(Ordering::Acquire);
+                if observed == expected {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "expected {expected} active connections, observed {observed}"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
 
         // Hold the single allowed slot open with an incomplete request.
         let mut held = TcpStream::connect(addr).unwrap();
         held.write_all(b"GET /health HTTP/1.1\r\n").unwrap();
-        thread::sleep(Duration::from_millis(60));
+        wait_for_active_connections(1);
 
         let (code, body) = send_raw(addr, b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         assert_eq!(code, 503);
@@ -601,7 +624,7 @@ mod tests {
 
         // Release the held connection and verify the server accepts again.
         drop(held);
-        thread::sleep(Duration::from_millis(60));
+        wait_for_active_connections(0);
         let (code, body) = send_raw(addr, b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         assert_eq!(code, 200);
         assert_eq!(body["ok"], json!(true));

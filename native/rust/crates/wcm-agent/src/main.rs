@@ -71,6 +71,13 @@ fn parse_command(mut args: impl Iterator<Item = String>) -> Result<Command, &'st
     }
 }
 
+fn report_failure<T>(result: std::io::Result<T>) -> T {
+    result.unwrap_or_else(|err| {
+        eprintln!("{}", json!({ "ok": false, "error": err.to_string() }));
+        std::process::exit(1);
+    })
+}
+
 fn main() {
     let cmd = parse_command(std::env::args().skip(1)).unwrap_or_else(|message| {
         eprintln!("windows-control-agent: {message}");
@@ -111,22 +118,19 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Command::Start { port } => match start(&env, port) {
-            Ok(session) => println!("{}", json!({ "ok": true, "session": session })),
-            Err(err) => {
-                eprintln!("{}", json!({ "ok": false, "error": err.to_string() }));
-                std::process::exit(1);
-            }
-        },
+        Command::Start { port } => {
+            let session = report_failure(start(&env, port));
+            println!("{}", json!({ "ok": true, "session": session }));
+        }
         Command::Status => {
-            let (running, session) = wcm_agent::status(&env);
+            let (running, session) = report_failure(wcm_agent::status_result(&env));
             println!(
                 "{}",
                 json!({ "ok": true, "running": running, "session": session })
             );
         }
         Command::Stop => {
-            let stopped = wcm_agent::stop(&env);
+            let stopped = report_failure(wcm_agent::stop_result(&env));
             println!("{}", json!({ "ok": true, "stopped": stopped }));
         }
     }

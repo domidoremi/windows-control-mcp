@@ -261,12 +261,11 @@ impl Runtime {
             return rejected;
         }
 
+        let guard = parsed_guard.as_ref().map(|(bounds, _)| bounds);
         let mut result = match kind {
             "uia" => {
                 match find_uia(&query, timeout_ms).and_then(prepare_uia_target) {
                     Ok((payload, target_id, target)) => {
-                        self.set_target(target_id.clone(), target.clone());
-
                         let mut data = JsonObject::new();
                         data.insert("targetId".to_string(), json!(target_id));
                         data.insert("kind".to_string(), json!("uia"));
@@ -293,7 +292,7 @@ impl Runtime {
                                 ev.insert(key.to_string(), value.clone());
                             }
                         }
-                        success(tool, started_at, data, ev)
+                        self.finish_dynamic_resolution(tool, started_at, guard, data, ev)
                     }
                     Err(err) => self.windows_provider_failure(
                         tool,
@@ -304,11 +303,11 @@ impl Runtime {
                 }
             }
             "dom" => {
-                self.resolve_dom_target(tool, started_at, &query)
+                self.resolve_dom_target(tool, started_at, &query, guard)
             }
             "text" | "ocr" => {
                 match ocr::ocr_find_in_window(&query) {
-                    Ok(payload) => self.visual_resolve_success(tool, started_at, "ocr", payload),
+                    Ok(payload) => self.visual_resolve_success(tool, started_at, "ocr", payload, guard),
                     Err(err) => self.windows_provider_failure(
                         tool,
                         started_at,
@@ -319,7 +318,7 @@ impl Runtime {
             }
             "image" => {
                 match vision::image_find_in_window(&query) {
-                    Ok(payload) => self.visual_resolve_success(tool, started_at, "image", payload),
+                    Ok(payload) => self.visual_resolve_success(tool, started_at, "image", payload, guard),
                     Err(err) => {
                         let next_action = if err.payload.get("degradedReason").and_then(Value::as_str) == Some("image_match_budget_exceeded") {
                             vision::IMAGE_MATCH_BUDGET_NEXT_ACTION
@@ -442,12 +441,11 @@ impl Runtime {
 
     fn visual_resolve_success(
         &self, tool: &ToolDefinition, started_at: i64, kind: &str, mut payload: JsonObject,
+        guard: Option<&crate::plan::ValidatedBounds>,
     ) -> JsonObject {
         let target = payload.remove("target").unwrap_or(Value::Null);
-        let Some((object, target_id)) = target.as_object().and_then(|object| {
-            let id = object.get("targetId")?.as_str()?;
-            (!id.trim().is_empty()).then_some((object, id))
-        }) else {
+        let Some(target_id) = target.get("targetId").and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty()) else {
             payload.insert("ok".to_string(), json!(false));
             payload.insert("degradedReason".to_string(), json!("visual_target_id_missing"));
             return self.windows_provider_failure(
@@ -456,8 +454,6 @@ impl Runtime {
                 "Resolve the visual target again before requesting an action.",
             );
         };
-        self.set_target(target_id, object.clone());
-
         let mut data = JsonObject::new();
         data.insert("targetId".to_string(), json!(target_id));
         data.insert("kind".to_string(), json!(kind));
@@ -478,6 +474,56 @@ impl Runtime {
                     destination.insert(key.to_string(), value.clone());
                 }
             }
+        }
+        self.finish_dynamic_resolution(tool, started_at, guard, data, evidence)
+    }
+
+    pub(super) fn finish_dynamic_resolution(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        guard: Option<&crate::plan::ValidatedBounds>,
+        mut data: JsonObject,
+        mut evidence: JsonObject,
+    ) -> JsonObject {
+        // Validate the provider's observed rectangle before publishing or replacing a target.
+        let target = data.get("target").and_then(Value::as_object);
+        if let Some(guard) = guard {
+            let within = target.and_then(|target| target.get("bounds"))
+                .and_then(|value| crate::plan::parse_validated_bounds(value, "target.bounds", true).ok())
+                .map(|(bounds, _)| bounds.within(guard));
+            evidence.insert("guardBoundsChecked".into(), json!(within.is_some()));
+            evidence.insert("withinGuardBounds".into(), json!(within));
+            if within != Some(true) {
+                let (reason, message) = if within.is_some() {
+                    ("resolved_bounds_outside_guard_bounds", "The resolved target extends outside guardBounds.")
+                } else {
+                    ("resolved_bounds_unavailable", "The resolved target has no usable positive-area bounds.")
+                };
+                if let Some(previous) = evidence.insert("degradedReason".into(), json!(reason))
+                    && previous.is_string()
+                {
+                    evidence.insert("captureDegradedReason".into(), previous);
+                }
+                evidence.insert("resolverAttempted".into(), json!(true));
+                for key in ["targetResolved", "targetStored", "dispatched", "verified"] {
+                    evidence.insert(key.into(), json!(false));
+                }
+                return failure(
+                    tool, started_at, "target_not_found", message,
+                    "Check the match and guardBounds in the target coordinate space. No target was stored or action dispatched.",
+                    evidence, true,
+                );
+            }
+        }
+        if let Some(target) = target
+            && let Some(id) = target.get("targetId").and_then(Value::as_str).filter(|id| !id.is_empty())
+        {
+            self.set_target(id, target.clone());
+        }
+        if guard.is_some() {
+            data.insert("guardBoundsChecked".into(), json!(true));
+            data.insert("withinGuardBounds".into(), json!(true));
         }
         success(tool, started_at, data, evidence)
     }
@@ -2728,7 +2774,7 @@ mod tests {
                 payload["score"] = json!(0.97);
             }
             let result = runtime.visual_resolve_success(
-                &tool, crate::result::now_ms(), kind, payload.as_object().unwrap().clone(),
+                &tool, crate::result::now_ms(), kind, payload.as_object().unwrap().clone(), None,
             );
             assert_eq!(result["data"]["target"], payload["target"]);
             for view in [&result["data"], &result["evidence"]] {
@@ -2742,6 +2788,34 @@ mod tests {
     }
 
     #[test]
+    fn visual_guard_checks_screen_not_frame_bounds_and_keeps_capture_evidence() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("target.resolve").unwrap();
+        let frame = json!({"left":1,"top":1,"width":2,"height":2});
+        let guard = crate::plan::parse_validated_bounds(&frame, "guardBounds", false).unwrap().0;
+        for kind in ["ocr", "image"] {
+            let payload = json!({
+                "target":{"targetId":kind,"frameBounds":frame,"bounds":{"left":1,"top":2,"width":2,"height":2}},
+                "captureAttempted":true,"captureProduced":true,"minimizedWakeApplied":true,
+                "captureRoute":"printwindow","degradedReason":"wgc_capture_failed"
+            });
+            let result = runtime.visual_resolve_success(
+                &tool, crate::result::now_ms(), kind, payload.as_object().unwrap().clone(), Some(&guard),
+            );
+            assert_eq!(result["ok"], false);
+            let ev = &result["evidence"];
+            assert_eq!(ev["guardBoundsChecked"], true);
+            assert_eq!(ev["withinGuardBounds"], false);
+            assert_eq!(ev["minimizedWakeApplied"], true);
+            assert_eq!(ev["captureProduced"], true);
+            assert_eq!(ev["captureDegradedReason"], "wgc_capture_failed");
+            assert_eq!(ev["dispatched"], false);
+            assert_eq!(ev["verified"], false);
+            assert!(runtime.get_target(kind).is_none());
+        }
+    }
+
+    #[test]
     fn visual_resolution_does_not_cache_an_incomplete_target() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let tool = crate::catalog::tool_by_name("target.resolve").unwrap();
@@ -2749,11 +2823,57 @@ mod tests {
             &tool, crate::result::now_ms(), "ocr",
             json!({"target": {"targetId": " "}, "route": "winrt-ocr", "dispatched": false})
                 .as_object().unwrap().clone(),
+            None,
         );
         assert_eq!(result["ok"], false);
         assert_eq!(result["evidence"]["degradedReason"], "visual_target_id_missing");
         assert_eq!(result["evidence"]["dispatched"], false);
         assert!(runtime.state.read().unwrap().targets.is_empty());
+    }
+
+    #[test]
+    fn uia_guard_requires_a_measurable_match_and_accepts_exact_edges() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("target.resolve").unwrap();
+        let guard = json!({"left":-30,"top":4,"width":10,"height":20});
+        let args = json!({"kind":"uia", "query":{"name":"fixture"}, "guardBounds":guard});
+        let resolve = |target: Value| runtime.target_resolve_with_uia_provider(
+            &tool, crate::result::now_ms(), args.as_object().unwrap(), |_, _| {
+                Ok(json!({"route":"uia", "target":target, "visitedNodes":3,
+                    "observationCompleted":true, "observationStatus":"found"})
+                    .as_object().unwrap().clone())
+            },
+        );
+        for target in [
+            json!({"targetId":"fixture"}),
+            json!({"targetId":"fixture", "bounds":{"left":-30,"top":4,"width":10,"height":0}}),
+            json!({"targetId":"fixture", "bounds":{"left":-30,"top":4,"width":"10","height":20}}),
+        ] {
+            let rejected = resolve(target);
+            assert_eq!(rejected["ok"], false);
+            let ev = &rejected["evidence"];
+            assert_eq!(ev["degradedReason"], "resolved_bounds_unavailable");
+            assert_eq!(ev["guardBoundsChecked"], false);
+            assert_eq!(ev.get("withinGuardBounds"), Some(&Value::Null));
+            assert_eq!(ev["resolverAttempted"], true);
+            assert_eq!(ev["visitedNodes"], 3);
+            assert_eq!(ev["timeoutScope"], "uia_search");
+            assert_eq!(ev["targetStored"], false);
+            assert!(runtime.get_target("fixture").is_none());
+        }
+        let accepted = resolve(json!({"targetId":"fixture", "bounds":guard}));
+        assert_eq!(accepted["ok"], true);
+        for section in [&accepted["data"], &accepted["evidence"]] {
+            assert_eq!(section["guardBoundsChecked"], true);
+            assert_eq!(section["withinGuardBounds"], true);
+        }
+        assert_eq!(runtime.get_target("fixture").unwrap()["bounds"], guard);
+        let rejected = resolve(json!({"targetId":"fixture",
+            "bounds":{"left":-30,"top":4,"width":11,"height":20}}));
+        assert_eq!(rejected["ok"], false);
+        assert_eq!(rejected["evidence"]["degradedReason"], "resolved_bounds_outside_guard_bounds");
+        assert_eq!(rejected["evidence"]["targetStored"], false);
+        assert_eq!(runtime.get_target("fixture").unwrap()["bounds"], guard);
     }
 
     #[test]

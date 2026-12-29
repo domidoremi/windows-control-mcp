@@ -3089,7 +3089,8 @@ fn attach_observation_receipts<'a>(payload: &mut JsonObject, events: impl Iterat
             "active_window_changed" | "active_window_observed" | "active_window_unavailable"
             | "window_opened" | "window_observed" | "window_closed" | "window_title_changed"
             | "window_minimized_changed" | "window_bounds_changed" | "window_bounds_observed"
-            | "window_bounds_unavailable" | "window_observation_discarded" => &mut windows,
+            | "window_bounds_unavailable" | "window_observation_discarded"
+            | "window_observation_unavailable" => &mut windows,
             _ => continue,
         };
         receipts.insert(seq.to_string(), Value::Object(event.clone()));
@@ -3563,16 +3564,23 @@ pub(crate) fn diff_window_summaries(
     }
 
     for (hash, prev_w) in &prev_map {
-        if curr_complete && !curr_map.contains_key(hash) {
-            let mut ev = JsonObject::new();
+        if curr_map.contains_key(hash) {
+            continue;
+        }
+        let mut ev = JsonObject::new();
+        ev.insert("timestampMs".to_string(), json!(now));
+        ev.insert("windowHandleHash".to_string(), json!(hash));
+        if curr_complete {
             ev.insert("type".to_string(), json!("window_closed"));
-            ev.insert("timestampMs".to_string(), json!(now));
-            ev.insert("windowHandleHash".to_string(), json!(hash));
             if let Some(t) = prev_w.get("title") {
                 ev.insert("title".to_string(), t.clone());
             }
-            events.push(ev);
+        } else {
+            // The next refresh replaces the baseline; preserve this gap for later page reads.
+            ev.insert("type".to_string(), json!("window_observation_unavailable"));
+            ev.insert("windowSummaryComplete".to_string(), json!(false));
         }
+        events.push(ev);
     }
 
     for event in &mut events {
@@ -5241,6 +5249,7 @@ mod tests {
         let types: HashSet<&str> = events.iter()
             .filter_map(|event| event.get("type").and_then(Value::as_str)).collect();
         assert!(types.contains("window_observed"));
+        assert!(types.contains("window_observation_unavailable"));
         assert!(types.contains("active_window_unavailable"));
         assert!(!types.contains("window_opened"));
         assert!(!types.contains("window_closed"));
@@ -5249,6 +5258,53 @@ mod tests {
         let recovered = diff_window_summaries(&curr, &curr, false, true, None, Some("new"), 2);
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0]["type"], json!("active_window_observed"));
+    }
+
+    #[test]
+    fn incomplete_refresh_reports_missing_windows_once_even_after_recovery() {
+        let mut observed = session();
+        observed.window_summary = vec![win("a", "Old A", false, 10), win("b", "Old B", false, 20)];
+        observed.window_summary_complete = true;
+        let start = Instant::now();
+        for (offset, windows, complete) in [
+            (1, vec![], false),
+            (2, vec![], false),
+            (3, vec![win("b", "Returned", false, 20)], true),
+        ] {
+            let (events, applied) = refresh_window_summary(
+                &mut observed, WindowSummary { windows, complete }, None,
+                offset as i64, start + Duration::from_millis(offset),
+            );
+            assert!(applied);
+            observed.push_events(events, None);
+        }
+        assert_eq!(observed.cursor, 3);
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        runtime.store_session(observed).unwrap();
+        for (cursor, hash, kind) in [
+            (0, "a", "window_observation_unavailable"),
+            (1, "b", "window_observation_unavailable"),
+            (2, "b", "window_observed"),
+        ] {
+            let page = runtime.run_tool("observe.events", &json!({
+                "sessionId":"test", "cursor":cursor, "limit":1
+            }));
+            assert_eq!(page["data"]["nextCursor"], cursor + 1);
+            assert_eq!(page["data"]["windowSummaryComplete"], true);
+            assert_eq!(page["data"]["events"][0]["type"], kind);
+            let summary = crate::result::apply_evidence_level(page, None, None);
+            let receipts = summary["evidence"]["windowReceipts"].as_object().unwrap();
+            assert_eq!(receipts.len(), 1);
+            let receipt = &receipts[&cursor.to_string()];
+            assert_eq!(receipt["type"], kind);
+            assert_eq!(receipt["windowHandleHash"], hash);
+            assert_eq!(receipt["verified"], false);
+            if cursor < 2 {
+                assert_eq!(receipt["timestampMs"], 1);
+                assert_eq!(receipt["windowSummaryComplete"], false);
+                assert!(receipt.get("title").is_none());
+            }
+        }
     }
 
     #[test]

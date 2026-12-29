@@ -1819,7 +1819,9 @@ mod tests {
     #[test]
     fn stdio_workflow_failure_preserves_step_receipts_in_standard_and_summary() {
         let audit_dir = WorkflowAuditDir::new();
-        let runtime = Runtime::new(audit_dir.runtime_env());
+        let mut env = audit_dir.runtime_env();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".into(), "1".into());
+        let runtime = Runtime::new(env);
         assert!(runtime.list_mcp_tools().iter().any(|tool| tool.name == "workflow.run"));
         let server = Server::new(&runtime);
         let resolve_tool = wcm_core::tool_by_name("target.resolve").unwrap();
@@ -1874,6 +1876,20 @@ mod tests {
             let evidence = &result["evidence"];
             assert_eq!(evidence["failedStepIndex"], json!(1));
             assert_eq!(evidence["failedStep"], json!("target.resolve"));
+            assert_eq!(evidence["auditRecorded"], true);
+            let audit_id = evidence["auditId"].as_str().unwrap();
+            assert!(!audit_id.is_empty());
+            let query = runtime.run_tool("audit.query", &json!({
+                "auditId":audit_id, "action":"workflow.run", "outcome":"failure", "includeSummary":true
+            }));
+            assert_eq!(query["data"]["count"], 1);
+            let record = &query["data"]["records"][0];
+            assert_eq!(record["planId"], evidence["planId"]);
+            assert_eq!(record["summary"]["failedStepIndex"], 1);
+            assert_eq!(record["summary"]["failedStep"], "target.resolve");
+            if offset > 0 {
+                assert_ne!(responses[0]["result"]["structuredContent"]["evidence"]["auditId"], audit_id);
+            }
             assert_eq!(evidence["stepsRun"], json!(2));
             assert_eq!(evidence["verified"], json!(false));
             for key in [
@@ -1920,6 +1936,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn workflow_audit_write_failure_does_not_change_execution_or_replay() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let log = audit_dir.path.join("audit.jsonl");
+        std::fs::create_dir(&log).unwrap();
+        let args = json!({"steps":[{"tool":"health"}], "idempotencyKey":"health-once"});
+        let executed = runtime.run_tool("workflow.run", &args);
+        let failed = runtime.run_tool("workflow.run", &json!({
+            "steps":[{"tool":"target.resolve", "arguments":{"kind":"invalid"}}]
+        }));
+        std::fs::remove_dir(&log).unwrap();
+        let replay = runtime.run_tool("workflow.run", &args);
+
+        assert_eq!(executed["ok"], true);
+        assert_eq!(executed["data"]["auditId"], "");
+        assert_eq!(executed["evidence"]["auditRecorded"], false);
+        assert_eq!(failed["error"]["code"], "validation_failed");
+        assert_eq!(failed["evidence"]["failedStepIndex"], 0);
+        assert_eq!(failed["evidence"]["auditRecorded"], false);
+        assert!(failed["evidence"].get("auditId").is_none());
+        assert_eq!(replay["data"]["replayed"], true);
+        assert_eq!(replay["evidence"]["stepsRun"], 0);
+        assert_eq!(replay["evidence"]["sourceAuditId"], "");
+        assert!(!log.exists());
+    }
+
     fn workflow_audit_summary(runtime: &Runtime, plan_id: &Value) -> Value {
         let mut query = json!({"action": "workflow.run", "planId": plan_id});
         let default = runtime.run_tool("audit.query", &query);
@@ -1929,6 +1972,45 @@ mod tests {
         let audit = runtime.run_tool("audit.query", &query);
         assert_eq!(audit["data"]["count"], 1);
         audit["data"]["records"][0]["summary"].clone()
+    }
+
+    #[test]
+    fn stdio_observe_start_request_key_reuses_only_the_live_session() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let request = |id| json!({
+            "jsonrpc":"2.0", "id":id, "method":"tools/call",
+            "params":{"name":"observe.start", "arguments":{
+                "requestKey":"stdio-observe-start", "includeWindowSummary":false,
+                "ttlMs":60000, "evidenceLevel":"standard"
+            }}
+        });
+        let mut output = Vec::new();
+        server.serve(Cursor::new(format!("{}\n{}\n", request(1), request(2))), &mut output).unwrap();
+        let responses: Vec<Value> = String::from_utf8(output).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(responses.len(), 2);
+        let first = &responses[0]["result"]["structuredContent"];
+        let reused = &responses[1]["result"]["structuredContent"];
+        assert_eq!(first["ok"], true);
+        assert_eq!(reused["ok"], true);
+        let session_id = first["data"]["sessionId"].as_str().unwrap();
+        assert!(!session_id.is_empty());
+        assert_eq!(reused["data"]["sessionId"], session_id);
+        assert_eq!(reused["data"]["expiresAt"], first["data"]["expiresAt"]);
+        assert_eq!(reused["evidence"]["idempotentReplay"], true);
+        let stop = runtime.run_tool("observe.stop", &json!({"sessionId":session_id}));
+        assert_eq!(stop["data"]["stopped"], true);
+
+        let mut output = Vec::new();
+        server.serve(Cursor::new(format!("{}\n", request(3))), &mut output).unwrap();
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        let restarted = &response["result"]["structuredContent"];
+        assert_eq!(restarted["ok"], true);
+        assert_ne!(restarted["data"]["sessionId"], session_id);
+        let stop = runtime.run_tool("observe.stop", &json!({"sessionId":restarted["data"]["sessionId"]}));
+        assert_eq!(stop["data"]["stopped"], true);
     }
 
     #[test]
@@ -1980,7 +2062,7 @@ mod tests {
         let start = json!({"tool":"observe.start","arguments":{"includeWindowSummary":false}});
         let call = json!({
             "name": "workflow.run",
-            "arguments": {"steps": [
+            "arguments": {"idempotencyKey":"workflow-observe-failure", "steps": [
                 start,
                 {"tool":"target.preview","arguments":{"targetId":"point:missing"}},
                 start
@@ -2001,6 +2083,15 @@ mod tests {
         }));
         let stop = runtime.run_tool("observe.stop", &json!({"sessionId":audit["observationSessionIds"]["0"]}));
         assert_eq!(stop["data"]["stopped"], true);
+
+        let retry = server.handle(json!(2), "tools/call", &call);
+        let result = &retry["result"]["structuredContent"];
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["evidence"]["stepsRun"], 0);
+        assert_eq!(result["evidence"]["priorFailure"]["observationSessionIds"], *ids);
+        assert_eq!(workflow_audit_summary(&runtime, &evidence["planId"]), audit);
+        let stop = runtime.run_tool("observe.stop", &json!({"sessionId":ids["0"]}));
+        assert_eq!(stop["data"]["stopped"], false);
     }
 
     #[test]

@@ -92,6 +92,7 @@ fn fixture(mode: &str) {
 
     match mode {
         "success" => {
+            output.write_all(b" \t").expect("write valid JSON padding");
             write_response(&mut output, first["id"].clone());
             let second = read_ping(&mut input, 2);
             write_response(&mut output, second["id"].clone());
@@ -108,6 +109,11 @@ fn fixture(mode: &str) {
         "invalid-json" => {
             writeln!(output, "{INVALID_JSON}").expect("write invalid fixture JSON");
             output.flush().expect("flush invalid fixture JSON");
+        }
+        "invalid-padding" => {
+            let response = json!({"jsonrpc": "2.0", "id": first["id"], "result": {}});
+            writeln!(output, "{response}\u{a0}").expect("write invalid JSON padding");
+            output.flush().expect("flush padded response");
         }
         "wrong-id" => write_response(&mut output, json!(2)),
         "ambiguous-response" => {
@@ -280,6 +286,10 @@ fn failed_case(mode: &str) {
             let expected = format!("parse response JSON for ping: {original}");
             assert!(error.contains(&expected), "{error}");
         }
+        "invalid-padding" => {
+            assert!(error.contains("parse response JSON for ping"), "{error}");
+            assert!(error.contains("responseReceived=true"), "{error}");
+        }
         "wrong-id" => {
             let expected = format!(
                 "mismatched JSON-RPC response id for ping: expected 1, got {:?}",
@@ -305,6 +315,7 @@ fn acceptance() {
     }
     let failures = [
         "silent", "partial-json", "eof", "invalid-json", "wrong-id", "ambiguous-response",
+        "invalid-padding",
     ];
     for mode in failures {
         failed_case(mode);

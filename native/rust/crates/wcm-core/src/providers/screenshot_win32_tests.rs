@@ -576,8 +576,9 @@ fn live_visual_wait_sequence_retains_initial_background_wake() {
                 "text": "WCM_UNRENDERED_VISUAL_WAIT_SENTINEL_010076",
             })
         };
+        // Exercise later samples after native capture/OCR, not a 1.5s latency bound.
         let request = json!({
-            "condition": condition, "query": query, "timeoutMs": 1500,
+            "condition": condition, "query": query, "timeoutMs": 10_000,
             "intervalMs": 50, "evidenceLevel": "debug",
         });
         log_stage("condition_query_started", json!({

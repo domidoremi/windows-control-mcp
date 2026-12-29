@@ -16,6 +16,48 @@ fn agent(runtime: &Path, args: &[&str]) -> io::Result<Output> {
 }
 
 #[test]
+fn missing_session_is_idle_but_invalid_state_is_an_error() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("wcm-agent-report-{}", wcm_core::trace_id()));
+    fs::create_dir(&dir)?;
+    let path = dir.join("agent-session.json");
+    for command in ["status", "stop"] {
+        let absent = agent(&dir, &[command])?;
+        assert!(absent.status.success());
+        let data: Value = serde_json::from_slice(&absent.stdout)?;
+        assert_eq!(data["ok"], true);
+        assert_eq!(data[if command == "status" { "running" } else { "stopped" }], false);
+    }
+    for args in [&["status"][..], &["stop"], &["start", "--port", "0"]] {
+        fs::create_dir(&path)?;
+        assert_session_error(agent(&dir, args)?)?;
+        fs::remove_dir(&path)?;
+        for contents in [
+            r#"{"pid":"private-fixture"}"#,
+            "not-json",
+            r#"{"pid":0,"host":"127.0.0.1","port":1234,"token":"private-fixture","started_at_ms":1}"#,
+        ] {
+            fs::write(&path, contents)?;
+            let output = agent(&dir, args)?;
+            assert_eq!(fs::read_to_string(&path)?, contents);
+            assert_session_error(output)?;
+        }
+        fs::remove_file(&path)?;
+    }
+    fs::remove_dir(&dir)?;
+    Ok(())
+}
+
+fn assert_session_error(output: Output) -> io::Result<()> {
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("private-fixture"));
+    let error: Value = serde_json::from_slice(&output.stderr)?;
+    assert_eq!(error["ok"], false);
+    assert!(error["error"].as_str().is_some_and(|message| !message.is_empty()));
+    Ok(())
+}
+
+#[test]
 fn occupied_port_is_not_agent_readiness() -> io::Result<()> {
     let dir = std::env::temp_dir().join(format!("wcm-agent-start-{}", wcm_core::trace_id()));
     fs::create_dir(&dir)?;
@@ -34,8 +76,12 @@ fn occupied_port_is_not_agent_readiness() -> io::Result<()> {
 fn failed_session_write_prevents_startup() -> io::Result<()> {
     let dir = std::env::temp_dir().join(format!("wcm-agent-write-{}", wcm_core::trace_id()));
     fs::create_dir(&dir)?;
-    fs::create_dir(dir.join("agent-session.json"))?;
+    // A competing publisher prevents the child from claiming this session.
+    let lock = fs::File::create_new(dir.join("agent-session.lock"))?;
+    lock.lock()?;
     let result = agent(&dir, &["start", "--port", "0"])?;
+    drop(lock);
+    assert!(!dir.join("agent-session.json").exists());
     fs::remove_dir_all(&dir)?;
     assert!(!result.status.success());
     let error: Value = serde_json::from_slice(&result.stderr)?;

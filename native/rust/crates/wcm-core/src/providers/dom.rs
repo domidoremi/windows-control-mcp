@@ -5683,6 +5683,41 @@ mod tests {
     }
 
     #[test]
+    fn dom_guard_blocks_automation_before_click_and_preserves_the_previous_target() {
+        let inside = json!({"left":80, "top":20, "width":20, "height":20});
+        let hit = |left| Some(json!({"result":{"value":{"tagName":"BUTTON",
+            "bounds":{"left":left, "top":20, "width":20, "height":20}}}}));
+        let mock = MockCdp::start(vec![hit(80), hit(81),
+            Some(json!({"result":{"value":{"ok":true, "dispatched":true}}}))]);
+        let runtime = direct_page_runtime(&mock);
+        let query = json!({"selector":"#fixture"});
+        let initial = runtime.run_tool("dom.find", &query);
+        let args = json!({
+            "resolve":{"kind":"dom", "query":query, "bounds":inside,
+                "guardBounds":{"left":0, "top":0, "width":100, "height":40}},
+            "action":{"type":"click"}
+        });
+        let result = runtime.run_tool("automation.step", &args);
+        assert_eq!(mock.finish().len(), 2, "only the two observations may reach CDP");
+        let summary = crate::result::apply_evidence_level(result, Some("summary"), None);
+        assert_eq!(summary["error"]["code"], "target_not_found");
+        let evidence = &summary["evidence"];
+        assert_eq!(evidence["failedStep"], "target.resolve");
+        assert_eq!(evidence["stepsRun"], 1);
+        assert_eq!(evidence["actionAttempted"], false);
+        assert_eq!(evidence["dispatched"], false);
+        let resolution = &evidence["resolveResult"]["evidence"];
+        assert_eq!(resolution["domEvaluateResultReceived"], true);
+        assert_eq!(resolution["observationStatus"], "found");
+        assert_eq!(resolution["degradedReason"], "resolved_bounds_outside_guard_bounds");
+        assert_eq!(resolution["withinGuardBounds"], false);
+        assert_eq!(resolution["targetStored"], false);
+        let preview = runtime.run_tool("target.preview",
+            &json!({"targetId":initial["data"]["targetId"]}));
+        assert_eq!(preview["data"]["target"]["bounds"], inside);
+    }
+
+    #[test]
     fn dom_find_keeps_distinct_locators_in_the_same_runtime() {
         let hit = Some(json!({"result":{"value":{"tagName":"BUTTON"}}}));
         let mock = MockCdp::start(vec![
