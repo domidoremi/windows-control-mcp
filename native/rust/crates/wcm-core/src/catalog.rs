@@ -129,6 +129,13 @@ fn visual_query_schema() -> Value {
     })
 }
 
+fn replay_only_schema() -> Value {
+    json!({
+        "type": "boolean",
+        "description": "Require a cached receipt for this plan and idempotencyKey. Never execute on a miss. A miss does not prove the plan never ran. Cannot be combined with dryRun=true."
+    })
+}
+
 fn idempotency_key_schema() -> Value {
     json!({
         "type": "string",
@@ -300,6 +307,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "sessionId": { "type": "string" },
                     "cursor": { "type": "integer", "minimum": 0, "default": 0 },
+                    "cachedOnly": { "type": "boolean", "default": false, "description": "Read retained events without draining native signals. Requires refresh=false. After a drain failure retry the original cursor, not nextCursor." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 },
                     "refresh": { "type": "boolean", "default": false }
                 }),
@@ -376,7 +384,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "automation.step",
             title: "Automation Step",
-            description: "Resolve a target, preview or act, then optionally observe. Do not repeat the step on error.recoverable=false. If observation fails after possible dispatch, inspect actionResult.evidence.dispatched and retry only the observation. Preview does not dispatch input.",
+            description: "Resolve a target, preview or act, then optionally observe. Do not repeat the step on error.recoverable=false. If observation fails after possible dispatch, inspect actionResult.evidence.dispatched and retry only the observation. Preview does not dispatch input. Replayed targetId is historical: targetCacheStatus=cached means the snapshot matched at completion and remains cached, not that the UI is unchanged. For missing, replaced or unknown use target.resolve, not another step.",
             capability: "automation.step",
             provider: "automation",
             risk: ToolRisk::LowImpact,
@@ -389,6 +397,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "dryRun": { "type": "boolean", "default": false },
                     "expectedPlanId": { "type": "string" },
                     "idempotencyKey": idempotency_key_schema(),
+                    "replayOnly": replay_only_schema(),
                     "resolve": {
                         "type": "object",
                         "properties": {
@@ -980,6 +989,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "dryRun": { "type": "boolean" },
                     "expectedPlanId": { "type": "string" },
                     "idempotencyKey": idempotency_key_schema(),
+                    "replayOnly": replay_only_schema(),
                     "recoveryPatchSourceAuditId": { "type": "string" },
                     "acknowledgeIntrusive": { "type": "boolean" },
                     "reason": { "type": "string" }
@@ -990,7 +1000,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "audit.query",
             title: "Query Audit",
-            description: "Query local audit records newest first. scanComplete covers only the current log. scanTruncated means limit or maxScan left older lines unchecked. unreadableRecords counts invalid lines and, with since, missing or invalid timestamps. Use standard evidence for records. To recover pending request IDs, filter workflow.run by idempotencyKey with includeSummary=true. Check each record's summary.adminRequestIds even on failure. Missing IDs do not prove no request was created.",
+            description: "Query local audit records newest first. scanComplete covers only the current log. scanTruncated means limit or maxScan left older lines unchecked. unreadableRecords counts invalid lines and, with since, missing or invalid timestamps. Use standard evidence for records. Filter workflow.run by idempotencyKey with includeSummary=true. Failed runs can include summary.failedStepIndex (zero-based), failedStep and sideEffectObserved (includes uncertain dispatch). Missing or false does not prove retry safety. Check each record's summary.adminRequestIds even on failure. Missing IDs do not prove no request was created.",
             capability: "audit.query",
             provider: "audit",
             risk: ToolRisk::Read,

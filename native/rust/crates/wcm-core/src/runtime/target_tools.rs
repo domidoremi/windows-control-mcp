@@ -165,16 +165,13 @@ impl Runtime {
                     "target.resolve.sessionId cannot scope DOM targets; use pageId, pageUrl, or pageTitle.",
                 );
             }
-            let Some(session) = self.live_session(&session_id) else {
+            let Some(hint) = self.with_live_session(&session_id, |session| {
+                session.hints.get("windowHandleHash").and_then(Value::as_str)
+                    .map(str::trim).filter(|hash| !hash.is_empty()).map(str::to_owned)
+            }) else {
                 return self.target_resolve_missing_session_failure(tool, started_at, kind);
             };
-            let Some(session_hash) = session
-                .hints
-                .get("windowHandleHash")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|hash| !hash.is_empty())
-            else {
+            let Some(session_hash) = hint else {
                 return self.target_resolve_validation_failure(
                     tool,
                     started_at,
@@ -186,7 +183,7 @@ impl Runtime {
             };
             if resolved_window_hash
                 .as_deref()
-                .is_some_and(|hash| !hash.eq_ignore_ascii_case(session_hash))
+                .is_some_and(|hash| !hash.eq_ignore_ascii_case(&session_hash))
             {
                 return self.target_resolve_validation_failure(
                     tool,
@@ -201,7 +198,7 @@ impl Runtime {
                     "The target.resolve windowHandleHash must match the observation session's window hint.",
                 );
             }
-            resolved_window_hash = Some(session_hash.to_string());
+            resolved_window_hash = Some(session_hash);
         }
         if let Some(hash) = &resolved_window_hash {
             query.insert("windowHandleHash".to_string(), json!(hash));

@@ -1119,9 +1119,17 @@ impl Runtime {
                 );
             }
         };
+        let cached_only = match args.get("cachedOnly") {
+            None | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) if !refresh => true,
+            _ => return self.observe_read_validation_failure(
+                tool, started_at, "$.cachedOnly",
+                "observe.events.cachedOnly must be boolean and cannot be true with refresh=true.",
+            ),
+        };
         let mut refresh_applied = false;
         let mut session = if refresh {
-            if self.live_session(session_id).is_none() {
+            if self.with_live_session(session_id, |_| ()).is_none() {
                 return self.missing_observation_read(tool, started_at, None);
             }
             let curr_windows = match collect_lightweight_window_summary(64) {
@@ -1146,7 +1154,11 @@ impl Runtime {
             session
         };
 
-        let native = self.drain_native_events(&mut session, refresh_applied, None);
+        let native = if cached_only {
+            Ok(None)
+        } else {
+            self.drain_native_events(&mut session, refresh_applied, None)
+        };
         let (effective_cursor, events) = observation_event_page(&session, requested_cursor, limit);
         let next_cursor = effective_cursor + events.len();
 
@@ -1155,7 +1167,12 @@ impl Runtime {
         data.insert("nextCursor".to_string(), json!(next_cursor));
         data.insert("totalEvents".to_string(), json!(session.cursor));
         data.insert("droppedEvents".to_string(), json!(session.dropped_events));
+        data.insert("missedEvents".to_string(), json!(session.dropped_events.saturating_sub(requested_cursor)));
         let mut evidence = JsonObject::new();
+        if cached_only {
+            data.insert("cachedOnly".to_string(), json!(true));
+            evidence.insert("nativeEventBufferDrained".to_string(), json!(false));
+        }
         attach_observation_receipts(&mut evidence, events.iter());
         attach_frame_event_receipts(&mut evidence, events.iter());
         let native_status = match native {
@@ -1582,7 +1599,7 @@ impl Runtime {
                 "eventFallbackMs must be at least intervalMs for native UIA waiting.",
             ));
         }
-        let Some(session) = self.live_session(session_id) else {
+        let Some(native) = self.with_live_session(session_id, |session| session.native_uia.clone()) else {
             let mut result = self.missing_observation_session(tool, started_at);
             if let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut) {
                 mark_wait_skipped(evidence, "observation_session_unavailable");
@@ -1590,7 +1607,7 @@ impl Runtime {
             }
             return Err(result);
         };
-        let Some(subscription) = session.native_uia else {
+        let Some(subscription) = native else {
             let mut evidence = JsonObject::new();
             mark_wait_skipped(&mut evidence, "native_uia_subscription_unavailable");
             evidence.insert("nativeEventsRequired".to_string(), json!(true));
@@ -4586,6 +4603,7 @@ mod tests {
         for (field, values) in [
             ("cursor", vec![Value::Null, json!(true), json!("1"), json!(0.5), json!(-1)]),
             ("limit", vec![Value::Null, json!(true), json!("1"), json!(1.5), json!(0), json!(101)]),
+            ("cachedOnly", vec![Value::Null, json!("true"), json!(1), json!(true)]),
         ] {
             for value in values {
                 let mut args = json!({ "sessionId": "must-not-be-read", "refresh": true }).as_object().cloned().unwrap();
@@ -4615,6 +4633,11 @@ mod tests {
         let args = json!({ "sessionId": "test", "cursor": 0.0, "limit": 1.0 });
         let first = runtime.observe_events_dispatch(&tool, now_ms(), args.as_object().unwrap());
         assert_eq!(first["data"]["cursor"], json!(1));
+        assert_eq!(first["data"]["missedEvents"], 1);
+        let resume = json!({ "sessionId": "test", "cursor": first["data"]["nextCursor"] });
+        let resumed = runtime.observe_events_dispatch(&tool, now_ms(), resume.as_object().unwrap());
+        assert_eq!(resumed["data"]["droppedEvents"], 1);
+        assert_eq!(resumed["data"]["missedEvents"], 0);
         assert_eq!(first["data"]["nextCursor"], json!(2));
         assert_eq!(first["data"]["events"].as_array().unwrap().len(), 1);
         assert_eq!(first["data"]["events"][0]["seq"], json!(1));
@@ -4622,6 +4645,7 @@ mod tests {
             let args = json!({ "sessionId": "test", "cursor": cursor, "limit": 1.0 });
             let page = runtime.observe_events_dispatch(&tool, now_ms(), args.as_object().unwrap());
             assert_eq!(page["data"]["cursor"], json!(3));
+            assert_eq!(page["data"]["missedEvents"], 0);
             assert_eq!(page["data"]["nextCursor"], json!(3));
             assert!(page["data"]["events"].as_array().unwrap().is_empty());
         }
@@ -4659,6 +4683,7 @@ mod tests {
         let summary = read(0, 100, "summary");
         assert!(summary.get("data").is_none());
         assert_eq!(summary["summary"]["eventsCount"], 8);
+        assert_eq!(summary["summary"]["missedEvents"], 1);
         let receipts = summary["evidence"]["windowReceipts"].as_object().unwrap();
         assert_eq!(receipts.len(), 6);
         let by_type = |kind| receipts.values().find(|receipt| receipt["type"] == kind).unwrap();
@@ -4765,6 +4790,36 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn workflow_native_drain_consumes_key_but_cached_page_does_not() {
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        let runtime = Runtime::new(env);
+        let mut observed = session();
+        observed.native_uia = Some(uia_events::NativeSubscription::test_only_lease());
+        runtime.store_session(observed).unwrap();
+        for cached in [true, false] {
+            let plan = json!({
+                "idempotencyKey": format!("observe-drain-{cached}"),
+                "steps": [
+                    {"tool":"observe.events", "arguments":{"sessionId":"test", "cachedOnly":cached}},
+                    {"tool":"observe.events", "arguments":{"sessionId":"missing"}}
+                ]
+            });
+            let first = runtime.run_tool("workflow.run", &plan);
+            assert_eq!(first["evidence"]["failedStepIndex"], 1, "{first:?}");
+            let retry = runtime.run_tool("workflow.run", &plan);
+            if cached {
+                assert_eq!(retry["evidence"]["failedStepIndex"], 1);
+            } else {
+                assert_eq!(first["evidence"]["idempotencyKeyConsumed"], true);
+                assert_eq!(retry["evidence"]["degradedReason"], "prior_workflow_side_effect");
+                assert_eq!(retry["evidence"]["stepsRun"], 0);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn window_receipts_survive_native_drain_failure_on_bounded_event_pages() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let native = uia_events::NativeSubscription::test_only_lease();
@@ -4803,6 +4858,16 @@ mod tests {
             assert_eq!(evidence["cursor"], effective_cursor);
             assert_eq!(evidence["nextCursor"], next_cursor);
             assert_eq!(evidence["droppedEvents"], 1);
+            let recovered = runtime.run_tool("observe.events", &json!({
+                "sessionId":"test", "cachedOnly":true, "cursor":cursor, "limit":limit,
+            }));
+            assert_eq!(recovered["ok"], true);
+            assert_eq!(recovered["data"]["cachedOnly"], true);
+            assert_eq!(recovered["evidence"]["nativeEventBufferDrained"], false);
+            assert_eq!(recovered["data"]["nextCursor"], next_cursor);
+            assert_eq!(recovered["data"]["events"], json!(&retained.events[
+                effective_cursor - retained.dropped_events..next_cursor - retained.dropped_events
+            ]));
             if (effective_cursor..next_cursor).contains(&1) {
                 let cached = &evidence["nativeUiaReceipts"]["1"];
                 assert_eq!(cached["property"], "enabled");

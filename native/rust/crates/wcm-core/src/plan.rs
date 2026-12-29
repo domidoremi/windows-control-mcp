@@ -377,11 +377,22 @@ pub fn build_automation_plan(args: &JsonObject) -> Result<AutomationPlan, String
     build_automation_plan_checked(args).map_err(|err| err.message)
 }
 
-fn validate_idempotency_key(args: &JsonObject) -> Result<(), &'static str> {
+fn validate_idempotency_key(args: &JsonObject) -> Result<(), (&'static str, &'static str)> {
+    if args.get("replayOnly").is_some_and(|v| !v.is_boolean()) {
+        return Err(("$.replayOnly", "replayOnly must be a boolean."));
+    }
+    if args.get("replayOnly") == Some(&Value::Bool(true)) {
+        if args.get("dryRun") == Some(&Value::Bool(true)) {
+            return Err(("$.replayOnly", "replayOnly cannot be combined with dryRun=true."));
+        }
+        if !args.contains_key("idempotencyKey") {
+            return Err(("$.idempotencyKey", "replayOnly requires an idempotencyKey."));
+        }
+    }
     match args.get("idempotencyKey") {
         None => Ok(()),
         Some(Value::String(key)) if !key.trim().is_empty() => Ok(()),
-        _ => Err("idempotencyKey must be a non-blank string when provided."),
+        _ => Err(("$.idempotencyKey", "idempotencyKey must be a non-blank string when provided.")),
     }
 }
 
@@ -396,6 +407,7 @@ pub fn build_automation_plan_checked(
                 | "dryRun"
                 | "expectedPlanId"
                 | "idempotencyKey"
+                | "replayOnly"
                 | "resolve"
                 | "action"
                 | "verify"
@@ -418,7 +430,7 @@ pub fn build_automation_plan_checked(
         ));
     }
     validate_idempotency_key(args)
-        .map_err(|message| AutomationPlanError::new("$.idempotencyKey", message))?;
+        .map_err(|(path, message)| AutomationPlanError::new(path, message))?;
     for (field, path) in [
         ("goal", "$.goal"),
         ("reason", "$.reason"),
@@ -918,6 +930,7 @@ pub fn build_workflow_plan_checked(
                 | "dryRun"
                 | "expectedPlanId"
                 | "idempotencyKey"
+                | "replayOnly"
                 | "recoveryPatchSourceAuditId"
                 | "acknowledgeIntrusive"
                 | "reason"
@@ -931,7 +944,7 @@ pub fn build_workflow_plan_checked(
         }
     }
     validate_idempotency_key(args)
-        .map_err(|message| WorkflowPlanError::new("$.idempotencyKey", message))?;
+        .map_err(|(path, message)| WorkflowPlanError::new(path, message))?;
     let Some(raw_steps) = args.get("steps").and_then(Value::as_array) else {
         return Err(WorkflowPlanError::new(
             "$.steps",

@@ -1,3 +1,5 @@
+use std::sync::{Arc, Weak};
+
 use serde_json::{Value, json};
 
 use crate::admin::{create_admin_request, validate_admin_request_args};
@@ -42,12 +44,22 @@ fn skipped_plan_evidence(plan_id: &str) -> JsonObject {
 }
 
 impl Runtime {
+    fn resolved_target_snapshot(&self, result: &JsonObject) -> Option<Weak<JsonObject>> {
+        let id = result.get("data")?.get("targetId")?.as_str()?;
+        let resolved = result.get("evidence")?.pointer("/resolveResult/data/target")?.as_object()?;
+        let state = self.state.read().ok()?;
+        let current = state.targets.get(id)?;
+        // The same locator can be resolved again while the action is running.
+        (current.as_ref() == resolved).then(|| Arc::downgrade(current))
+    }
+
     fn run_idempotent_plan(
         &self,
         tool: &ToolDefinition,
         started_at: i64,
         key: &str,
         plan_id: &str,
+        replay_only: bool,
         execute: impl FnOnce() -> JsonObject,
     ) -> JsonObject {
         if key.is_empty() {
@@ -86,6 +98,16 @@ impl Runtime {
                         "Another request is executing this plan with the same idempotencyKey.",
                         "Wait for the original result and inspect its dispatch evidence before retrying.",
                         ev, true,
+                    );
+                }
+                if let Some(CachedPlan::FailedStep { prior_failure, .. }) = cached {
+                    ev.insert("degradedReason".into(), json!("prior_step_possible_side_effect"));
+                    ev.insert("priorFailure".into(), Value::Object(prior_failure.clone()));
+                    return failure(
+                        tool, started_at, "observation_cancelled",
+                        "The previous automation step may have changed the target. No stages were repeated.",
+                        "Inspect evidence.priorFailure and the current target. Do not repeat the step.",
+                        ev, false,
                     );
                 }
                 if let Some(CachedPlan::FailedAfterExec { prior_failure, .. }) = cached {
@@ -129,32 +151,94 @@ impl Runtime {
                         ev, false,
                     );
                 }
-                if let Some(CachedPlan::Completed(record)) = cached {
+                if let Some(CachedPlan::Completed { record, target }) = cached {
                     let mut data = record.data.clone();
                     data.insert("replayed".to_string(), json!(true));
                     ev.insert("replayed".to_string(), json!(true));
+                    if tool.name == "automation.step" {
+                        let current = data.get("targetId").and_then(Value::as_str)
+                            .and_then(|id| state.targets.get(id));
+                        let status = match (current, target) {
+                            (None, _) => "missing",
+                            (Some(_), None) => "unknown",
+                            (Some(now), Some(prior)) if prior.ptr_eq(&Arc::downgrade(now)) => "cached",
+                            _ => "replaced",
+                        };
+                        data.insert("targetCacheStatus".into(), json!(status));
+                        let mut replay = success(tool, started_at, data, ev);
+                        if status != "cached" {
+                            replay.insert("warnings".into(), json!([
+                                "Treat targetId as historical. Use target.resolve for a fresh target; do not repeat the step."
+                            ]));
+                        }
+                        return replay;
+                    }
                     if tool.name == "workflow.run" {
                         ev.insert("sourceAuditId".to_string(), json!(record.source_audit_id));
                     }
                     return success(tool, started_at, data, ev);
                 }
             }
+            if replay_only {
+                let mut ev = skipped_plan_evidence(plan_id);
+                ev.insert("degradedReason".into(), json!("idempotency_receipt_unavailable"));
+                return failure(
+                    tool, started_at, "observation_cancelled",
+                    "No cached receipt is available. No stages were executed.",
+                    "A missing receipt does not rule out prior execution. Inspect the target or audit records before continuing.",
+                    ev, false,
+                );
+            }
             state.in_flight_plans.insert(replay_key.clone(), plan_id.to_string());
             PlanReservation { runtime: self, key: replay_key }
         };
 
-        let result = execute();
+        let mut result = execute();
+        if tool.name == "automation.step" && result.get("ok") == Some(&Value::Bool(false))
+            && let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut)
+        {
+            let action = evidence.get("actionResult");
+            let dispatched = action.and_then(|r| r.get("evidence")?.get("dispatched"));
+            let may_have_run = action.is_some() && dispatched != Some(&Value::Bool(false));
+            let wake = ["resolveResult", "actionResult", "screenshotResult"].iter().any(|stage| {
+                evidence.get(*stage).and_then(|r| r.get("evidence")).is_some_and(|ev| {
+                    ["minimizedWakeAttempted", "minimizedWakeApplied", "windowStateChanged"]
+                        .iter().any(|field| ev.get(*field) == Some(&Value::Bool(true)))
+                })
+            });
+            if may_have_run || wake {
+                let mut prior_failure = JsonObject::new();
+                prior_failure.insert("actionDispatched".into(), dispatched.cloned().unwrap_or(Value::Null));
+                prior_failure.insert("windowEffectPossible".into(), json!(wake));
+                if let Some(stage) = evidence.get("failedStep") {
+                    prior_failure.insert("failedStep".into(), stage.clone());
+                }
+                self.remember_plan(reservation.key.clone(), CachedPlan::FailedStep {
+                    plan_id: plan_id.to_string(), prior_failure,
+                });
+                evidence.insert("idempotencyKeyConsumed".into(), json!(true));
+                if let Some(error) = result.get_mut("error").and_then(Value::as_object_mut)
+                    && error.get("recoverable") == Some(&Value::Bool(true))
+                {
+                    error.insert("recoverable".into(), json!(false));
+                    error.insert("nextAction".into(), json!("Do not repeat the step. Inspect the target and stage receipts first."));
+                }
+            }
+        }
         if result.get("ok") == Some(&Value::Bool(true))
             && let Some(data) = result.get("data").and_then(Value::as_object)
         {
-            self.remember_completed_idempotency_record(
-                &reservation.key,
-                CompletedIdempotencyRecord {
-                    plan_id: plan_id.to_string(),
-                    data: data.clone(),
-                    source_audit_id: data.get("auditId").and_then(Value::as_str).unwrap_or_default().to_string(),
-                },
-            );
+            let record = CompletedIdempotencyRecord {
+                plan_id: plan_id.to_string(),
+                data: data.clone(),
+                source_audit_id: data.get("auditId").and_then(Value::as_str).unwrap_or_default().to_string(),
+            };
+            let target = if tool.name == "automation.step" {
+                self.resolved_target_snapshot(&result)
+            } else {
+                None
+            };
+            self.remember_plan(reservation.key.clone(), CachedPlan::Completed { record, target });
         }
         result
     }
@@ -681,7 +765,8 @@ impl Runtime {
             return success(tool, started_at, data, ev);
         }
 
-        self.run_idempotent_plan(tool, started_at, idempotency_key, &plan.current_plan_id, || {
+        let replay_only = args.get("replayOnly") == Some(&Value::Bool(true));
+        self.run_idempotent_plan(tool, started_at, idempotency_key, &plan.current_plan_id, replay_only, || {
             self.execute_automation_plan(tool, started_at, args, &plan)
         })
     }
@@ -703,9 +788,10 @@ impl Runtime {
                 None,
             );
             ev.insert("failedStep".to_string(), json!("target.resolve"));
-            let code = resolve_res
-                .get("error")
-                .and_then(|e| e.get("code"))
+            let resolve_error = resolve_res.get("error");
+            let recoverable = resolve_error.and_then(|e| e.get("recoverable"))
+                == Some(&Value::Bool(true));
+            let code = resolve_error.and_then(|e| e.get("code"))
                 .and_then(Value::as_str)
                 .unwrap_or("target_not_found");
             return failure(
@@ -713,9 +799,9 @@ impl Runtime {
                 started_at,
                 code,
                 "automation.step target.resolve failed.",
-                "Inspect resolveResult.error and resolveResult.evidence before retrying; the action was not executed.",
+                "Inspect resolveResult.error.nextAction and resolveResult.evidence before continuing; the action was not executed.",
                 ev,
-                true,
+                recoverable,
             );
         }
         let target_id = resolve_res
@@ -760,17 +846,18 @@ impl Runtime {
         }
 
         let observation_guidance = if action_not_dispatched {
-            "Inspect the failed observation and actionResult.evidence.dispatched before retrying."
+            "Inspect the failed observation's error.nextAction and actionResult.evidence.dispatched before continuing."
         } else {
-            "Do not repeat this step. Inspect actionResult.evidence.dispatched and the target state. Retry only the failed observation."
+            "Do not repeat this step. Inspect actionResult.evidence.dispatched and the target state, then follow the failed observation's error.nextAction."
         };
         let mut preview_res: Option<JsonObject> = None;
         if plan.verify_preview {
             let res = self.run_tool("target.preview", &json!({ "targetId": target_id }));
             if res.get("ok") != Some(&json!(true)) {
-                let code = res
-                    .get("error")
-                    .and_then(|e| e.get("code"))
+                let error = res.get("error");
+                let recoverable = action_not_dispatched
+                    && error.and_then(|e| e.get("recoverable")) == Some(&Value::Bool(true));
+                let code = error.and_then(|e| e.get("code"))
                     .and_then(Value::as_str)
                     .unwrap_or("internal_error");
                 let mut ev = automation_step_stage_evidence_with_verify(
@@ -788,7 +875,7 @@ impl Runtime {
                     "automation.step verify target.preview failed.",
                     observation_guidance,
                     ev,
-                    action_not_dispatched,
+                    recoverable,
                 );
             }
             preview_res = Some(res);
@@ -804,9 +891,10 @@ impl Runtime {
                 }),
             );
             if res.get("ok") != Some(&json!(true)) {
-                let code = res
-                    .get("error")
-                    .and_then(|e| e.get("code"))
+                let error = res.get("error");
+                let recoverable = action_not_dispatched
+                    && error.and_then(|e| e.get("recoverable")) == Some(&Value::Bool(true));
+                let code = error.and_then(|e| e.get("code"))
                     .and_then(Value::as_str)
                     .unwrap_or("internal_error");
                 let mut ev = automation_step_stage_evidence_with_verify(
@@ -824,7 +912,7 @@ impl Runtime {
                     "automation.step verify screenshot.capture failed.",
                     observation_guidance,
                     ev,
-                    action_not_dispatched,
+                    recoverable,
                 );
             }
             screenshot_res = Some(res);
@@ -968,7 +1056,8 @@ impl Runtime {
         }
 
         let plan_id = &plan.current_plan_id;
-        self.run_idempotent_plan(tool, started_at, idempotency_key, plan_id, || {
+        let replay_only = args.get("replayOnly") == Some(&Value::Bool(true));
+        self.run_idempotent_plan(tool, started_at, idempotency_key, plan_id, replay_only, || {
             self.execute_workflow_plan(tool, started_at, plan_id, plan.steps, idempotency_key, patch_source_audit_id)
         })
     }
@@ -982,12 +1071,12 @@ impl Runtime {
         idempotency_key: &str,
         patch_source_audit_id: &str,
     ) -> JsonObject {
-        let record_audit = |outcome: &str, request_ids: &JsonObject| {
+        let record_audit = |failed: Option<(usize, &str, bool)>, request_ids: &JsonObject| {
             let mut record = JsonObject::new();
             record.insert("action".into(), json!(tool.name));
             record.insert("capability".into(), json!(tool.capability));
             record.insert("profile".into(), json!(resolve_automation_profile(&self.env)));
-            record.insert("outcome".into(), json!(outcome));
+            record.insert("outcome".into(), json!(if failed.is_some() { "failure" } else { "success" }));
             record.insert("planId".into(), json!(plan_id));
             if !idempotency_key.is_empty() {
                 record.insert("idempotencyKey".into(), json!(idempotency_key));
@@ -995,9 +1084,18 @@ impl Runtime {
             if !patch_source_audit_id.is_empty() {
                 record.insert("recoveryPatchSourceAuditId".into(), json!(patch_source_audit_id));
             }
-            // A later failure does not undo published requests. Persist only their IDs.
+            // Persist recovery metadata, never step arguments, output or provider messages.
+            let mut summary = JsonObject::new();
+            if let Some((index, name, effect)) = failed {
+                summary.insert("failedStepIndex".into(), json!(index));
+                summary.insert("failedStep".into(), json!(name));
+                summary.insert("sideEffectObserved".into(), json!(effect));
+            }
             if !request_ids.is_empty() {
-                record.insert("summary".into(), json!({ "adminRequestIds": request_ids }));
+                summary.insert("adminRequestIds".into(), json!(request_ids));
+            }
+            if !summary.is_empty() {
+                record.insert("summary".into(), Value::Object(summary));
             }
             write_audit_record(&self.env, record).ok()?.remove("auditId")
         };
@@ -1041,7 +1139,7 @@ impl Runtime {
                 // it proves that no action was dispatched. Only retain the key when the
                 // receipts show an effect (or an indeterminate attempt) that a replay could duplicate.
                 let should_cache_failure = side_effect_observed;
-                let audit_id = record_audit("failure", &admin_request_ids);
+                let audit_id = record_audit(Some((idx, &step.tool, side_effect_observed)), &admin_request_ids);
                 let mut ev = workflow_run_evidence(plan_id, step_receipts);
                 ev.insert("auditRecorded".into(), json!(audit_id.is_some()));
                 if let Some(id) = audit_id {
@@ -1101,7 +1199,7 @@ impl Runtime {
             }
         }
 
-        let audit_id = record_audit("success", &admin_request_ids);
+        let audit_id = record_audit(None, &admin_request_ids);
 
         let mut data = JsonObject::new();
         data.insert("planId".to_string(), json!(plan_id));
@@ -1140,6 +1238,15 @@ fn workflow_step_receipt(index: usize, tool: &str, result: &JsonObject) -> Value
 }
 
 fn workflow_step_may_have_side_effect(tool_name: &str, result: &JsonObject) -> bool {
+    if matches!(tool_name, "observe.events" | "observe.snapshot") {
+        // A later drain failure does not undo an already applied refresh.
+        return result.get("evidence").is_some_and(|evidence| {
+            ["windowRefreshApplied", "nativeEventBufferDrained"]
+                .iter()
+                .any(|key| evidence.get(*key) == Some(&Value::Bool(true)))
+                || evidence.get("frameObservation").is_some_and(Value::is_object)
+        });
+    }
     if result.get("ok") == Some(&Value::Bool(true))
         && matches!(
             tool_name,
@@ -1334,7 +1441,7 @@ mod tests {
         patched["recoveryPatches"] = json!([{"stepIndex":0,"arguments":{"timeoutMs":100}}]);
         let audit = dir.join("audit.jsonl");
         let start = crate::now_ms();
-        let original = runtime.run_idempotent_plan(&tool, start, "shared", &plan.current_plan_id, || {
+        let original = runtime.run_idempotent_plan(&tool, start, "shared", &plan.current_plan_id, false, || {
             // Hold the first reservation, without holding a Runtime lock or relying on sleeps.
             assert!(runtime.state.try_write().is_ok());
             let pending = std::thread::scope(|scope| {
@@ -1373,6 +1480,204 @@ mod tests {
     }
 
     #[test]
+    fn replay_only_never_executes_on_a_missing_receipt() {
+        for (name, mut args) in [("automation.step", point_plan()), ("workflow.run", json!({
+            "idempotencyKey":"shared", "steps":[{"tool":"health", "arguments":{}}]
+        }))] {
+            let dir = std::env::temp_dir().join(format!("wcm-replay-{}", crate::trace_id()));
+            let mut env = crate::RuntimeEnv::new();
+            env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+            env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+            let rt = Runtime::new(env.clone());
+            let audit = dir.join("audit.jsonl");
+            args["replayOnly"] = json!(true);
+            let missing = rt.run_tool(name, &args);
+            assert_eq!(missing["evidence"]["degradedReason"], "idempotency_receipt_unavailable", "{name}: {missing:?}");
+            assert_eq!(missing["evidence"]["stepsRun"], 0);
+            assert_eq!(missing["error"]["recoverable"], false);
+            assert!(rt.state.read().unwrap().targets.is_empty());
+            assert!(!audit.exists());
+            args["replayOnly"] = json!(false);
+            let first = rt.run_tool(name, &args);
+            assert_eq!(first["ok"], true, "{name}: {first:?}");
+            args["replayOnly"] = json!(true);
+            let hit = rt.run_tool(name, &args);
+            assert_eq!(hit["data"]["replayed"], true);
+            assert_eq!(hit["evidence"]["stepsRun"], 0);
+            let restarted = Runtime::new(env).run_tool(name, &args);
+            assert_eq!(restarted["evidence"]["degradedReason"], "idempotency_receipt_unavailable");
+            for (field, value) in [("dryRun", json!(true)), ("replayOnly", json!("true")), ("idempotencyKey", json!(" "))] {
+                let mut invalid = args.clone();
+                invalid[field] = value;
+                assert_eq!(rt.run_tool(name, &invalid)["error"]["code"], "validation_failed");
+            }
+            args.as_object_mut().unwrap().remove("idempotencyKey");
+            assert_eq!(rt.run_tool(name, &args)["error"]["code"], "validation_failed");
+            if name == "workflow.run" {
+                assert_eq!(std::fs::read_to_string(&audit).unwrap().lines().count(), 1);
+                std::fs::remove_file(audit).unwrap();
+                std::fs::remove_dir(dir).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn automation_step_preserves_resolve_failure_recoverability() {
+        for keyed in [false, true] {
+            for (resolve, code, path, recoverable) in [
+                (json!({"kind":"point"}), "validation_failed", "$.bounds", false),
+                (json!({"kind":"point", "sessionId":"missing-retry-session"}),
+                    "target_not_found", "$.sessionId", true),
+            ] {
+                let runtime = Runtime::new(crate::RuntimeEnv::new());
+                let mut args = json!({"resolve":resolve, "action":{"type":"preview"}});
+                if keyed {
+                    args["idempotencyKey"] = json!("resolve-retry");
+                }
+                let result = runtime.run_tool("automation.step", &args);
+                assert_eq!(result["ok"], false);
+                assert_eq!(result["error"]["code"], code);
+                let evidence = &result["evidence"];
+                assert_eq!(evidence["failedStep"], "target.resolve");
+                assert_eq!(evidence["resolveResult"]["error"]["recoverable"], recoverable);
+                assert_eq!(result["error"]["recoverable"], recoverable, "keyed={keyed}, {path}");
+                assert_eq!(evidence["resolveResult"]["evidence"]["inputPath"], path);
+                assert_eq!(evidence["stepsRun"], 1);
+                assert_eq!(evidence["actionAttempted"], false);
+                assert_eq!(evidence["dispatched"], false);
+                assert!(evidence.get("actionResult").is_none());
+                assert!(runtime.state.read().unwrap().targets.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn automation_step_preserves_screenshot_validation_failure_without_a_key() {
+        let runtime = Runtime::new(crate::RuntimeEnv::new());
+        let mut args = point_plan();
+        args.as_object_mut().unwrap().remove("idempotencyKey");
+        args["verify"] = json!({"screenshot":true});
+        let result = runtime.run_tool("automation.step", &args);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["error"]["code"], "validation_failed");
+        let evidence = &result["evidence"];
+        assert_eq!(evidence["failedStep"], "screenshot.capture");
+        assert_eq!(evidence["stepsRun"], 3);
+        assert_eq!(evidence["actionResult"]["evidence"]["dispatched"], false);
+        assert_eq!(evidence["screenshotResult"]["error"]["recoverable"], false);
+        assert_eq!(result["error"]["recoverable"], false);
+        assert_eq!(evidence["screenshotResult"]["evidence"]["captureAttempted"], false);
+    }
+
+    #[test]
+    fn automation_step_keeps_undispatched_throttled_screenshot_recoverable() {
+        for keyed in [false, true] {
+            let runtime = Runtime::new(crate::RuntimeEnv::new());
+            // Reserve the capture in memory; no real capture or window lookup may run.
+            runtime.state.write().unwrap().screenshot_in_flight = true;
+            let mut args = point_plan();
+            if !keyed {
+                args.as_object_mut().unwrap().remove("idempotencyKey");
+            }
+            args["resolve"]["windowHandleHash"] = json!("synthetic-throttled-window");
+            args["verify"] = json!({"screenshot":true});
+            let result = runtime.run_tool("automation.step", &args);
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["error"]["code"], "budget_exceeded");
+            assert_eq!(result["error"]["recoverable"], true);
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["failedStep"], "screenshot.capture");
+            assert_eq!(evidence["actionResult"]["evidence"]["dispatched"], false);
+            assert_eq!(evidence["screenshotResult"]["error"]["recoverable"], true);
+            assert_eq!(evidence["screenshotResult"]["evidence"]["degradedReason"], "screenshot_in_progress");
+            assert_eq!(evidence["screenshotResult"]["evidence"]["captureAttempted"], false);
+            assert_ne!(evidence.get("idempotencyKeyConsumed"), Some(&json!(true)));
+        }
+    }
+
+    #[test]
+    fn failed_automation_step_keeps_key_after_dispatch_or_window_wake() {
+        let tool = crate::catalog::tool_by_name("automation.step").unwrap();
+        for (dispatch, wake) in [(json!(true), false), (Value::Null, false), (json!(false), true)] {
+            let runtime = Runtime::new(crate::RuntimeEnv::new());
+            let receipt = json!({"ok":false, "error":{"recoverable":true}, "evidence":{
+                "failedStep":"screenshot.capture", "actionAttempted":true,
+                "resolveResult":{"evidence":{"minimizedWakeAttempted":wake}},
+                "actionResult":{"evidence":{"dispatched":dispatch}},
+                "screenshotResult":{"evidence":{"dispatched":false}}
+            }});
+            let first = runtime.run_idempotent_plan(&tool, 0, "key", "plan", false, || receipt.as_object().unwrap().clone());
+            let retry = runtime.run_idempotent_plan(&tool, 0, "key", "plan", false, || panic!("step repeated"));
+            assert_eq!(first["error"]["recoverable"], false);
+            assert_eq!(first["evidence"]["idempotencyKeyConsumed"], true);
+            assert_eq!(retry["error"]["recoverable"], false);
+            assert_eq!(retry["evidence"]["stepsRun"], 0);
+            assert_eq!(retry["evidence"]["priorFailure"]["failedStep"], "screenshot.capture");
+            let summary = summarize_evidence(retry.get("evidence"));
+            assert_eq!(summary["priorFailure"]["actionDispatched"], dispatch);
+            assert_eq!(summary["priorFailure"]["windowEffectPossible"], wake);
+            let changed = runtime.run_idempotent_plan(&tool, 0, "key", "other", false, || panic!("key rebound"));
+            assert_eq!(changed["error"]["code"], "validation_failed");
+        }
+    }
+
+    #[test]
+    fn step_replay_distinguishes_cached_missing_and_replaced_targets_without_resolving() {
+        let runtime = Runtime::new(crate::RuntimeEnv::new());
+        let mut args = point_plan();
+        let first = runtime.run_tool("automation.step", &args);
+        let id = first["data"]["targetId"].as_str().unwrap();
+        assert!(first["data"].get("targetCacheStatus").is_none());
+        args["replayOnly"] = json!(true);
+        let check = |expected: &str| {
+            let replay = runtime.run_tool("automation.step", &args);
+            assert_eq!(replay["ok"], true);
+            assert_eq!(replay["data"]["targetId"], id);
+            assert_eq!(replay["data"]["replayed"], true);
+            assert_eq!(replay["data"]["stepsRun"], 2);
+            assert_eq!(replay["evidence"]["stepsRun"], 0);
+            assert_eq!(replay["evidence"]["verified"], false);
+            assert_eq!(replay["evidence"]["dispatched"], false);
+            let brief = crate::result::apply_evidence_level(replay, Some("summary"), None);
+            assert_eq!(brief["summary"]["targetCacheStatus"], expected);
+            if expected != "cached" {
+                assert!(brief["warnings"][0].as_str().unwrap().contains("target.resolve"));
+            }
+        };
+        // Looking up a receipt must not promote the original entry in the eviction queue.
+        for i in 0..(crate::runtime::MAX_TARGETS - 1) {
+            runtime.set_target(format!("filler:{i}"), JsonObject::new());
+        }
+        check("cached");
+        runtime.set_target("last", JsonObject::new());
+        check("missing");
+        assert!(runtime.get_target(id).is_none());
+        // UIA and DOM IDs can be reused by a later resolution.
+        let replacement = json!({"targetId":id, "name":"subsequent observation"});
+        runtime.set_target(id, replacement.as_object().unwrap().clone());
+        check("replaced");
+        assert_eq!(&runtime.get_target(id).unwrap(), replacement.as_object().unwrap());
+    }
+
+    #[test]
+    fn step_replay_does_not_claim_a_target_replaced_before_completion() {
+        let runtime = Runtime::new(crate::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("automation.step").unwrap();
+        let mut args = point_plan();
+        args.as_object_mut().unwrap().remove("idempotencyKey");
+        let first = runtime.run_idempotent_plan(&tool, 0, "key", "plan", false, || {
+            let result = runtime.run_tool("automation.step", &args);
+            let id = result["data"]["targetId"].as_str().unwrap();
+            runtime.set_target(id, json!({"targetId":id}).as_object().unwrap().clone());
+            result
+        });
+        let replay = runtime.run_idempotent_plan(&tool, 0, "key", "plan", false, || panic!("step repeated"));
+        assert_eq!(replay["data"]["targetId"], first["data"]["targetId"]);
+        assert_eq!(replay["data"]["targetCacheStatus"], "unknown");
+        assert_eq!(replay["warnings"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
     fn idempotency_releases_failed_steps_and_distinguishes_replay_from_a_new_observation() {
         let runtime = Runtime::new(crate::RuntimeEnv::new());
         let mut args = point_plan();
@@ -1384,6 +1689,9 @@ mod tests {
         assert_eq!(failed["evidence"]["actionResult"]["evidence"]["previewOnly"], true);
         assert_eq!(failed["evidence"]["screenshotResult"]["evidence"]["captureAttempted"], false);
         assert_eq!(failed["evidence"]["failedStep"], "screenshot.capture");
+        assert_eq!(failed["evidence"]["screenshotResult"]["error"]["recoverable"], false);
+        assert_eq!(failed["error"]["recoverable"], false);
+        assert_ne!(failed["evidence"].get("idempotencyKeyConsumed"), Some(&json!(true)));
 
         let args = point_plan();
         let mut dry = args.clone();
@@ -1458,6 +1766,30 @@ mod tests {
 
     #[test]
     fn workflow_side_effect_detection_covers_nested_and_secondary_receipts() {
+        let frame = json!({"ok":false,"evidence":{"frameObservation":{"baselineReset":true}}});
+        assert!(workflow_step_may_have_side_effect("observe.snapshot", frame.as_object().unwrap()));
+        for name in ["observe.events", "observe.snapshot"] {
+            for (ok, refreshed, drained) in [
+                (true, false, false),
+                (true, false, true),
+                (false, true, false),
+                (false, false, false),
+            ] {
+                let result = json!({"ok":ok, "evidence":{
+                    "windowRefreshApplied":refreshed, "nativeEventBufferDrained":drained,
+                }});
+                assert_eq!(workflow_step_may_have_side_effect(name, result.as_object().unwrap()),
+                           refreshed || drained, "{name}: {result}");
+            }
+        }
+        for name in ["window.focus", "window.restore"] {
+            for dispatched in [true, false] {
+                let result = json!({"ok": false, "error": {"code": "verification_failed"},
+                    "evidence": {"dispatched": dispatched, "verified": false,
+                        "foregroundChanged": false, "restoreApplied": false}});
+                assert_eq!(workflow_step_may_have_side_effect(name, result.as_object().unwrap()), dispatched);
+            }
+        }
         let has_effect = |tool: &str, result: Value| {
             workflow_step_may_have_side_effect(tool, result.as_object().unwrap())
         };
@@ -1561,7 +1893,7 @@ mod tests {
         let args = point_plan();
         let plan = build_automation_plan_checked(args.as_object().unwrap()).unwrap();
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            runtime.run_idempotent_plan(&tool, crate::now_ms(), "shared", &plan.current_plan_id, || {
+            runtime.run_idempotent_plan(&tool, crate::now_ms(), "shared", &plan.current_plan_id, false, || {
                 let pending = runtime.run_tool(tool.name, &args);
                 assert_eq!(pending["error"]["code"], "observation_cancelled");
                 panic!("controlled plan unwind");

@@ -878,8 +878,25 @@ mod imp {
         Ok(out)
     }
 
+    fn complete_window_action(
+        mut payload: JsonObject, dispatched: bool, observed: bool, same_owner: bool,
+    ) -> Result<JsonObject, ProviderError> {
+        let verified = observed && same_owner;
+        payload.insert("dispatched".into(), json!(dispatched));
+        payload.insert("verified".into(), json!(verified));
+        payload.insert("windowIdentityMatched".into(), json!(same_owner));
+        if verified {
+            return Ok(payload);
+        }
+        let message = "Window readback did not confirm the requested state on the original target.";
+        payload.insert("ok".into(), json!(false));
+        payload.insert("code".into(), json!("verification_failed"));
+        payload.insert("message".into(), json!(message));
+        Err(ProviderError::new("verification_failed", message, payload))
+    }
+
     pub fn window_focus(window_handle_hash: &str) -> Result<JsonObject, ProviderError> {
-        let Some(hwnd) = find_window_by_hash(window_handle_hash) else {
+        let Some((hwnd, owner)) = visual_target_by_hash(window_handle_hash) else {
             let mut payload = action_payload("focus", window_handle_hash);
             payload.insert("ok".to_string(), json!(false));
             payload.insert("code".to_string(), json!("target_not_found"));
@@ -944,14 +961,15 @@ mod imp {
             "alreadyForeground".to_string(),
             json!(before_fg == hwnd && after_fg == hwnd),
         );
-        if let Some(info) = window_info(hwnd) {
+        let same_owner = TargetIdentity::capture(hwnd) == Some(owner);
+        if same_owner && let Some(info) = window_info(hwnd) {
             payload.insert("window".to_string(), Value::Object(info));
         }
-        Ok(payload)
+        complete_window_action(payload, allowed, after_fg == hwnd, same_owner)
     }
 
     pub fn window_restore(window_handle_hash: &str) -> Result<JsonObject, ProviderError> {
-        let Some(hwnd) = find_window_by_hash(window_handle_hash) else {
+        let Some((hwnd, owner)) = visual_target_by_hash(window_handle_hash) else {
             let mut payload = action_payload("restore", window_handle_hash);
             payload.insert("ok".to_string(), json!(false));
             payload.insert("code".to_string(), json!("target_not_found"));
@@ -973,10 +991,13 @@ mod imp {
         if restore_recommended {
             let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
         }
-        let after_minimized = unsafe { IsIconic(hwnd) }.as_bool();
-        let restore_applied = restore_recommended && !after_minimized;
+        // Use the same visible-window snapshot for verification and the returned state.
+        let after = window_info(hwnd);
         let after_rect = window_rect(hwnd);
         let after_fg = unsafe { GetForegroundWindow() };
+        let same_owner = TargetIdentity::capture(hwnd) == Some(owner);
+        let restored = after.as_ref().is_some_and(|info| info["minimized"] == false);
+        let restore_applied = restore_recommended && restored && same_owner;
         let bounds_changed = before_rect.zip(after_rect).map(|(b, a)| {
             b.left != a.left || b.top != a.top || b.right != a.right || b.bottom != a.bottom
         });
@@ -993,10 +1014,10 @@ mod imp {
             "before".to_string(),
             Value::Object(state_snapshot(before_rect, was_minimized)),
         );
-        let after_val = window_info(hwnd)
-            .unwrap_or_else(|| state_snapshot(after_rect, after_minimized));
-        payload.insert("after".to_string(), Value::Object(after_val));
-        Ok(payload)
+        if same_owner && let Some(after) = after {
+            payload.insert("after".to_string(), Value::Object(after));
+        }
+        complete_window_action(payload, restore_recommended, restored, same_owner)
     }
 
     pub fn window_isolation_inspect(
@@ -1086,6 +1107,28 @@ mod imp {
     #[cfg(test)]
     mod wake_tests {
         use super::*;
+
+        #[test]
+        fn window_action_requires_matching_state_and_owner_after_dispatch() {
+            for action in ["focus", "restore"] {
+                for (observed, same_owner) in [(false, true), (true, false), (false, false)] {
+                    let err = complete_window_action(
+                        action_payload(action, "fixture"), true, observed, same_owner,
+                    ).unwrap_err();
+                    assert_eq!(err.code, "verification_failed");
+                    assert_eq!(err.payload["ok"], false);
+                    assert_eq!(err.payload["dispatched"], true);
+                    assert_eq!(err.payload["verified"], false);
+                }
+                for dispatched in [false, true] {
+                    let result = complete_window_action(
+                        action_payload(action, "fixture"), dispatched, true, true,
+                    ).unwrap();
+                    assert_eq!(result["verified"], true);
+                    assert_eq!(result["dispatched"], dispatched);
+                }
+            }
+        }
 
         const OWNER: TargetIdentity = TargetIdentity { thread: 7, process: 11 };
         const LOST: [Option<TargetIdentity>; 3] = [

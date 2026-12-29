@@ -1,5 +1,10 @@
 use std::io::Read;
 use std::process::{Command, Stdio};
+#[cfg(windows)]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -9,13 +14,79 @@ use crate::types::JsonObject;
 
 const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 
+// A descendant can keep a copy of the write end long after the direct child exits.
+#[cfg(windows)]
+struct ChildPipe<R> {
+    reader: R,
+    finished: Arc<AtomicBool>,
+    tail: Option<usize>,
+}
+
+#[cfg(windows)]
+impl<R> ChildPipe<R> {
+    fn new(reader: R, finished: &Arc<AtomicBool>) -> Self {
+        Self {
+            reader,
+            finished: finished.clone(),
+            tail: None,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl<R: Read + std::os::windows::io::AsRawHandle> Read for ChildPipe<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use windows::Win32::Foundation::{ERROR_BROKEN_PIPE, HANDLE};
+        use windows::Win32::System::Pipes::PeekNamedPipe;
+        use windows::core::HRESULT;
+
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let pipe = HANDLE(self.reader.as_raw_handle());
+        let mut idle_ms = 1;
+        loop {
+            let finished = self.finished.load(Ordering::Acquire);
+            let mut available = 0;
+            // This thread owns the only reader, so a read up to the peeked size cannot
+            // block waiting for a writer. A broken pipe is normal EOF, not truncation.
+            match unsafe { PeekNamedPipe(pipe, None, 0, None, Some(&mut available), None) } {
+                Ok(()) => {}
+                Err(e) if e.code() == HRESULT::from_win32(ERROR_BROKEN_PIPE.0) => return Ok(0),
+                Err(e) => return Err(std::io::Error::other(e)),
+            }
+            let mut count = (available as usize).min(buf.len());
+            if finished {
+                // Only drain the bytes already queued at exit, even if another writer
+                // keeps producing output. An open pipe beyond that point is incomplete.
+                let left = self
+                    .tail
+                    .get_or_insert((available as usize).min(MAX_CAPTURE_BYTES + 1));
+                count = count.min(*left);
+                if count == 0 {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+            }
+            if count != 0 {
+                let n = self.reader.read(&mut buf[..count])?;
+                if let Some(left) = &mut self.tail {
+                    *left -= n;
+                }
+                return Ok(n);
+            }
+            thread::sleep(Duration::from_millis(idle_ms));
+            idle_ms = (idle_ms * 2).min(10);
+        }
+    }
+}
+
 fn spawn_pipe_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
     max_bytes: usize,
 ) -> thread::JoinHandle<(Vec<u8>, bool)> {
     thread::spawn(move || {
         let Some(mut reader) = pipe else {
-            return (Vec::new(), false);
+            return (Vec::new(), true);
         };
         let mut captured = Vec::new();
         let mut truncated = false;
@@ -35,7 +106,8 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
                         truncated = true;
                     }
                 }
-                Err(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return (captured, true),
             }
         }
         (captured, truncated)
@@ -153,27 +225,33 @@ pub(crate) fn run_validated_command(args: ValidatedExecArgs) -> Result<JsonObjec
         message: format!("exec.run spawn failed: {e}"),
         dispatched: false,
     })?;
-    let stdout_handle = spawn_pipe_reader(child.stdout.take(), MAX_CAPTURE_BYTES);
-    let stderr_handle = spawn_pipe_reader(child.stderr.take(), MAX_CAPTURE_BYTES);
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    #[cfg(windows)]
+    let finished = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    let stdout = stdout.map(|reader| ChildPipe::new(reader, &finished));
+    #[cfg(windows)]
+    let stderr = stderr.map(|reader| ChildPipe::new(reader, &finished));
+    let stdout_handle = spawn_pipe_reader(stdout, MAX_CAPTURE_BYTES);
+    let stderr_handle = spawn_pipe_reader(stderr, MAX_CAPTURE_BYTES);
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let (timed_out, status) = loop {
+    let result = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break (false, Some(status)),
+            Ok(Some(status)) => break Ok((false, Some(status))),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let status = child.wait().ok();
-                    break (true, status);
+                    break Ok((true, status));
                 }
                 thread::sleep(Duration::from_millis(15));
             }
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return Err(ProcessError {
+                break Err(ProcessError {
                     code: "internal_error",
                     message: format!("exec.run wait failed: {e}"),
                     dispatched: true,
@@ -182,8 +260,11 @@ pub(crate) fn run_validated_command(args: ValidatedExecArgs) -> Result<JsonObjec
         }
     };
 
-    let (stdout_bytes, stdout_truncated) = stdout_handle.join().unwrap_or_default();
-    let (stderr_bytes, stderr_truncated) = stderr_handle.join().unwrap_or_default();
+    #[cfg(windows)]
+    finished.store(true, Ordering::Release);
+    let (stdout_bytes, stdout_truncated) = stdout_handle.join().unwrap_or((Vec::new(), true));
+    let (stderr_bytes, stderr_truncated) = stderr_handle.join().unwrap_or((Vec::new(), true));
+    let (timed_out, status) = result?;
     let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
     let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
@@ -207,6 +288,34 @@ pub(crate) fn run_validated_command(args: ValidatedExecArgs) -> Result<JsonObjec
 mod tests {
     use super::*;
 
+    #[test]
+    fn pipe_reader_retries_interrupted_reads_and_marks_incomplete_output() {
+        struct FailOnce(Option<std::io::ErrorKind>);
+        impl Read for FailOnce {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.take() {
+                    Some(kind) => Err(kind.into()),
+                    None => Ok(0),
+                }
+            }
+        }
+        let capture = |kind| {
+            let pipe = b"prefix"
+                .as_slice()
+                .chain(FailOnce(Some(kind)))
+                .chain(b"tail".as_slice());
+            spawn_pipe_reader(Some(pipe), 10).join().unwrap()
+        };
+        assert_eq!(
+            capture(std::io::ErrorKind::Interrupted),
+            (b"prefixtail".to_vec(), false)
+        );
+        assert_eq!(
+            capture(std::io::ErrorKind::Other),
+            (b"prefix".to_vec(), true)
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn run_argv_command_drains_large_stdout_without_pipe_deadlock() {
@@ -225,5 +334,45 @@ mod tests {
         assert_eq!(res["timedOut"], json!(false));
         assert_eq!(res["exitCode"], json!(0));
         assert!(res["stdout"].as_str().unwrap().len() >= 40_000);
+        assert!(!res.contains_key("stdoutTruncated"));
+        assert!(!res.contains_key("stderrTruncated"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn child_pipe_finishes_with_queued_output_when_a_writer_stays_open() {
+        use std::io::Write;
+
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"prefix").unwrap();
+        let pipe = ChildPipe::new(reader, &Arc::new(AtomicBool::new(true)));
+        let handle = spawn_pipe_reader(Some(pipe), MAX_CAPTURE_BYTES);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !handle.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(writer);
+        assert_eq!(handle.join().unwrap(), (b"prefix".to_vec(), true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn child_pipe_does_not_extend_final_drain_for_later_writes() {
+        use std::io::Write;
+
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let finished = Arc::new(AtomicBool::new(false));
+        let mut pipe = ChildPipe::new(reader, &finished);
+        writer.write_all(b"abc").unwrap();
+        let mut byte = [0];
+        pipe.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'a']);
+        finished.store(true, Ordering::Release);
+        pipe.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'b']);
+        writer.write_all(b"late").unwrap();
+        drop(writer);
+        let capture = spawn_pipe_reader(Some(pipe), MAX_CAPTURE_BYTES);
+        assert_eq!(capture.join().unwrap(), (b"c".to_vec(), true));
     }
 }

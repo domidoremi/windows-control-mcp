@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.10.341](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.11.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -10,7 +10,10 @@ Windows Control MCP はローカルで動作する stdio MCP サーバーです�
 
 - ネイティブ実行には Windows 10 または 11 が必要です。仮想デスクトップの所属管理には Windows 11 API を使用します。
 - `maa.run` の既定動作はパイプラインの検査のみです。ネイティブ実行は `provider_unavailable` を返し、模擬実行では `simulated=true` になります。検査と模擬実行では操作を送信しません（`pipelineExecuted=false`）。
+- 応答を受け取れなかった場合は、同じプランと `idempotencyKey` で `automation.step` または `workflow.run` を再度呼び出し、`replayOnly: true` を指定して `dryRun` を省略します。ステップを実行せず、キャッシュのみを照会します。再起動やキャッシュ削除後の `idempotency_receipt_unavailable` は未実行を意味しません。
+- ワークフロー失敗時は、有効な場合に audit.query で同じ idempotencyKey、action=workflow.run、includeSummary=true、evidenceLevel=standard を指定し、failedStepIndex（0 始まり）、failedStep、sideEffectObserved を確認します。記録がない場合やフラグが false の場合も再実行の安全性は保証されません。
 - `exec.run` はタイムアウトせず終了コードが 0 の場合のみ成功します。非ゼロ終了（`process_failed`）とタイムアウト（`timeout`）でワークフローは停止します。プロセス起動後にそのステップまたは後続ステップが失敗すると、同じランタイムのキャッシュ内では同一の `idempotencyKey` による再実行を拒否します。再起動やキャッシュからの削除でこの保護は失われます。再試行前に実行済みの処理の影響を確認してください。
+- 適用済みのウィンドウ更新、ネイティブイベントの取り出し、フレーム観測は副作用として扱います。キャッシュの参照だけでは失敗時にキーを消費しません。
 - `workflow.run` は、前のステップで副作用が発生した場合、または送信の成否を確認できない試行があった場合に、有界な拒否レシートを記録します。このレコードがキャッシュに残る間は同じ `idempotencyKey` を再実行せず、復旧を開始する前に `evidence.priorFailure` を確認して新しいキーを使用してください。
 - 他のウィンドウに遮られたウィンドウの画像取得、セマンティック操作、互換バックグラウンドメッセージは、アプリ、バージョン、操作ごとの検証が必要です。未対応のセマンティック操作は送信前に停止し、ウィンドウメッセージやシステム入力へフォールバックしません。
 - 任意のアプリへの対応や、最小化中の前面相当操作は保証しません。
@@ -79,6 +82,8 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 ## 実行時制御
 
 - observe.start の応答が届かない場合は自動で再試行しないでください。成功するたびに別のセッションが作成され、上限に達すると既存のセッションが削除されることがあります。tools/list で observe.start、observe.snapshot、observe.events、observe.stop に付く destructiveHint=true は、ネイティブシグナルの取り出しを含む、セッションとその有限バッファの変更を示します。
+- observe.events の missedEvents は指定カーソル（既定値 0）以降に失われたイベント数、droppedEvents はセッションのバッファから削除された累計数です。missedEvents が正の場合は差分に依存する前にスナップショットを更新し、nextCursor で読み取りを再開します。
+- ネイティブイベントの取得に失敗した場合は、元のカーソルで cachedOnly=true、refresh=false を指定して observe.events を再実行します。保留中の信号を取り出さずに保存済みのイベントを読み取れます。生のイベントには standard を使用し、ページを読んでからカーソルを進めます。
 - WINDOWS_CONTROL_MCP_PROFILE の既定値は manual です。capabilities.list に includeHidden=true を指定すると追加の有効化条件を確認できます。
 - ブラウザー DOM には WINDOWS_CONTROL_MCP_DOM_CDP_URL を指定します。システム入力には intrusive 経路への明示的な承認が必要で、失敗時に再送しません。
 - dom.find と DOM の target.resolve は解決時に空でないページ条件をすべて確認します。pageId は完全一致、pageUrl と pageTitle は大文字と小文字を区別する部分一致です。ページの WebSocket に直接接続した場合、接続先だけを確認し、タブを切り替えません。不一致なら dom_page_not_found、Target.getTargetInfo で確認できなければ dom_page_info_unavailable を返し、どちらも要素を検索しません。後者の場合は /json/list をサポートするループバック HTTP 接続を使用できます。条件なしの直接接続で返る direct は仮の値で、絞り込み用のページ ID ではありません。

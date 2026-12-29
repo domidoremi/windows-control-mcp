@@ -18,12 +18,40 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        os: [windows-latest, windows-2022]
+        os: [windows-latest, windows-2022, windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - name: Report native capture session
+        shell: pwsh
+        run: |
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class CaptureSession {
+              [StructLayout(LayoutKind.Sequential)]
+              public struct Flags { public int Inherit; public int Reserved; public uint Value; }
+              [DllImport("user32.dll")]
+              public static extern IntPtr GetProcessWindowStation();
+              [DllImport("user32.dll", SetLastError = true)]
+              public static extern bool GetUserObjectInformationW(IntPtr handle, int index, out Flags flags, int size, out int needed);
+              [DllImport("user32.dll", SetLastError = true)]
+              public static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+              [DllImport("user32.dll")]
+              public static extern bool CloseDesktop(IntPtr desktop);
+          }
+          '@
+          $stationFlags = [CaptureSession+Flags]::new()
+          $needed = 0
+          $station = [CaptureSession]::GetProcessWindowStation()
+          $read = [CaptureSession]::GetUserObjectInformationW($station, 1, [ref]$stationFlags, 12, [ref]$needed)
+          $desktop = [CaptureSession]::OpenInputDesktop(0, $false, 1)
+          $desktopError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+          Write-Host "sessionId=$((Get-Process -Id $PID).SessionId) stationFlagsRead=$read stationVisible=$(($stationFlags.Value -band 1) -ne 0) inputDesktopAvailable=$($desktop -ne [IntPtr]::Zero) inputDesktopError=$desktopError"
+          if ($desktop -ne [IntPtr]::Zero) { [void][CaptureSession]::CloseDesktop($desktop) }
+          Get-Process dwm,explorer -ErrorAction SilentlyContinue | Select-Object ProcessName,SessionId
       - name: Build debug executables for worker and stdio tests
         run: cargo build --locked --workspace -j 1
         working-directory: native/rust

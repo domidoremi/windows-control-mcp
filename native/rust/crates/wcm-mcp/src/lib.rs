@@ -1919,6 +1919,29 @@ mod tests {
     }
 
     #[test]
+    fn stdio_replay_only_reports_a_missing_receipt_without_starting_workflow() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let request = json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"workflow.run", "arguments":{
+                "steps":[{"tool":"health", "arguments":{}}],
+                "idempotencyKey":"lost-response", "replayOnly":true
+            }}
+        });
+        let mut output = Vec::new();
+        Server::new(&runtime).serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        let result = &response["result"];
+        assert_eq!(result["isError"], true);
+        let receipt = &result["structuredContent"];
+        assert_eq!(receipt["error"]["recoverable"], false);
+        assert_eq!(receipt["evidence"]["degradedReason"], "idempotency_receipt_unavailable");
+        assert_eq!(receipt["evidence"]["stepsRun"], 0);
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
     fn stdio_workflow_health_summary_and_replay_keep_existing_data_without_new_receipts() {
         let audit_dir = WorkflowAuditDir::new();
         let runtime = Runtime::new(audit_dir.runtime_env());
