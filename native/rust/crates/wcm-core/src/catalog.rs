@@ -1012,7 +1012,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "audit.query",
             title: "Query Audit",
-            description: "Query local audit records newest first. scanComplete covers only the current log. scanTruncated means limit or maxScan left older lines unchecked. unreadableRecords counts invalid lines and, with since, missing or invalid timestamps. Use standard evidence for records. Filter workflow.run by idempotencyKey with includeSummary=true. Check summary.adminRequestIds and observationSessionIds even on failure. For observe.stop only, check observationCleanupSessionId. IDs are historical. Failed runs can include failedStepIndex (zero-based), failedStep and sideEffectObserved (includes uncertain dispatch). Missing IDs or a false flag do not prove retry safety.",
+            description: "Query local audit records newest first. Use standard evidence for records. When scanTruncated=true, pass nextCursor as cursor even if count=0. unreadableRecords counts invalid lines on this page and, with since, missing or invalid timestamps. scanComplete requires reaching the start of the log without unreadable records on any page. Filter workflow.run by idempotencyKey with includeSummary=true. Check summary.adminRequestIds and observationSessionIds even on failure. For observe.stop only, check observationCleanupSessionId. IDs are historical. Failed runs can include summary.failedStepIndex (zero-based), failedStep and sideEffectObserved (includes uncertain dispatch). Missing IDs or a false flag do not prove retry safety.",
             capability: "audit.query",
             provider: "audit",
             risk: ToolRisk::Read,
@@ -1028,6 +1028,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "action": { "type": "string" },
                     "outcome": { "type": "string", "enum": ["success", "failure"] },
                     "since": { "type": "string", "description": "Inclusive RFC 3339 timestamp with UTC offset (e.g. 2026-05-30T00:00:00Z). Blank disables the time filter." },
+                    "cursor": { "type": "string", "minLength": 1, "maxLength": 90, "description": "Use nextCursor with the same filters for older records. You may change limit, maxScan and includeSummary. Omit cursor to see new entries or restart after log replacement." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
                     "maxScan": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 200 },
                     "includeSummary": { "type": "boolean", "default": false }
