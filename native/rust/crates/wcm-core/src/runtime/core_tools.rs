@@ -1162,6 +1162,14 @@ impl Runtime {
                 );
             }
         };
+        let cached_only = match args.get("cachedOnly") {
+            None | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) if !refresh && !include_frame_diff => true,
+            _ => return self.observe_read_validation_failure(
+                tool, started_at, "$.cachedOnly",
+                "observe.snapshot.cachedOnly must be boolean and requires refresh=false and includeFrameDiff=false when true.",
+            ),
+        };
         let minimized_strategy = match args.get("minimizedStrategy") {
             None => screenshot::MinimizedStrategy::ReportOnly,
             Some(Value::String(raw)) if raw == "report_only" => screenshot::MinimizedStrategy::ReportOnly,
@@ -1253,11 +1261,12 @@ impl Runtime {
             session
         };
 
-        let native_status = match self.drain_native_events(
-            &mut session,
-            window_refresh_applied,
-            Some(&mut delta_events),
-        ) {
+        let drain = if cached_only {
+            Ok(None)
+        } else {
+            self.drain_native_events(&mut session, window_refresh_applied, Some(&mut delta_events))
+        };
+        let native_status = match drain {
             Ok(status) => status,
             Err(mut error) => {
                 attach_observation_receipts(&mut error.payload, delta_events.iter());
@@ -1304,6 +1313,10 @@ impl Runtime {
             }),
         );
         let mut evidence = JsonObject::new();
+        if cached_only {
+            data.insert("cachedOnly".to_string(), json!(true));
+            evidence.insert("nativeEventBufferDrained".to_string(), json!(false));
+        }
         evidence.insert("cacheOnly".to_string(), json!(!(refresh || include_frame_diff || native_drained)));
         evidence.insert("refreshed".to_string(), json!(refresh || include_frame_diff || native_drained));
         evidence.insert("windowRefreshApplied".to_string(), json!(window_refresh_applied));
@@ -5054,6 +5067,25 @@ mod tests {
         assert_observation_only(&snapshot);
     }
 
+    #[test]
+    fn cached_snapshot_rejects_ambiguous_reads_before_session_lookup() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for args in [
+            json!({"sessionId":"missing", "cachedOnly":null}),
+            json!({"sessionId":"missing", "cachedOnly":"true"}),
+            json!({"sessionId":"missing", "cachedOnly":true, "refresh":true}),
+            json!({"sessionId":"missing", "cachedOnly":true, "includeFrameDiff":true,
+                   "windowHandleHash":"test", "minimizedStrategy":"background_wake"}),
+        ] {
+            let failure = runtime.run_tool("observe.snapshot", &args);
+            assert_eq!(failure["error"]["code"], "validation_failed");
+            assert_eq!(failure["evidence"]["inputPath"], "$.cachedOnly");
+            for flag in ["windowRefreshApplied", "nativeEventBufferDrained", "captureAttempted", "minimizedWakeAttempted"] {
+                assert_eq!(failure["evidence"][flag], false, "{args}: {flag}");
+            }
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn native_snapshot_and_events_assign_each_signal_once_in_queue_order() {
@@ -5063,6 +5095,15 @@ mod tests {
         original.native_uia = Some(native.clone());
         store_native_session(&runtime, original);
         native.test_only_record("uia_property_changed");
+        let cached = runtime.run_tool("observe.snapshot", &json!({"sessionId":"test", "cachedOnly":true}));
+        assert_eq!(cached["ok"], true);
+        assert_eq!(cached["data"]["eventCursor"], 0);
+        assert!(cached["data"].get("deltaEvents").is_none());
+        let summary = assert_observation_only(&cached);
+        assert_eq!(summary["summary"]["cachedOnly"], true);
+        assert_eq!(summary["evidence"]["cacheOnly"], true);
+        assert_eq!(summary["evidence"]["refreshed"], false);
+        assert_eq!(summary["evidence"]["nativeEventBufferDrained"], false);
         let args = json!({"sessionId":"test", "refresh":false});
         let snapshot = runtime.observe_snapshot_dispatch(
             &crate::catalog::tool_by_name("observe.snapshot").unwrap(), now_ms(), args.as_object().unwrap(),
@@ -5673,18 +5714,21 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn workflow_native_drain_consumes_key_but_cached_page_does_not() {
+    fn workflow_native_drain_consumes_key_but_cached_reads_do_not() {
         let mut env = crate::RuntimeEnv::new();
         env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
         let runtime = Runtime::new(env);
         let mut observed = session();
         observed.native_uia = Some(uia_events::NativeSubscription::test_only_lease());
         store_native_session(&runtime, observed);
-        for cached in [true, false] {
+        for (tool, cached) in [
+            ("observe.events", true), ("observe.events", false),
+            ("observe.snapshot", true), ("observe.snapshot", false),
+        ] {
             let plan = json!({
-                "idempotencyKey": format!("observe-drain-{cached}"),
+                "idempotencyKey": format!("observe-drain-{tool}-{cached}"),
                 "steps": [
-                    {"tool":"observe.events", "arguments":{"sessionId":"test", "cachedOnly":cached}},
+                    {"tool":tool, "arguments":{"sessionId":"test", "cachedOnly":cached}},
                     {"tool":"observe.events", "arguments":{"sessionId":"missing"}}
                 ]
             });

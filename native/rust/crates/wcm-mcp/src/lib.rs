@@ -2670,6 +2670,8 @@ mod tests {
             ("maa.run", json!({ "pipeline": "bad" }), "$.pipeline", "pipelineExecuted"),
             ("dom.find", json!({ "selector": 123 }), "$.selector", "domEvaluateAttempted"),
             ("observe.snapshot", json!({ "sessionId": 1 }), "$.sessionId", "windowRefreshApplied"),
+            ("observe.snapshot", json!({ "sessionId": "missing", "cachedOnly": "true" }), "$.cachedOnly", "nativeEventBufferDrained"),
+            ("observe.snapshot", json!({ "sessionId": "missing", "cachedOnly": true, "refresh": true }), "$.cachedOnly", "windowRefreshApplied"),
             ("observe.start", json!({ "windowHandleHash": "", "hints": {"windowHandleHash": "hint"} }), "$.windowHandleHash", "sessionStored"),
             ("observe.start", json!({ "hints": {"windowHandleHash": ""} }), "$.hints.windowHandleHash", "nativeUiaSubscriptionAttempted"),
             ("observe.snapshot", json!({ "sessionId": "missing", "windowHandleHash": " " }), "$.windowHandleHash", "captureAttempted"),
