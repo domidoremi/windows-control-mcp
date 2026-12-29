@@ -366,7 +366,7 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
-        let mut requested: Vec<String> = Vec::new();
+        let mut requested = Vec::new();
         if let Some(providers_val) = args.get("providers") {
             let Some(items) = providers_val.as_array() else {
                 let mut res = self.validation_failure(
@@ -395,7 +395,7 @@ impl Runtime {
                     }
                     return res;
                 };
-                requested.push(name.to_string());
+                requested.push(name);
             }
         }
 
@@ -416,7 +416,7 @@ impl Runtime {
             ("agent", if self.agent_hosted { "running" } else { "unknown" }),
         ];
         for (provider_name, status) in all_statuses {
-            if requested.is_empty() || requested.iter().any(|r| r == provider_name) {
+            if requested.is_empty() || requested.contains(&provider_name) {
                 providers.insert(
                     provider_name.to_string(),
                     json!({
@@ -437,14 +437,27 @@ impl Runtime {
         }
 
         let mut data = JsonObject::new();
+        // A capability's provider may not have a health entry. Keep any matched statuses.
+        let mut unmatched = requested.iter().enumerate()
+            .filter_map(|(index, name)| (!providers.contains_key(*name)).then_some(index))
+            .peekable();
+        let first_unmatched = unmatched.peek().copied();
+        data.insert("unmatchedProviderCount".to_string(), json!(unmatched.count()));
         data.insert("providers".to_string(), Value::Object(providers));
-        if requested.is_empty() || requested.iter().any(|provider| provider == "uia") {
+        if requested.is_empty() || requested.contains(&"uia") {
             data.insert("nativeUiaEvents".to_string(), json!(uia_events::registry_status()));
         }
         let mut evidence = JsonObject::new();
         evidence.insert("requested".to_string(), json!(requested));
         evidence.insert("nativeRuntime".to_string(), json!("rust"));
-        success(tool, started_at, data, evidence)
+        let mut result = success(tool, started_at, data, evidence);
+        if let Some(index) = first_unmatched {
+            let names = all_statuses.map(|(name, _)| name).join(", ");
+            result.insert("warnings".to_string(), json!([format!(
+                "No health entry for $.providers[{index}]. Supported names (case-sensitive): {names}."
+            )]));
+        }
+        result
     }
 
     pub(super) fn observe_start(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
@@ -8479,6 +8492,37 @@ mod tests {
             assert_eq!(ev["matched"], json!(false), "{bad_wait}");
             assert_eq!(ev["conditionVerified"], json!(false), "{bad_wait}");
             assert_eq!(ev["verified"], json!(false), "{bad_wait}");
+        }
+    }
+
+    #[test]
+    fn provider_health_warns_about_unmatched_filters_without_dropping_known_results() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for (names, count, path, has_core) in [
+            (json!(["typo"]), 1, "$.providers[0]", false),
+            (json!(["core", "typo", "core", "UIA"]), 2, "$.providers[1]", true),
+        ] {
+            let result = runtime.run_tool("provider.health", &json!({ "providers": names }));
+            assert_eq!(result["ok"], true);
+            assert_eq!(result["evidence"]["requested"], names);
+            assert!(result["data"].get("nativeUiaEvents").is_none());
+            let summary = crate::result::apply_evidence_level(result, None, None);
+            assert_eq!(summary["summary"]["unmatchedProviderCount"], count);
+            let providers = summary["summary"]["providers"].as_object().unwrap();
+            assert_eq!(providers.len(), usize::from(has_core));
+            if has_core {
+                assert_eq!(providers["core"]["status"], "available");
+            }
+            assert_eq!(summary["warningCount"], 1);
+            let warning = summary["warnings"][0].as_str().unwrap();
+            assert!(warning.contains(path) && warning.contains("uia"));
+            assert!(!warning.contains("typo"));
+        }
+        for args in [json!({}), json!({ "providers": [] }), json!({ "providers": ["core", "core"] })] {
+            let result = runtime.run_tool("provider.health", &args);
+            assert_eq!(result["data"]["providers"]["core"]["status"], "available");
+            assert_eq!(result["data"]["unmatchedProviderCount"], 0);
+            assert_eq!(result["warnings"], json!([]));
         }
     }
 }

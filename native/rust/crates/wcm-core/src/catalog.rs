@@ -242,7 +242,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "providers": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional provider names to filter."
+                        "description": "Filter health entries by case-sensitive name. Omit or pass [] for all. Unmatched entries are counted in unmatchedProviderCount and produce one warning; matching statuses are still returned."
                     }
                 }),
                 &[],
