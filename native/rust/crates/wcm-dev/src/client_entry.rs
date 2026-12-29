@@ -241,6 +241,14 @@ pub fn normalize_path_text(input: &str) -> String {
 }
 
 pub fn args_match(actual: &[String], expected: &[String]) -> bool {
+    // The binary accepts --stdio directly. With cargo run it must follow --.
+    let actual = match (expected, actual) {
+        ([], [flag]) if flag == "--stdio" => return true,
+        ([run, .., bin, name], [cargo @ .., separator, flag])
+            if run == "run" && bin == "--bin" && name == MCP_BIN_NAME
+                && separator == "--" && flag == "--stdio" => cargo,
+        _ => actual,
+    };
     if actual.len() != expected.len() {
         return false;
     }
@@ -290,6 +298,29 @@ mod tests {
         assert!(args_match(&extended, &expected));
         assert!(!args_match(&extended, &relative));
         assert!(!args_match(&other, &expected));
+    }
+
+    #[test]
+    fn explicit_stdio_matches_only_at_the_server_argument_boundary() {
+        let cargo = ["run", "--quiet", "--manifest-path", "Cargo.toml", "--bin", MCP_BIN_NAME]
+            .map(str::to_owned);
+        assert!(args_match(&["--stdio".to_owned()], &[]));
+        for (tail, valid) in [
+            (&["--", "--stdio"][..], true),
+            (&["--stdio"], false),
+            (&["--", "--help"], false),
+            (&["--", "--stdio", "--stdio"], false),
+        ] {
+            let mut args = cargo.to_vec();
+            args.extend(tail.iter().map(|s| s.to_string()));
+            assert_eq!(args_match(&args, &cargo), valid, "{tail:?}");
+        }
+        for flags in [&["--help"][..], &["--version"], &["--", "--stdio"], &["--stdio", "--stdio"]] {
+            let args: Vec<_> = flags.iter().map(|s| s.to_string()).collect();
+            assert!(!args_match(&args, &[]));
+        }
+        let other = ["run", "--bin", "other", "--", "--stdio"].map(str::to_owned);
+        assert!(!args_match(&other, &other[..3]));
     }
 
     #[test]
