@@ -332,7 +332,7 @@ fn isolated_control_fixture() {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HMENU, MSG, RegisterClassW,
-        SetWindowTextW, ShowWindow, TranslateMessage, WM_COMMAND, WM_PAINT, WNDCLASSW, WS_CHILD,
+        PostMessageW, SetWindowTextW, ShowWindow, TranslateMessage, WM_APP, WM_COMMAND, WM_PAINT, WNDCLASSW, WS_CHILD,
         WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
 
@@ -368,7 +368,7 @@ fn isolated_control_fixture() {
         unsafe { DefWindowProcW(hwnd, message, wp, lp) }
     }
     let class = wide("WcmOwnedDesktopNativeControlFixture");
-    let title = wide(CONTROL_TITLE);
+    let title = wide("Wcm isolated native control starting");
     let wnd = WNDCLASSW {
         lpfnWndProc: Some(proc),
         lpszClassName: PCWSTR(class.as_ptr()),
@@ -412,11 +412,18 @@ fn isolated_control_fixture() {
     }
     .unwrap();
     let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    // Publish readiness only after the button exists and the owner pumps messages.
+    unsafe { PostMessageW(Some(hwnd), WM_APP, WPARAM(0), LPARAM(0)) }.unwrap();
     let mut message = MSG::default();
     loop {
         let status = unsafe { GetMessageW(&mut message, None, 0, 0) };
         if status.0 <= 0 {
             break;
+        }
+        if message.hwnd == hwnd && message.message == WM_APP {
+            let ready = wide(CONTROL_TITLE);
+            unsafe { SetWindowTextW(hwnd, PCWSTR(ready.as_ptr())) }.unwrap();
+            continue;
         }
         let _ = unsafe { TranslateMessage(&message) };
         let _ = unsafe { DispatchMessageW(&message) };
