@@ -1,0 +1,77 @@
+name: Rust tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  workspace-tests:
+    name: Rust workspace tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        # Exercise the declared Windows 10/11 client platform, including live WGC.
+        # Server runners fail CreateForWindow before the required capture assertions.
+        os: [windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Report native capture session
+        shell: pwsh
+        run: |
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class CaptureSession {
+              [StructLayout(LayoutKind.Sequential)]
+              public struct Flags { public int Inherit; public int Reserved; public uint Value; }
+              [DllImport("user32.dll")]
+              public static extern IntPtr GetProcessWindowStation();
+              [DllImport("user32.dll", SetLastError = true)]
+              public static extern bool GetUserObjectInformationW(IntPtr handle, int index, out Flags flags, int size, out int needed);
+              [DllImport("user32.dll", SetLastError = true)]
+              public static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+              [DllImport("user32.dll")]
+              public static extern bool CloseDesktop(IntPtr desktop);
+          }
+          '@
+          $stationFlags = [CaptureSession+Flags]::new()
+          $needed = 0
+          $station = [CaptureSession]::GetProcessWindowStation()
+          $read = [CaptureSession]::GetUserObjectInformationW($station, 1, [ref]$stationFlags, 12, [ref]$needed)
+          $desktop = [CaptureSession]::OpenInputDesktop(0, $false, 1)
+          $desktopError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+          Write-Host "sessionId=$((Get-Process -Id $PID).SessionId) stationFlagsRead=$read stationVisible=$(($stationFlags.Value -band 1) -ne 0) inputDesktopAvailable=$($desktop -ne [IntPtr]::Zero) inputDesktopError=$desktopError"
+          if ($desktop -ne [IntPtr]::Zero) { [void][CaptureSession]::CloseDesktop($desktop) }
+          Get-Process dwm,explorer -ErrorAction SilentlyContinue | Select-Object ProcessName,SessionId
+      - name: Build debug executables for worker and stdio tests
+        run: cargo build --locked --workspace -j 1
+        working-directory: native/rust
+      - name: Test workspace
+        env:
+          # Native tests share a desktop and a process-wide PrintWindow worker.
+          RUST_TEST_THREADS: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked --workspace -j 1 2>&1 | ForEach-Object {
+            Write-Host $_
+            if ("$_" -cmatch '^test ([A-Za-z0-9_:]+) \.\.\. FAILED$') {
+              Write-Host "::error title=Rust test failed::$($Matches[1])"
+            }
+            if ("$_" -cmatch "^thread '([A-Za-z0-9_:]+)'(?: \([0-9]+\))? panicked at (crates[\\/][A-Za-z0-9_.\\/-]+\.rs):([0-9]+):([0-9]+):$") {
+              $source = $Matches[2].Replace('\', '/')
+              Write-Host "::error file=native/rust/$source,line=$($Matches[3]),col=$($Matches[4]),title=Rust panic::$($Matches[1]) at $source`:$($Matches[3])"
+            }
+          }
+          exit $LASTEXITCODE
+        working-directory: native/rust
