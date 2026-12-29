@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use serde_json::{Value, json};
 
@@ -196,7 +196,7 @@ fn add_mcp_response_control_properties(schema: &mut JsonObject) {
     schema.insert("properties".to_string(), Value::Object(properties));
 }
 
-// Only the raw definitions are shared. Visibility always depends on the calling runtime.
+// Definitions are immutable. Visibility always depends on the calling runtime.
 pub(crate) static TOOL_CATALOG: LazyLock<Vec<ToolDefinition>> = LazyLock::new(build_tool_catalog);
 
 pub fn tool_catalog() -> Vec<ToolDefinition> {
@@ -1097,7 +1097,11 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
 }
 
 pub fn tool_by_name(name: &str) -> Option<ToolDefinition> {
-    TOOL_CATALOG.iter().find(|tool| tool.name == name).cloned()
+    tool_by_name_ref(name).cloned()
+}
+
+pub(crate) fn tool_by_name_ref(name: &str) -> Option<&'static ToolDefinition> {
+    TOOL_CATALOG.iter().find(|tool| tool.name == name)
 }
 
 pub fn resolve_automation_profile(env: &RuntimeEnv) -> &'static str {
@@ -1200,11 +1204,22 @@ pub fn list_visible_tool_definitions(env: &RuntimeEnv) -> Vec<ToolDefinition> {
 }
 
 pub fn list_mcp_tool_definitions(env: &RuntimeEnv) -> Vec<ToolDefinition> {
-    let mut tools = list_visible_tool_definitions(env);
-    for tool in &mut tools {
-        add_mcp_response_control_properties(&mut tool.input_schema);
-    }
-    tools
+    iter_visible_tools(env).map(mcp_tool_definition).collect()
+}
+
+fn mcp_tool_definition(raw: &ToolDefinition) -> ToolDefinition {
+    let mut tool = raw.clone();
+    add_mcp_response_control_properties(&mut tool.input_schema);
+    tool
+}
+
+pub fn visible_mcp_tool_by_name(name: &str, env: &RuntimeEnv) -> Option<&'static ToolDefinition> {
+    // One slot per catalog entry: a first call to health need not copy every schema.
+    static MCP_TOOLS: LazyLock<Vec<OnceLock<ToolDefinition>>> = LazyLock::new(|| {
+        TOOL_CATALOG.iter().map(|_| OnceLock::new()).collect()
+    });
+    let (index, raw) = TOOL_CATALOG.iter().enumerate().find(|(_, tool)| tool.name == name)?;
+    is_tool_enabled(raw, env).then(|| MCP_TOOLS[index].get_or_init(|| mcp_tool_definition(raw)))
 }
 
 pub fn profile_gate_manifest(profile: &str) -> JsonObject {
@@ -1465,6 +1480,29 @@ mod tests {
         let next = list_mcp_tool_definitions(&RuntimeEnv::new());
         assert!(next[0].input_schema["properties"].get("extra").is_none());
         assert!(tool_by_name("missing.tool").is_none());
+    }
+
+    #[test]
+    fn shared_call_schemas_match_the_published_catalog_and_respect_each_runtime() {
+        let enabled: RuntimeEnv = TOOL_CATALOG
+            .iter()
+            .filter_map(|tool| tool.enable_env)
+            .map(|key| (key.to_string(), "1".to_string()))
+            .collect();
+        let manual = RuntimeEnv::new();
+        let published = list_mcp_tool_definitions(&enabled);
+        assert_eq!(published.len(), TOOL_CATALOG.len());
+        for tool in published {
+            let shared = visible_mcp_tool_by_name(tool.name, &enabled).unwrap();
+            assert_eq!(shared.name, tool.name);
+            assert_eq!(shared.input_schema, tool.input_schema, "{}", tool.name);
+            assert_eq!(
+                visible_mcp_tool_by_name(tool.name, &manual).is_some(),
+                tool.default_visible,
+                "{}", tool.name,
+            );
+        }
+        assert!(visible_mcp_tool_by_name("missing.tool", &enabled).is_none());
     }
 
     #[test]

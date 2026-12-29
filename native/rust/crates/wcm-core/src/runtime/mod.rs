@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::catalog::{
     is_explicit_env_only_tool_name, is_tool_enabled, is_tool_enabled_by_profile,
     is_trusted_full_auto, list_mcp_tool_definitions, list_profile_gate_profiles, list_visible_tool_definitions,
-    resolve_automation_profile, tool_by_name, TOOL_CATALOG,
+    resolve_automation_profile, tool_by_name_ref, TOOL_CATALOG,
 };
 use crate::providers::ProviderError;
 use crate::result::{failure, now_ms};
@@ -647,7 +647,7 @@ impl Runtime {
 
     pub fn run_tool(&self, name: &str, raw_args: &Value) -> JsonObject {
         let started_at = now_ms();
-        let Some(tool) = tool_by_name(name) else {
+        let Some(tool) = tool_by_name_ref(name) else {
             let unknown = unknown_tool();
             let mut ev = JsonObject::new();
             ev.insert("name".to_string(), json!(name));
@@ -662,7 +662,7 @@ impl Runtime {
             );
         };
 
-        if !is_tool_enabled(&tool, &self.env) {
+        if !is_tool_enabled(tool, &self.env) {
             let enable_env = tool.enable_env.unwrap_or("");
             let profile_gate_profiles = list_profile_gate_profiles(tool.name);
             let recovery_summary = json!({
@@ -703,7 +703,7 @@ impl Runtime {
                 }),
             );
             return failure(
-                &tool,
+                tool,
                 started_at,
                 "capability_disabled",
                 format!("{} is hidden because {} is disabled.", tool.name, tool.capability),
@@ -714,13 +714,13 @@ impl Runtime {
         }
         if !raw_args.is_object() && !raw_args.is_null() {
             let mut res = self.validation_failure(
-                &tool,
+                tool,
                 started_at,
                 &format!("{name} requires a JSON object arguments payload."),
             );
             if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
                 ev.insert("inputPath".to_string(), json!("$"));
-                populate_pre_dispatch_validation_evidence(&tool, raw_args, "$", ev);
+                populate_pre_dispatch_validation_evidence(tool, raw_args, "$", ev);
             }
             return res;
         }
@@ -739,54 +739,54 @@ impl Runtime {
         {
             let input_path = format!("$.{unknown_key}");
             let mut res = self.validation_failure(
-                &tool,
+                tool,
                 started_at,
                 &format!("Unsupported {name} field '{unknown_key}'."),
             );
             if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
                 ev.insert("inputPath".to_string(), json!(input_path));
-                populate_pre_dispatch_validation_evidence(&tool, raw_args, &input_path, ev);
+                populate_pre_dispatch_validation_evidence(tool, raw_args, &input_path, ev);
             }
             return res;
         }
 
         match name {
-            "health" => self.health(&tool, started_at),
-            "capabilities.list" => self.capabilities(&tool, started_at, &args),
-            "provider.health" => self.provider_health(&tool, started_at, &args),
-            "observe.start" => self.observe_start(&tool, started_at, &args),
-            "observe.snapshot" => self.observe_snapshot(&tool, started_at, &args),
-            "observe.events" => self.observe_events(&tool, started_at, &args),
-            "observe.stop" => self.observe_stop(&tool, started_at, &args),
-            "observe.waitFor" => self.observe_wait_for(&tool, started_at, &args),
-            "window.list" => self.window_list(&tool, started_at, &args),
-            "window.active" => self.window_active(&tool, started_at),
-            "window.isolation" => self.window_isolation(&tool, started_at, &args),
-            "isolation.session" => self.isolation_session(&tool, started_at, &args),
-            "window.focus" => self.window_focus(&tool, started_at, &args),
-            "window.restore" => self.window_restore(&tool, started_at, &args),
-            "clipboard.get" => self.clipboard_get(&tool, started_at, &args),
-            "clipboard.set" => self.clipboard_set(&tool, started_at, &args),
-            "pointer.move" => self.pointer_move(&tool, started_at, &args),
-            "pointer.click" => self.pointer_click(&tool, started_at, &args),
-            "input.type" => self.input_type(&tool, started_at, &args),
-            "input.key" => self.input_key(&tool, started_at, &args),
-            "screenshot.capture" => self.screenshot_capture(&tool, started_at, &args),
-            "target.resolve" => self.target_resolve(&tool, started_at, &args),
-            "target.preview" => self.target_preview(&tool, started_at, &args),
-            "action.click" => self.action_click(&tool, started_at, &args),
-            "action.scroll" => self.action_scroll(&tool, started_at, &args),
-            "action.interact" => self.action_interact(&tool, started_at, &args),
-            "action.setValue" => self.action_set_value(&tool, started_at, &args),
-            "action.select" => self.action_select(&tool, started_at, &args),
-            "dom.find" => self.dom_find(&tool, started_at, &args),
-            "maa.run" => self.maa_run(&tool, started_at, &args),
-            "exec.run" => self.exec_run(&tool, started_at, &args),
-            "admin.request" => self.admin_request(&tool, started_at, &args),
-            "audit.query" => self.audit_query(&tool, started_at, &args),
-            "automation.step" => self.automation_step(&tool, started_at, &args),
-            "workflow.run" => self.workflow_run(&tool, started_at, &args),
-            _ => self.dispatch_provider_tool(&tool, started_at, &args),
+            "health" => self.health(tool, started_at),
+            "capabilities.list" => self.capabilities(tool, started_at, &args),
+            "provider.health" => self.provider_health(tool, started_at, &args),
+            "observe.start" => self.observe_start(tool, started_at, &args),
+            "observe.snapshot" => self.observe_snapshot(tool, started_at, &args),
+            "observe.events" => self.observe_events(tool, started_at, &args),
+            "observe.stop" => self.observe_stop(tool, started_at, &args),
+            "observe.waitFor" => self.observe_wait_for(tool, started_at, &args),
+            "window.list" => self.window_list(tool, started_at, &args),
+            "window.active" => self.window_active(tool, started_at),
+            "window.isolation" => self.window_isolation(tool, started_at, &args),
+            "isolation.session" => self.isolation_session(tool, started_at, &args),
+            "window.focus" => self.window_focus(tool, started_at, &args),
+            "window.restore" => self.window_restore(tool, started_at, &args),
+            "clipboard.get" => self.clipboard_get(tool, started_at, &args),
+            "clipboard.set" => self.clipboard_set(tool, started_at, &args),
+            "pointer.move" => self.pointer_move(tool, started_at, &args),
+            "pointer.click" => self.pointer_click(tool, started_at, &args),
+            "input.type" => self.input_type(tool, started_at, &args),
+            "input.key" => self.input_key(tool, started_at, &args),
+            "screenshot.capture" => self.screenshot_capture(tool, started_at, &args),
+            "target.resolve" => self.target_resolve(tool, started_at, &args),
+            "target.preview" => self.target_preview(tool, started_at, &args),
+            "action.click" => self.action_click(tool, started_at, &args),
+            "action.scroll" => self.action_scroll(tool, started_at, &args),
+            "action.interact" => self.action_interact(tool, started_at, &args),
+            "action.setValue" => self.action_set_value(tool, started_at, &args),
+            "action.select" => self.action_select(tool, started_at, &args),
+            "dom.find" => self.dom_find(tool, started_at, &args),
+            "maa.run" => self.maa_run(tool, started_at, &args),
+            "exec.run" => self.exec_run(tool, started_at, &args),
+            "admin.request" => self.admin_request(tool, started_at, &args),
+            "audit.query" => self.audit_query(tool, started_at, &args),
+            "automation.step" => self.automation_step(tool, started_at, &args),
+            "workflow.run" => self.workflow_run(tool, started_at, &args),
+            _ => self.dispatch_provider_tool(tool, started_at, &args),
         }
     }
 
@@ -1409,6 +1409,7 @@ fn extract_xy(args: &JsonObject) -> Result<(i32, i32), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::tool_by_name;
 
     fn test_session(id: &str, expires_at: i64) -> ObservationSession {
         let now = now_ms();
