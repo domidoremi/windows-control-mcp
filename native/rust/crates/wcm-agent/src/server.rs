@@ -35,7 +35,7 @@ impl AgentServer {
         Ok(Self {
             listener,
             local_addr,
-            runtime: Arc::new(runtime),
+            runtime: Arc::new(runtime.with_agent_host()),
             token: Arc::new(token),
             started_at: now_ms(),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -464,6 +464,34 @@ mod tests {
         assert!(!constant_time_eq(b"secret-123", b"secret-12"));
         assert!(!constant_time_eq(b"", b"a"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn provider_health_reports_the_running_agent_host() {
+        let (addr, shutdown, handle) = start_test_server("test", 8);
+        let health = send_raw(addr, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let body = json!({
+            "name": "provider.health",
+            "arguments": { "providers": ["agent"] },
+            "evidenceLevel": "standard",
+        })
+        .to_string();
+        let request = format!(
+            "POST /call HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (status, result) = send_raw(addr, request.as_bytes());
+        shutdown.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        assert_eq!(health.0, 200);
+        assert_eq!(status, 200);
+        assert_eq!(result["ok"], true);
+        let providers = &result["data"]["providers"];
+        assert_eq!(providers.as_object().unwrap().len(), 1);
+        assert_eq!(providers["agent"]["status"], "running");
+        assert_eq!(providers["agent"]["hostedByCurrentProcess"], true);
+        assert_eq!(providers["agent"]["pid"], health.1["pid"]);
     }
 
     #[test]

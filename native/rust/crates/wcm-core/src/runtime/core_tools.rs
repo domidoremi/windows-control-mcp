@@ -413,7 +413,7 @@ impl Runtime {
                 },
             ),
             ("maa", if maa::maa_mode(&self.env) == "mock" { "mock" } else if cfg!(windows) { "available" } else { "unavailable" }),
-            ("agent", "stopped"),
+            ("agent", if self.agent_hosted { "running" } else { "unknown" }),
         ];
         for (provider_name, status) in all_statuses {
             if requested.is_empty() || requested.iter().any(|r| r == provider_name) {
@@ -425,6 +425,14 @@ impl Runtime {
                         "nativeRuntime": "rust",
                     }),
                 );
+            }
+        }
+
+        // Standalone runtimes do not probe or start an external Agent.
+        if let Some(agent) = providers.get_mut("agent") {
+            agent["hostedByCurrentProcess"] = json!(self.agent_hosted);
+            if self.agent_hosted {
+                agent["pid"] = json!(std::process::id());
             }
         }
 
@@ -8334,6 +8342,18 @@ mod tests {
         }
         for key in ["foregroundPreserved", "cursorPreserved"] {
             assert_eq!(start["evidence"].get(key), Some(&Value::Null));
+        }
+    }
+
+    #[test]
+    fn provider_health_does_not_assume_external_agent_status() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for args in [json!({}), json!({ "providers": ["agent"] })] {
+            let result = runtime.run_tool("provider.health", &args);
+            let agent = &result["data"]["providers"]["agent"];
+            assert_eq!(agent["status"], "unknown");
+            assert_eq!(agent["hostedByCurrentProcess"], false);
+            assert!(agent.get("pid").is_none());
         }
     }
 

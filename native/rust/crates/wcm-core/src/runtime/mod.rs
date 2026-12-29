@@ -246,6 +246,7 @@ impl RuntimeState {
 
 pub struct Runtime {
     env: RuntimeEnv,
+    agent_hosted: bool,
     state: RwLock<RuntimeState>,
     isolated_sessions: crate::providers::isolated_desktop::IsolationSessions,
 }
@@ -338,6 +339,7 @@ impl Runtime {
             .or_else(crate::providers::isolated_desktop::default_worker_executable);
         Self {
             env,
+            agent_hosted: false,
             state: RwLock::new(RuntimeState::default()),
             isolated_sessions: crate::providers::isolated_desktop::IsolationSessions::with_worker_executable(worker_executable),
         }
@@ -345,6 +347,12 @@ impl Runtime {
 
     pub fn from_os_env() -> Self {
         Self::new(runtime_env_from_os())
+    }
+
+    /// Marks this runtime as serving requests for a bound Agent listener.
+    pub fn with_agent_host(mut self) -> Self {
+        self.agent_hosted = true;
+        self
     }
 
     pub fn env(&self) -> &RuntimeEnv {
