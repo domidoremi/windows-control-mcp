@@ -253,6 +253,9 @@ pub fn summarize_data(value: Option<&Value>) -> JsonObject {
     let mut summary = JsonObject::new();
     for (key, field) in source {
         match field {
+            Value::String(text) if key == "pngBase64" => {
+                summary.insert("pngBase64Length".to_string(), json!(text.len()));
+            }
             Value::String(text) => {
                 if text.len() <= 160 {
                     summary.insert(key.clone(), Value::String(text.clone()));
@@ -366,6 +369,28 @@ fn json_size(value: &impl serde::Serialize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_summaries_keep_encoded_length_without_inline_pixels() {
+        for length in [96, 160, 256] {
+            let image = json!({"pngBase64": "A".repeat(length), "captureRoute": "dom"});
+            let metadata = json!({"pngBase64Length": length, "captureRoute": "dom"});
+            let result = json!({
+                "data": {"workerResult": image},
+                "evidence": {"screenshotResult": {"data": image}},
+            });
+            for level in [None, Some("standard"), Some("debug")] {
+                let output = apply_evidence_level(result.as_object().unwrap().clone(), level, None);
+                assert_eq!(output["summary"]["workerResult"], metadata);
+                if level.is_none() {
+                    assert!(!output.contains_key("data"));
+                    assert_eq!(output["evidence"]["screenshotResult"]["data"], metadata);
+                } else {
+                    assert_eq!(output["data"], result["data"]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn output_budget_matches_compact_json_without_counting_itself() {
