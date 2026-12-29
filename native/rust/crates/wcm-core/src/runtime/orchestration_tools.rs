@@ -756,9 +756,10 @@ impl Runtime {
                 None,
             );
             ev.insert("failedStep".to_string(), json!("target.resolve"));
-            let code = resolve_res
-                .get("error")
-                .and_then(|e| e.get("code"))
+            let resolve_error = resolve_res.get("error");
+            let recoverable = resolve_error.and_then(|e| e.get("recoverable"))
+                == Some(&Value::Bool(true));
+            let code = resolve_error.and_then(|e| e.get("code"))
                 .and_then(Value::as_str)
                 .unwrap_or("target_not_found");
             return failure(
@@ -766,9 +767,9 @@ impl Runtime {
                 started_at,
                 code,
                 "automation.step target.resolve failed.",
-                "Inspect resolveResult.error and resolveResult.evidence before retrying; the action was not executed.",
+                "Inspect resolveResult.error.nextAction and resolveResult.evidence before continuing; the action was not executed.",
                 ev,
-                true,
+                recoverable,
             );
         }
         let target_id = resolve_res
@@ -813,17 +814,18 @@ impl Runtime {
         }
 
         let observation_guidance = if action_not_dispatched {
-            "Inspect the failed observation and actionResult.evidence.dispatched before retrying."
+            "Inspect the failed observation's error.nextAction and actionResult.evidence.dispatched before continuing."
         } else {
-            "Do not repeat this step. Inspect actionResult.evidence.dispatched and the target state. Retry only the failed observation."
+            "Do not repeat this step. Inspect actionResult.evidence.dispatched and the target state, then follow the failed observation's error.nextAction."
         };
         let mut preview_res: Option<JsonObject> = None;
         if plan.verify_preview {
             let res = self.run_tool("target.preview", &json!({ "targetId": target_id }));
             if res.get("ok") != Some(&json!(true)) {
-                let code = res
-                    .get("error")
-                    .and_then(|e| e.get("code"))
+                let error = res.get("error");
+                let recoverable = action_not_dispatched
+                    && error.and_then(|e| e.get("recoverable")) == Some(&Value::Bool(true));
+                let code = error.and_then(|e| e.get("code"))
                     .and_then(Value::as_str)
                     .unwrap_or("internal_error");
                 let mut ev = automation_step_stage_evidence_with_verify(
@@ -841,7 +843,7 @@ impl Runtime {
                     "automation.step verify target.preview failed.",
                     observation_guidance,
                     ev,
-                    action_not_dispatched,
+                    recoverable,
                 );
             }
             preview_res = Some(res);
@@ -857,9 +859,10 @@ impl Runtime {
                 }),
             );
             if res.get("ok") != Some(&json!(true)) {
-                let code = res
-                    .get("error")
-                    .and_then(|e| e.get("code"))
+                let error = res.get("error");
+                let recoverable = action_not_dispatched
+                    && error.and_then(|e| e.get("recoverable")) == Some(&Value::Bool(true));
+                let code = error.and_then(|e| e.get("code"))
                     .and_then(Value::as_str)
                     .unwrap_or("internal_error");
                 let mut ev = automation_step_stage_evidence_with_verify(
@@ -877,7 +880,7 @@ impl Runtime {
                     "automation.step verify screenshot.capture failed.",
                     observation_guidance,
                     ev,
-                    action_not_dispatched,
+                    recoverable,
                 );
             }
             screenshot_res = Some(res);
@@ -1487,6 +1490,80 @@ mod tests {
     }
 
     #[test]
+    fn automation_step_preserves_resolve_failure_recoverability() {
+        for keyed in [false, true] {
+            for (resolve, code, path, recoverable) in [
+                (json!({"kind":"point"}), "validation_failed", "$.bounds", false),
+                (json!({"kind":"point", "sessionId":"missing-retry-session"}),
+                    "target_not_found", "$.sessionId", true),
+            ] {
+                let runtime = Runtime::new(crate::RuntimeEnv::new());
+                let mut args = json!({"resolve":resolve, "action":{"type":"preview"}});
+                if keyed {
+                    args["idempotencyKey"] = json!("resolve-retry");
+                }
+                let result = runtime.run_tool("automation.step", &args);
+                assert_eq!(result["ok"], false);
+                assert_eq!(result["error"]["code"], code);
+                let evidence = &result["evidence"];
+                assert_eq!(evidence["failedStep"], "target.resolve");
+                assert_eq!(evidence["resolveResult"]["error"]["recoverable"], recoverable);
+                assert_eq!(result["error"]["recoverable"], recoverable, "keyed={keyed}, {path}");
+                assert_eq!(evidence["resolveResult"]["evidence"]["inputPath"], path);
+                assert_eq!(evidence["stepsRun"], 1);
+                assert_eq!(evidence["actionAttempted"], false);
+                assert_eq!(evidence["dispatched"], false);
+                assert!(evidence.get("actionResult").is_none());
+                assert!(runtime.state.read().unwrap().targets.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn automation_step_preserves_screenshot_validation_failure_without_a_key() {
+        let runtime = Runtime::new(crate::RuntimeEnv::new());
+        let mut args = point_plan();
+        args.as_object_mut().unwrap().remove("idempotencyKey");
+        args["verify"] = json!({"screenshot":true});
+        let result = runtime.run_tool("automation.step", &args);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["error"]["code"], "validation_failed");
+        let evidence = &result["evidence"];
+        assert_eq!(evidence["failedStep"], "screenshot.capture");
+        assert_eq!(evidence["stepsRun"], 3);
+        assert_eq!(evidence["actionResult"]["evidence"]["dispatched"], false);
+        assert_eq!(evidence["screenshotResult"]["error"]["recoverable"], false);
+        assert_eq!(result["error"]["recoverable"], false);
+        assert_eq!(evidence["screenshotResult"]["evidence"]["captureAttempted"], false);
+    }
+
+    #[test]
+    fn automation_step_keeps_undispatched_throttled_screenshot_recoverable() {
+        for keyed in [false, true] {
+            let runtime = Runtime::new(crate::RuntimeEnv::new());
+            // Reserve the capture in memory; no real capture or window lookup may run.
+            runtime.state.write().unwrap().screenshot_in_flight = true;
+            let mut args = point_plan();
+            if !keyed {
+                args.as_object_mut().unwrap().remove("idempotencyKey");
+            }
+            args["resolve"]["windowHandleHash"] = json!("synthetic-throttled-window");
+            args["verify"] = json!({"screenshot":true});
+            let result = runtime.run_tool("automation.step", &args);
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["error"]["code"], "budget_exceeded");
+            assert_eq!(result["error"]["recoverable"], true);
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["failedStep"], "screenshot.capture");
+            assert_eq!(evidence["actionResult"]["evidence"]["dispatched"], false);
+            assert_eq!(evidence["screenshotResult"]["error"]["recoverable"], true);
+            assert_eq!(evidence["screenshotResult"]["evidence"]["degradedReason"], "screenshot_in_progress");
+            assert_eq!(evidence["screenshotResult"]["evidence"]["captureAttempted"], false);
+            assert_ne!(evidence.get("idempotencyKeyConsumed"), Some(&json!(true)));
+        }
+    }
+
+    #[test]
     fn failed_automation_step_keeps_key_after_dispatch_or_window_wake() {
         let tool = crate::catalog::tool_by_name("automation.step").unwrap();
         for (dispatch, wake) in [(json!(true), false), (Value::Null, false), (json!(false), true)] {
@@ -1524,6 +1601,8 @@ mod tests {
         assert_eq!(failed["evidence"]["actionResult"]["evidence"]["previewOnly"], true);
         assert_eq!(failed["evidence"]["screenshotResult"]["evidence"]["captureAttempted"], false);
         assert_eq!(failed["evidence"]["failedStep"], "screenshot.capture");
+        assert_eq!(failed["evidence"]["screenshotResult"]["error"]["recoverable"], false);
+        assert_eq!(failed["error"]["recoverable"], false);
         assert_ne!(failed["evidence"].get("idempotencyKeyConsumed"), Some(&json!(true)));
 
         let args = point_plan();
