@@ -251,6 +251,14 @@ impl Runtime {
                 let windows = payload.remove("windows").unwrap_or_else(|| json!([]));
                 let count = payload.remove("count").unwrap_or_else(|| json!(0));
                 let mut data = JsonObject::new();
+                // A one-row page alone does not establish a unique title match.
+                if title_contains.is_some()
+                    && payload.get("observationCompleted") == Some(&Value::Bool(true))
+                    && let Some([window]) = windows.as_array().map(Vec::as_slice)
+                    && let Some(hash) = window.get("windowHandleHash").and_then(Value::as_str)
+                {
+                    data.insert("windowHandleHash".to_string(), json!(hash));
+                }
                 data.insert("windows".to_string(), windows);
                 data.insert("count".to_string(), count);
                 data.insert("limitedTo".to_string(), json!(limit));
@@ -1043,6 +1051,43 @@ mod tests {
             "truncated": truncated, "observationCompleted": !truncated,
             "enumerationScope": "visible_titled_top_level",
         }).as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn window_list_summary_identifies_only_a_complete_single_title_match() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("window.list").unwrap();
+        let row = json!({
+            "windowHandleHash": "controlled-window", "title": "Private sample title",
+            "processName": "sample-app", "titleReadComplete": true,
+        });
+        let other = json!({ "windowHandleHash": "another-window", "title": "Another sample" });
+        let filtered = json!({ "titleContains": "sample" });
+        for (args, matches, truncated, title_complete, expected) in [
+            (filtered.clone(), vec![&row], false, true, true),
+            (filtered.clone(), vec![], false, true, false),
+            (filtered.clone(), vec![&row, &other], false, true, false),
+            (json!({ "titleContains": "sample", "limit": 1 }), vec![&row], true, true, false),
+            (filtered, vec![&row], false, false, false),
+            (json!({}), vec![&row], false, true, false),
+        ] {
+            let mut native = window_list_payload(truncated);
+            native.insert("count".into(), json!(matches.len()));
+            native.insert("windows".into(), json!(matches));
+            native.insert("titleFilterComplete".into(), json!(title_complete));
+            native.insert("observationCompleted".into(), json!(!truncated && title_complete));
+            let result = runtime.window_list_with_provider(
+                &tool, now_ms(), args.as_object().unwrap(), |_, _, _, _| Ok(native),
+            );
+            let summary = crate::result::apply_evidence_level(result, None, None);
+            assert_eq!(
+                summary["summary"].get("windowHandleHash"),
+                expected.then_some(&row["windowHandleHash"]),
+            );
+            assert_eq!(summary["summary"]["windowsCount"], matches.len());
+            assert!(!summary.contains_key("data"));
+            assert!(!summary["summary"].to_string().contains("sample"));
+        }
     }
 
     #[test]

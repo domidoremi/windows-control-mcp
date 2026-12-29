@@ -681,7 +681,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     ),
                     "titleContains": {
                         "type": "string", "minLength": 1,
-                        "description": "Match a non-blank literal substring before applying limit. ASCII letters ignore case. Spaces are significant. Only readable matching titles qualify, even with includeUntitled=true."
+                        "description": "Match a non-blank literal substring before applying limit. ASCII letters ignore case. Spaces are significant. Only readable matching titles qualify, even with includeUntitled=true. A complete search with exactly one match returns summary.windowHandleHash. Use standard evidence for the full rows."
                     }
                 }),
                 &[],
