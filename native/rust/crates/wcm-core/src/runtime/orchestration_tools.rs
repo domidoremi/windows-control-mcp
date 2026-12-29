@@ -1,3 +1,5 @@
+use std::sync::{Arc, Weak};
+
 use serde_json::{Value, json};
 
 use crate::admin::{create_admin_request, validate_admin_request_args};
@@ -42,6 +44,15 @@ fn skipped_plan_evidence(plan_id: &str) -> JsonObject {
 }
 
 impl Runtime {
+    fn resolved_target_snapshot(&self, result: &JsonObject) -> Option<Weak<JsonObject>> {
+        let id = result.get("data")?.get("targetId")?.as_str()?;
+        let resolved = result.get("evidence")?.pointer("/resolveResult/data/target")?.as_object()?;
+        let state = self.state.read().ok()?;
+        let current = state.targets.get(id)?;
+        // The same locator can be resolved again while the action is running.
+        (current.as_ref() == resolved).then(|| Arc::downgrade(current))
+    }
+
     fn run_idempotent_plan(
         &self,
         tool: &ToolDefinition,
@@ -140,10 +151,28 @@ impl Runtime {
                         ev, false,
                     );
                 }
-                if let Some(CachedPlan::Completed(record)) = cached {
+                if let Some(CachedPlan::Completed { record, target }) = cached {
                     let mut data = record.data.clone();
                     data.insert("replayed".to_string(), json!(true));
                     ev.insert("replayed".to_string(), json!(true));
+                    if tool.name == "automation.step" {
+                        let current = data.get("targetId").and_then(Value::as_str)
+                            .and_then(|id| state.targets.get(id));
+                        let status = match (current, target) {
+                            (None, _) => "missing",
+                            (Some(_), None) => "unknown",
+                            (Some(now), Some(prior)) if prior.ptr_eq(&Arc::downgrade(now)) => "cached",
+                            _ => "replaced",
+                        };
+                        data.insert("targetCacheStatus".into(), json!(status));
+                        let mut replay = success(tool, started_at, data, ev);
+                        if status != "cached" {
+                            replay.insert("warnings".into(), json!([
+                                "Treat targetId as historical. Use target.resolve for a fresh target; do not repeat the step."
+                            ]));
+                        }
+                        return replay;
+                    }
                     if tool.name == "workflow.run" {
                         ev.insert("sourceAuditId".to_string(), json!(record.source_audit_id));
                     }
@@ -199,14 +228,17 @@ impl Runtime {
         if result.get("ok") == Some(&Value::Bool(true))
             && let Some(data) = result.get("data").and_then(Value::as_object)
         {
-            self.remember_completed_idempotency_record(
-                &reservation.key,
-                CompletedIdempotencyRecord {
-                    plan_id: plan_id.to_string(),
-                    data: data.clone(),
-                    source_audit_id: data.get("auditId").and_then(Value::as_str).unwrap_or_default().to_string(),
-                },
-            );
+            let record = CompletedIdempotencyRecord {
+                plan_id: plan_id.to_string(),
+                data: data.clone(),
+                source_audit_id: data.get("auditId").and_then(Value::as_str).unwrap_or_default().to_string(),
+            };
+            let target = if tool.name == "automation.step" {
+                self.resolved_target_snapshot(&result)
+            } else {
+                None
+            };
+            self.remember_plan(reservation.key.clone(), CachedPlan::Completed { record, target });
         }
         result
     }
@@ -1587,6 +1619,62 @@ mod tests {
             let changed = runtime.run_idempotent_plan(&tool, 0, "key", "other", false, || panic!("key rebound"));
             assert_eq!(changed["error"]["code"], "validation_failed");
         }
+    }
+
+    #[test]
+    fn step_replay_distinguishes_cached_missing_and_replaced_targets_without_resolving() {
+        let runtime = Runtime::new(crate::RuntimeEnv::new());
+        let mut args = point_plan();
+        let first = runtime.run_tool("automation.step", &args);
+        let id = first["data"]["targetId"].as_str().unwrap();
+        assert!(first["data"].get("targetCacheStatus").is_none());
+        args["replayOnly"] = json!(true);
+        let check = |expected: &str| {
+            let replay = runtime.run_tool("automation.step", &args);
+            assert_eq!(replay["ok"], true);
+            assert_eq!(replay["data"]["targetId"], id);
+            assert_eq!(replay["data"]["replayed"], true);
+            assert_eq!(replay["data"]["stepsRun"], 2);
+            assert_eq!(replay["evidence"]["stepsRun"], 0);
+            assert_eq!(replay["evidence"]["verified"], false);
+            assert_eq!(replay["evidence"]["dispatched"], false);
+            let brief = crate::result::apply_evidence_level(replay, Some("summary"), None);
+            assert_eq!(brief["summary"]["targetCacheStatus"], expected);
+            if expected != "cached" {
+                assert!(brief["warnings"][0].as_str().unwrap().contains("target.resolve"));
+            }
+        };
+        // Looking up a receipt must not promote the original entry in the eviction queue.
+        for i in 0..(crate::runtime::MAX_TARGETS - 1) {
+            runtime.set_target(format!("filler:{i}"), JsonObject::new());
+        }
+        check("cached");
+        runtime.set_target("last", JsonObject::new());
+        check("missing");
+        assert!(runtime.get_target(id).is_none());
+        // UIA and DOM IDs can be reused by a later resolution.
+        let replacement = json!({"targetId":id, "name":"subsequent observation"});
+        runtime.set_target(id, replacement.as_object().unwrap().clone());
+        check("replaced");
+        assert_eq!(&runtime.get_target(id).unwrap(), replacement.as_object().unwrap());
+    }
+
+    #[test]
+    fn step_replay_does_not_claim_a_target_replaced_before_completion() {
+        let runtime = Runtime::new(crate::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("automation.step").unwrap();
+        let mut args = point_plan();
+        args.as_object_mut().unwrap().remove("idempotencyKey");
+        let first = runtime.run_idempotent_plan(&tool, 0, "key", "plan", false, || {
+            let result = runtime.run_tool("automation.step", &args);
+            let id = result["data"]["targetId"].as_str().unwrap();
+            runtime.set_target(id, json!({"targetId":id}).as_object().unwrap().clone());
+            result
+        });
+        let replay = runtime.run_idempotent_plan(&tool, 0, "key", "plan", false, || panic!("step repeated"));
+        assert_eq!(replay["data"]["targetId"], first["data"]["targetId"]);
+        assert_eq!(replay["data"]["targetCacheStatus"], "unknown");
+        assert_eq!(replay["warnings"].as_array().unwrap().len(), 1);
     }
 
     #[test]
