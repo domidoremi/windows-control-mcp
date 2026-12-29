@@ -384,7 +384,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "automation.step",
             title: "Automation Step",
-            description: "Resolve a target, preview or act, then optionally observe. Do not repeat the step on error.recoverable=false. If observation fails after possible dispatch, inspect actionResult.evidence.dispatched and retry only the observation. Preview does not dispatch input.",
+            description: "Resolve a target, preview or act, then optionally observe. Do not repeat the step on error.recoverable=false. If observation fails after possible dispatch, inspect actionResult.evidence.dispatched and retry only the observation. Preview does not dispatch input. Replayed targetId is historical: targetCacheStatus=cached means the snapshot matched at completion and remains cached, not that the UI is unchanged. For missing, replaced or unknown use target.resolve, not another step.",
             capability: "automation.step",
             provider: "automation",
             risk: ToolRisk::LowImpact,
