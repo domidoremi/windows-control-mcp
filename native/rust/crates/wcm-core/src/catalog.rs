@@ -445,7 +445,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                             "screenshot": {
                                 "type": "boolean",
                                 "default": false,
-                                "description": "Run screenshot.capture(targetId=...) after the action; records capture/wake/session evidence without setting verified=true."
+                                "description": "Run screenshot.capture(targetId=...) after the action without setting verified=true. savedScreenshot.fileName identifies the PNG under the runtime screenshots directory, including on replay. Replay does not recheck the file or the target."
                             },
                             "minimizedStrategy": {
                                 "type": "string",
@@ -972,7 +972,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "workflow.run",
             title: "Run Workflow",
-            description: "Run a gated serial workflow of allowlisted tools. adminRequestIds and observationSessionIds map zero-based step indices to created requests and started sessions, including on replay. On failure, check evidence or priorFailure for earlier IDs. A failed start's observationCleanupSessionId is only for observe.stop. IDs do not imply approval or a live session. After a lost reply, check audit.query with includeSummary=true. evidence.auditRecorded reports the workflow audit write, not request creation. Do not resubmit requests after an audit failure.",
+            description: "Run a gated serial workflow of allowlisted tools. Results include adminRequestIds, observationSessionIds and savedScreenshots by zero-based step index. Check evidence on failure or evidence.priorFailure on a refused retry. A failed start's observationCleanupSessionId is only for observe.stop. After a lost reply, check audit.query with includeSummary=true for recovery IDs. savedScreenshots records PNGs written by screenshot.capture or automation.step verification: fileName is under the runtime screenshots directory; check captureReliable and pngPlaceholder before use. Replay returns historical receipts, not current file, approval or session status. evidence.auditRecorded reports the workflow audit write, not request creation. Do not resubmit requests after an audit failure.",
             capability: "workflow.run",
             provider: "workflow",
             risk: ToolRisk::Workflow,

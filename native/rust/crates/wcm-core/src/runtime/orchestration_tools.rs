@@ -923,6 +923,9 @@ impl Runtime {
         data.insert("actionType".to_string(), json!(plan.action_type));
         data.insert("targetId".to_string(), json!(target_id));
         data.insert("replayed".to_string(), json!(false));
+        if let Some(file) = screenshot_res.as_ref().and_then(screenshot_file_receipt) {
+            data.insert("savedScreenshot".into(), file);
+        }
         let ev = automation_step_stage_evidence_with_verify(
             &plan.current_plan_id,
             &resolve_res,
@@ -1099,6 +1102,7 @@ impl Runtime {
         let mut step_results: Vec<Value> = Vec::with_capacity(steps.len());
         let mut step_receipts = JsonObject::new();
         let mut resource_ids = JsonObject::new();
+        let mut saved_screenshots = JsonObject::new();
         let mut exec_dispatched = false;
         let mut side_effect_observed = false;
         for (idx, step) in steps.into_iter().enumerate() {
@@ -1109,6 +1113,9 @@ impl Runtime {
                 exec_dispatched = true;
             }
             record_workflow_resource(&mut resource_ids, idx, &step.tool, &step_res);
+            if let Some(file) = saved_screenshot_result(&step.tool, &step_res).and_then(screenshot_file_receipt) {
+                saved_screenshots.insert(idx.to_string(), file);
+            }
             step_receipts.insert(
                 idx.to_string(),
                 workflow_step_receipt(idx, &step.tool, &step_res),
@@ -1138,6 +1145,9 @@ impl Runtime {
                 }
                 ev.insert("failedStepIndex".to_string(), json!(idx));
                 ev.insert("failedStep".to_string(), json!(step.tool));
+                if !saved_screenshots.is_empty() {
+                    ev.insert("savedScreenshots".into(), Value::Object(saved_screenshots));
+                }
                 if should_cache_failure && !idempotency_key.is_empty() {
                     // Cache only a bounded refusal, not a success replay or a copy of step output.
                     // The workflow reservation is held until after the record is installed.
@@ -1147,7 +1157,8 @@ impl Runtime {
                     if exec_dispatched {
                         prior_failure.insert("execDispatched".into(), json!(true));
                     }
-                    for field in ["failedStep", "failedStepIndex", "auditId", "auditRecorded"] {
+                    for field in ["failedStep", "failedStepIndex", "auditId", "auditRecorded",
+                                  "savedScreenshots"] {
                         if let Some(value) = ev.get(field) {
                             prior_failure.insert(field.into(), value.clone());
                         }
@@ -1190,6 +1201,9 @@ impl Runtime {
         data.insert("planId".to_string(), json!(plan_id));
         data.insert("stepsRun".to_string(), json!(step_results.len()));
         data.insert("steps".to_string(), Value::Array(step_results));
+        if !saved_screenshots.is_empty() {
+            data.insert("savedScreenshots".into(), Value::Object(saved_screenshots));
+        }
         data.insert("replayed".to_string(), json!(false));
         let mut ev = workflow_run_evidence(plan_id, step_receipts);
         ev.insert("auditRecorded".into(), json!(audit_id.is_some()));
@@ -1235,19 +1249,54 @@ fn workflow_step_receipt(index: usize, tool: &str, result: &JsonObject) -> Value
     Value::Object(receipt)
 }
 
+// A nested automation replay carries historical data but did not save another file.
+fn saved_screenshot_result<'a>(tool_name: &str, result: &'a JsonObject) -> Option<&'a JsonObject> {
+    let capture = match tool_name {
+        "screenshot.capture" => result,
+        "automation.step" => result.get("evidence")?.get("screenshotResult")?.as_object()?,
+        _ => return None,
+    };
+    // A completed staging file can still fail to commit. Inline reads, even
+    // failed ones, start only after the PNG was saved to its final path.
+    let saved = capture.get("ok") == Some(&Value::Bool(true))
+        || capture.get("evidence").is_some_and(|ev| {
+            ev.get("captureOutputCompleted") == Some(&Value::Bool(true))
+                && ev.get("pngReadAttempted") == Some(&Value::Bool(true))
+        });
+    saved.then_some(capture)
+}
+
+fn screenshot_file_receipt(capture: &JsonObject) -> Option<Value> {
+    // Keep the generated name and the original frame status, never the runtime
+    // directory or pixels. Replay does not reopen or revalidate the file.
+    let payload = capture.get("data").or_else(|| capture.get("evidence"))?;
+    let path = std::path::Path::new(payload.get("path")?.as_str()?);
+    let mut file = json!({
+        "fileName": path.file_name()?.to_str()?,
+        "captureReliable": payload["captureReliable"].as_bool(),
+    });
+    if let Some(placeholder) = payload["pngPlaceholder"].as_bool() {
+        file["pngPlaceholder"] = json!(placeholder);
+    }
+    if let Some(reason) = payload["pngReadFailureReason"].as_str() {
+        file["pngReadFailureReason"] = json!(reason);
+    }
+    Some(file)
+}
+
 fn workflow_step_may_have_side_effect(tool_name: &str, result: &JsonObject) -> bool {
-    if tool_name == "observe.waitFor" {
-        // Passive waits can report session IDs and unrelated desktop changes.
-        // A provider failure can carry the earlier wake only in lastObservation.
+    if matches!(tool_name, "observe.waitFor" | "target.resolve") {
+        // Visual queries can wake a window without dispatching input. Passive reads
+        // can report session IDs or unrelated desktop changes; neither implies a wake.
         return result.get("evidence").is_some_and(|evidence| {
-            [Some(evidence), evidence.get("lastObservation")]
-                .into_iter()
-                .flatten()
-                .any(|sample| {
-                    ["minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized"]
-                        .iter()
-                        .any(|key| sample.get(*key) == Some(&Value::Bool(true)))
-                })
+            let has_wake = |sample: &Value| {
+                ["minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized"]
+                    .iter()
+                    .any(|key| sample.get(*key) == Some(&Value::Bool(true)))
+            };
+            // A failed wait can retain the earlier wake only in lastObservation.
+            has_wake(evidence) || (tool_name == "observe.waitFor"
+                && evidence.get("lastObservation").is_some_and(has_wake))
         });
     }
     if matches!(tool_name, "observe.events" | "observe.snapshot") {
@@ -1258,6 +1307,9 @@ fn workflow_step_may_have_side_effect(tool_name: &str, result: &JsonObject) -> b
                 .any(|key| evidence.get(*key) == Some(&Value::Bool(true)))
                 || evidence.get("frameObservation").is_some_and(Value::is_object)
         });
+    }
+    if saved_screenshot_result(tool_name, result).is_some() {
+        return true;
     }
     if result.get("ok") == Some(&Value::Bool(true))
         && matches!(
@@ -1858,6 +1910,68 @@ mod tests {
                 expected, "{result}",
             );
         }
+    }
+
+    #[test]
+    fn workflow_resolve_only_counts_its_own_wake_attempts() {
+        for (ok, evidence, expected) in [
+            (false, json!({"minimizedWakeAttempted":true,"dispatched":false}), true),
+            (true, json!({"minimizedWakeApplied":true}), true),
+            (false, json!({"wokeFromMinimized":true,"degradedReason":"image_match_budget_exceeded"}), true),
+            (true, json!({"foregroundChanged":true,"windowStateChanged":true}), false),
+            (false, json!({"minimizedStrategy":"background_wake","minimizedWakeAttempted":false}), false),
+        ] {
+            let result = json!({"ok":ok,"evidence":evidence});
+            assert_eq!(
+                workflow_step_may_have_side_effect("target.resolve", result.as_object().unwrap()),
+                expected, "{result}",
+            );
+        }
+    }
+
+    #[test]
+    fn workflow_distinguishes_saved_screenshots_from_uncommitted_output() {
+        for (ok, evidence, expected) in [
+            (true, json!({"captureOutputCompleted":true,"pngReadAttempted":false,"captureReliable":false}), true),
+            (false, json!({"captureOutputCompleted":true,"pngReadAttempted":true,"captureOutputDelivered":false}), true),
+            (false, json!({"captureOutputCompleted":true,"captureStage":"output_commit","captureOutputDelivered":false}), false),
+            (false, json!({"captureOutputWriteAttempted":true,"captureOutputCompleted":false}), false),
+            (false, json!({"minimizedWakeAttempted":true,"captureOutputCompleted":false}), true),
+        ] {
+            let result = json!({"ok":ok,"evidence":evidence});
+            assert_eq!(
+                workflow_step_may_have_side_effect("screenshot.capture", result.as_object().unwrap()),
+                expected, "{result}",
+            );
+            let step = json!({"ok":ok, "evidence":{
+                "actionResult":{"ok":true,"evidence":{"dispatched":false}},
+                "screenshotResult":result,
+            }});
+            assert_eq!(
+                workflow_step_may_have_side_effect("automation.step", step.as_object().unwrap()),
+                expected, "{step}",
+            );
+        }
+        let replay = json!({"ok":true,"data":{
+            "replayed":true,"savedScreenshot":{"fileName":"earlier.png"}
+        },"evidence":{"stepsRun":0}});
+        assert!(!workflow_step_may_have_side_effect("automation.step", replay.as_object().unwrap()));
+        assert!(saved_screenshot_result("automation.step", replay.as_object().unwrap()).is_none());
+    }
+
+    #[test]
+    fn workflow_saved_screenshot_retains_placeholder_and_failed_inline_read_without_private_paths() {
+        let failure = json!({"ok":false,"evidence":{
+            "path":"private/runtime/screenshots/shot_fixture.png", "captureOutputCompleted":true,
+            "pngReadAttempted":true, "pngReadFailureReason":"inline_png_read_failed",
+            "pngReadError":"private failure detail", "captureReliable":false, "pngPlaceholder":true,
+        }});
+        let saved = saved_screenshot_result("screenshot.capture", failure.as_object().unwrap())
+            .and_then(screenshot_file_receipt);
+        assert_eq!(saved, Some(json!({
+            "fileName":"shot_fixture.png", "captureReliable":false, "pngPlaceholder":true,
+            "pngReadFailureReason":"inline_png_read_failed",
+        })));
     }
 
     #[test]

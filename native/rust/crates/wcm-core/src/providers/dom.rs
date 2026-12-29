@@ -3132,6 +3132,105 @@ mod tests {
     }
 
     #[test]
+    fn workflow_keeps_one_saved_screenshot_after_a_later_failure() {
+        let root = std::env::current_dir().unwrap()
+            .join(format!("wcm-dom-workflow-{}", crate::result::trace_id()));
+        std::fs::create_dir(&root).unwrap();
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), root.display().to_string());
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+        let png = screenshot_png_fixture();
+        let mock = MockCdp::start(vec![Some(json!({"data":BASE64_STANDARD.encode(&png)})); 2]);
+        let runtime = crate::runtime::Runtime::new(env);
+        runtime.set_target("fixture", mock.target.clone());
+        let args = json!({
+            "idempotencyKey":"capture-once",
+            "steps":[
+                {"tool":"screenshot.capture", "arguments":{"targetId":"fixture","includePixels":true}},
+                {"tool":"target.preview", "arguments":{"targetId":"missing-fixture"}}
+            ]
+        });
+        let first = runtime.run_tool("workflow.run", &args);
+        // Simulate a retry after cooldown so throttling cannot mask a second capture.
+        runtime.set_last_screenshot_timestamp(0);
+        let retry = runtime.run_tool("workflow.run", &args);
+        let requests = mock.finish();
+        let files: Vec<_> = std::fs::read_dir(root.join("screenshots")).unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                (path.file_name().unwrap().to_owned(), std::fs::read(path).unwrap())
+            }).collect();
+        let audit = std::fs::read_to_string(crate::audit::audit_log_path(runtime.env())).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(first["evidence"]["failedStep"], "target.preview");
+        assert_eq!(files.len(), 1, "retry must not write another PNG");
+        assert_eq!(files[0].1, png);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(first["evidence"]["idempotencyKeyConsumed"], true);
+        assert_eq!(first["error"]["recoverable"], false);
+        assert_eq!(retry["evidence"]["degradedReason"], "prior_workflow_side_effect");
+        assert_eq!(retry["evidence"]["stepsRun"], 0);
+        assert_eq!(retry["evidence"]["priorFailure"]["sideEffectObserved"], true);
+        let saved = json!({"0":{"fileName":files[0].0.to_str().unwrap(),"captureReliable":true}});
+        assert_eq!(first["evidence"]["savedScreenshots"], saved);
+        assert_eq!(retry["evidence"]["priorFailure"]["savedScreenshots"], saved);
+        assert!(!serde_json::to_string(&first).unwrap().contains(&BASE64_STANDARD.encode(&png)));
+        assert!(!audit.contains(".png"));
+        let record: Value = serde_json::from_str(&audit).unwrap();
+        assert_eq!(record["summary"]["sideEffectObserved"], true);
+    }
+
+    #[test]
+    fn workflow_replays_saved_verification_screenshot_without_recapturing_or_reopening_it() {
+        let root = std::env::current_dir().unwrap()
+            .join(format!("wcm-dom-workflow-{}", crate::result::trace_id()));
+        std::fs::create_dir(&root).unwrap();
+        let png = screenshot_png_fixture();
+        let mock = MockCdp::start(vec![
+            Some(json!({"result":{"value":{"tagName":"BUTTON"}}})),
+            Some(json!({"data":BASE64_STANDARD.encode(&png)})),
+        ]);
+        let mut env = direct_page_env(&mock);
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), root.display().to_string());
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+        let runtime = crate::runtime::Runtime::new(env);
+        let mut step = json!({
+            "resolve":{"kind":"dom","query":{"selector":"#fixture"}},
+            "action":{"type":"preview"},"verify":{"screenshot":true},
+            "idempotencyKey":"save-verification"
+        });
+        let mut args = json!({"idempotencyKey":"save-workflow", "steps":[
+            {"tool":"health"}, {"tool":"automation.step","arguments":step}
+        ]});
+        let first = runtime.run_tool("workflow.run", &args);
+        let requests = mock.finish();
+        let path = std::fs::read_dir(root.join("screenshots")).unwrap().next().unwrap().unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        let audit = std::fs::read_to_string(crate::audit::audit_log_path(runtime.env())).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        args["replayOnly"] = json!(true);
+        step["replayOnly"] = json!(true);
+        let replay = runtime.run_tool("workflow.run", &args);
+        let step_replay = runtime.run_tool("automation.step", &step);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(bytes, png);
+        assert!(!audit.contains(".png"));
+        let file = json!({"fileName":path.file_name().unwrap().to_str().unwrap(),"captureReliable":true});
+        assert_eq!(first["data"]["savedScreenshots"], json!({"1":file}));
+        assert_eq!(replay["data"]["savedScreenshots"], first["data"]["savedScreenshots"]);
+        assert_eq!(step_replay["data"]["savedScreenshot"], file);
+        for result in [&replay, &step_replay] {
+            assert_eq!(result["evidence"]["replayed"], true);
+            assert_eq!(result["evidence"]["stepsRun"], 0);
+            assert!(!serde_json::to_string(result).unwrap().contains("wcm-dom-workflow-"));
+        }
+        let summary = crate::result::apply_evidence_level(replay, Some("summary"), None);
+        assert_eq!(summary["summary"]["savedScreenshots"]["1"], file);
+    }
+
+    #[test]
     fn dom_screenshot_runtime_output_failure_retains_stage_and_unknown_window_state() {
         let blocked = std::env::temp_dir().join(format!("wcm-dom-blocked-{}", crate::result::trace_id()));
         std::fs::write(&blocked, b"unchanged fixture").unwrap();
@@ -5572,11 +5671,15 @@ mod tests {
         }
     }
 
-    fn direct_page_runtime(mock: &MockCdp) -> crate::runtime::Runtime {
+    fn direct_page_env(mock: &MockCdp) -> RuntimeEnv {
         let mut env = RuntimeEnv::new();
         env.insert("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER".into(), "1".into());
         env.insert("WINDOWS_CONTROL_MCP_DOM_CDP_URL".into(), mock.target["wsUrl"].as_str().unwrap().into());
-        crate::runtime::Runtime::new(env)
+        env
+    }
+
+    fn direct_page_runtime(mock: &MockCdp) -> crate::runtime::Runtime {
+        crate::runtime::Runtime::new(direct_page_env(mock))
     }
 
     #[test]
