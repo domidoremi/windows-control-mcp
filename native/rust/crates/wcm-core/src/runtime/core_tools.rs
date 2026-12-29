@@ -52,6 +52,26 @@ fn observation_start_requires_key_retention(result: &JsonObject) -> bool {
             || evidence.get("nativeCleanupPending") == Some(&json!(true)))
 }
 
+struct NativeDrain {
+    subscription: uia_events::NativeSubscription,
+    session_id: String,
+    last_refreshed_at: i64,
+    cursor: usize,
+    window_summary_complete: bool,
+}
+
+impl NativeDrain {
+    fn prepare(session: &ObservationSession) -> Option<Self> {
+        Some(Self {
+            subscription: session.native_uia.clone()?,
+            session_id: session.id.clone(),
+            last_refreshed_at: session.last_refreshed_at,
+            cursor: session.cursor,
+            window_summary_complete: session.window_summary_complete,
+        })
+    }
+}
+
 struct NativeWait {
     session_id: String,
     subscription: uia_events::NativeSubscription,
@@ -1025,15 +1045,32 @@ impl Runtime {
         window_refresh_applied: bool,
         snapshot_delta: Option<&mut Vec<JsonObject>>,
     ) -> Result<Option<JsonObject>, crate::providers::ProviderError> {
-        let Some(subscription) = &session.native_uia else {
+        self.drain_native_into(
+            NativeDrain::prepare(session),
+            session,
+            window_refresh_applied,
+            snapshot_delta,
+            Clone::clone,
+        )
+    }
+
+    fn drain_native_into<T>(
+        &self,
+        drain: Option<NativeDrain>,
+        snapshot: &mut T,
+        window_refresh_applied: bool,
+        snapshot_delta: Option<&mut Vec<JsonObject>>,
+        select: impl FnOnce(&ObservationSession) -> T,
+    ) -> Result<Option<JsonObject>, crate::providers::ProviderError> {
+        let Some(drain) = drain else {
             return Ok(None);
         };
         // Serialize in-memory dequeue and sequence assignment with session removal and other readers.
         let result = self
-            .with_live_session(&session.id, |live| {
-                let batch = subscription.drain()?;
+            .with_live_session(&drain.session_id, |live| {
+                let batch = drain.subscription.drain()?;
                 live.push_events(batch.events, snapshot_delta);
-                Ok((live.clone(), batch.status))
+                Ok((select(live), batch.status))
             })
             .unwrap_or_else(|| {
                 let mut error = crate::providers::ProviderError::new(
@@ -1047,14 +1084,14 @@ impl Runtime {
                 );
                 error
                     .payload
-                    .insert("nativeUiaEvents".to_string(), json!(subscription.status()));
+                    .insert("nativeUiaEvents".to_string(), json!(drain.subscription.status()));
                 Err(error)
             });
         let (updated, status) = result.map_err(|mut error| {
-            error.payload.insert("sessionId".to_string(), json!(session.id));
-            error.payload.insert("lastRefreshedAt".to_string(), json!(session.last_refreshed_at));
-            error.payload.insert("eventCursor".to_string(), json!(session.cursor));
-            error.payload.insert("windowSummaryComplete".to_string(), json!(session.window_summary_complete));
+            error.payload.insert("sessionId".to_string(), json!(drain.session_id));
+            error.payload.insert("lastRefreshedAt".to_string(), json!(drain.last_refreshed_at));
+            error.payload.insert("eventCursor".to_string(), json!(drain.cursor));
+            error.payload.insert("windowSummaryComplete".to_string(), json!(drain.window_summary_complete));
             error.payload.insert("windowRefreshApplied".to_string(), json!(window_refresh_applied));
             error.payload.insert("route".to_string(), json!("uia-native-events"));
             error.payload.insert("nativeEventBufferDrained".to_string(), json!(false));
@@ -1063,7 +1100,7 @@ impl Runtime {
             error
         })?;
         // Keep the original page available on failure; replace it only after a successful drain.
-        *session = updated;
+        *snapshot = updated;
         Ok(Some(status))
     }
 
@@ -1394,8 +1431,14 @@ impl Runtime {
                 "observe.events.cachedOnly must be boolean and cannot be true with refresh=true.",
             ),
         };
+        // Keep a page for failure receipts, not a copy of all events and windows.
+        let select = |s: &ObservationSession| EventPage::read(s, requested_cursor, limit);
+        let read = |s: &mut ObservationSession| {
+            let drain = if cached_only { None } else { NativeDrain::prepare(s) };
+            (select(s), drain)
+        };
         let mut refresh_applied = false;
-        let mut session = if refresh {
+        let current = if refresh {
             if self.with_live_session(session_id, |_| ()).is_none() {
                 return self.missing_observation_read(tool, started_at, None);
             }
@@ -1406,42 +1449,34 @@ impl Runtime {
             let curr_active = current_active_window_hash();
             let observed_at = Instant::now();
             let now = now_ms();
-            let Some(updated) = self.update_session(session_id, |s| {
+            self.with_live_session(session_id, |s| {
                 let (emitted, applied) = refresh_window_summary(s, curr_windows, curr_active, now, observed_at);
                 refresh_applied = applied;
                 s.push_events(emitted, None);
-            }) else {
-                return self.missing_observation_read(tool, started_at, None);
-            };
-            updated
+                read(s)
+            })
         } else {
-            let Some(session) = self.live_session(session_id) else {
-                return self.missing_observation_read(tool, started_at, None);
-            };
-            session
+            self.with_live_session(session_id, read)
         };
-
-        let native = if cached_only {
-            Ok(None)
-        } else {
-            self.drain_native_events(&mut session, refresh_applied, None)
+        let Some((mut page, drain)) = current else {
+            return self.missing_observation_read(tool, started_at, None);
         };
-        let (effective_cursor, events) = observation_event_page(&session, requested_cursor, limit);
-        let next_cursor = effective_cursor + events.len();
+        let native = self.drain_native_into(drain, &mut page, refresh_applied, None, select);
+        let next_cursor = page.cursor + page.events.len();
 
         let mut data = JsonObject::new();
-        data.insert("cursor".to_string(), json!(effective_cursor));
+        data.insert("cursor".to_string(), json!(page.cursor));
         data.insert("nextCursor".to_string(), json!(next_cursor));
-        data.insert("totalEvents".to_string(), json!(session.cursor));
-        data.insert("droppedEvents".to_string(), json!(session.dropped_events));
-        data.insert("missedEvents".to_string(), json!(session.dropped_events.saturating_sub(requested_cursor)));
+        data.insert("totalEvents".to_string(), json!(page.total));
+        data.insert("droppedEvents".to_string(), json!(page.dropped));
+        data.insert("missedEvents".to_string(), json!(page.dropped.saturating_sub(requested_cursor)));
         let mut evidence = JsonObject::new();
         if cached_only {
             data.insert("cachedOnly".to_string(), json!(true));
             evidence.insert("nativeEventBufferDrained".to_string(), json!(false));
         }
-        attach_observation_receipts(&mut evidence, events.iter());
-        attach_frame_event_receipts(&mut evidence, events.iter());
+        attach_observation_receipts(&mut evidence, page.events.iter());
+        attach_frame_event_receipts(&mut evidence, page.events.iter());
         let native_status = match native {
             Ok(status) => status,
             Err(mut error) => {
@@ -1455,13 +1490,13 @@ impl Runtime {
                 );
             }
         };
-        data.insert("sessionId".to_string(), json!(session.id));
-        data.insert("events".to_string(), Value::Array(events.iter().cloned().map(Value::Object).collect()));
+        data.insert("sessionId".to_string(), json!(session_id));
+        data.insert("events".to_string(), Value::Array(page.events.into_iter().map(Value::Object).collect()));
         data.insert("bounded".to_string(), json!(true));
-        data.insert("windowSummaryComplete".to_string(), json!(session.window_summary_complete));
-        attach_active_window_observation(&mut data, session.active_window_hash.as_deref());
+        data.insert("windowSummaryComplete".to_string(), json!(page.window_summary_complete));
+        attach_active_window_observation(&mut data, page.active_window_hash.as_deref());
 
-        evidence.insert("bufferSize".to_string(), json!(session.events.len()));
+        evidence.insert("bufferSize".to_string(), json!(page.buffer_size));
         evidence.insert("refreshed".to_string(), json!(refresh));
         evidence.insert("windowRefreshApplied".to_string(), json!(refresh_applied));
         evidence.insert("nativeRuntime".to_string(), json!("rust"));
@@ -3006,6 +3041,31 @@ fn attach_native_drain_status(
     data.insert("nativeEventRoute".into(), json!("uia-native-events"));
     evidence.insert("nativeEventRoute".into(), json!("uia-native-events"));
     evidence.insert("nativeEventBufferDrained".into(), json!(true));
+}
+
+struct EventPage {
+    cursor: usize,
+    events: Vec<JsonObject>,
+    total: usize,
+    dropped: usize,
+    buffer_size: usize,
+    window_summary_complete: bool,
+    active_window_hash: Option<String>,
+}
+
+impl EventPage {
+    fn read(session: &ObservationSession, requested_cursor: usize, limit: usize) -> Self {
+        let (cursor, events) = observation_event_page(session, requested_cursor, limit);
+        Self {
+            cursor,
+            events: events.to_vec(),
+            total: session.cursor,
+            dropped: session.dropped_events,
+            buffer_size: session.events.len(),
+            window_summary_complete: session.window_summary_complete,
+            active_window_hash: session.active_window_hash.clone(),
+        }
+    }
 }
 
 fn observation_event_page(
@@ -4950,6 +5010,7 @@ mod tests {
             if failed {
                 assert_eq!(evidence["nativeUiaEvents"]["eventBufferAvailable"], false);
             } else {
+                assert_eq!(evidence["bufferSize"], ObservationSession::MAX_EVENTS);
                 assert_eq!(page["events"][0]["type"], "window_closed");
                 assert_eq!(page["events"][1]["type"], "frame_capture_failed");
                 assert_eq!(page["nativeUiaEvents"], evidence["nativeUiaEvents"]);
@@ -5390,11 +5451,16 @@ mod tests {
         }
         observed.events.remove(0);
         observed.dropped_events = 1;
+        observed.window_summary_complete = true;
+        observed.active_window_hash = Some("active".into());
         runtime.store_session(observed).unwrap();
         let args = json!({ "sessionId": "test", "cursor": 0.0, "limit": 1.0 });
         let first = runtime.observe_events_dispatch(&tool, now_ms(), args.as_object().unwrap());
         assert_eq!(first["data"]["cursor"], json!(1));
         assert_eq!(first["data"]["missedEvents"], 1);
+        assert_eq!(first["evidence"]["bufferSize"], 2);
+        assert_eq!(first["data"]["windowSummaryComplete"], true);
+        assert_eq!(first["data"]["activeWindowHash"], "active");
         let resume = json!({ "sessionId": "test", "cursor": first["data"]["nextCursor"] });
         let resumed = runtime.observe_events_dispatch(&tool, now_ms(), resume.as_object().unwrap());
         assert_eq!(resumed["data"]["droppedEvents"], 1);
