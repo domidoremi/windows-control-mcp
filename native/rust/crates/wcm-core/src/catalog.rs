@@ -86,6 +86,12 @@ fn bounds_schema() -> Value {
     })
 }
 
+fn guard_bounds_schema() -> Value {
+    let mut schema = bounds_schema();
+    schema["description"] = json!("At resolution, require the entire reported target rectangle inside this area (DOM: viewport CSS pixels; UIA, OCR and image: screen pixels). Dynamic matches without positive-area bounds are rejected before caching or acting. Dry runs check only supplied geometry. Later movement is not tracked.");
+    schema
+}
+
 fn resolve_window_hash_schema() -> Value {
     json!({
         "type": "string", "minLength": 1, "pattern": "\\S",
@@ -279,7 +285,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.snapshot",
             title: "Observation Snapshot",
-            description: "Read or refresh bounded window observations and an optional per-window frame baseline. budgetUsage counts recorded frame requests (screenshotsStarted), samples with captureAttempted=true (captureAttempts) and missing or unknown attempt status (captureAttemptsUnknown). Fallbacks count once per request. Drain opt-in native UIA signals even with refresh=false, without a tree scan. Enumeration failure skips capture and event draining. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately. evidence.windowReceipts retains this refresh's window delta events by sequence even in summary mode and on later capture or native-read failure. evidence.nativeUiaReceipts retains newly drained UIA signals by sequence even in summary mode. Frames and signals do not verify an action.",
+            description: "Read or refresh bounded window observations and an optional per-window frame baseline. budgetUsage counts recorded frame requests (screenshotsStarted), samples with captureAttempted=true (captureAttempts) and missing or unknown attempt status (captureAttemptsUnknown). Fallbacks count once per request. Drain opt-in native UIA signals even with refresh=false, without a tree scan. Enumeration failure skips capture and event draining. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately. evidence.windowReceipts retains this refresh's window delta events by sequence even in summary mode and on later capture or native-read failure. evidence.nativeUiaReceipts retains newly drained UIA signals by sequence even in summary mode. window_observation_unavailable marks a previously observed window missing from an incomplete sample, not a closure. Frames and signals do not verify an action.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -302,7 +308,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.events",
             title: "Observation Events",
-            description: "Read bounded observation events from a cursor and drain opt-in native UIA signals without a tree scan. Enumeration failure skips capture and event draining. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately and retain the requested cached page receipts and cursor bounds. evidence.windowReceipts, evidence.frameReceipts and evidence.nativeUiaReceipts keep only this page's window events, frame outcomes and native UIA signals by sequence even in summary mode. Top-level session samples describe the read. Signals remain unverified and incomplete. Truncated enumeration must not establish closure, and unknown focus samples must not establish a focus change.",
+            description: "Read bounded observation events from a cursor and drain opt-in native UIA signals without a tree scan. Enumeration failure skips capture and event draining. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately and retain the requested cached page receipts and cursor bounds. evidence.windowReceipts, evidence.frameReceipts and evidence.nativeUiaReceipts keep only this page's window events, frame outcomes and native UIA signals by sequence even in summary mode. Top-level session samples describe the read. window_observation_unavailable records a previously observed window missing from an incomplete sample, not a closure. Signals remain unverified and incomplete. Truncated enumeration must not establish closure, and unknown focus samples must not establish a focus change.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -413,7 +419,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                             "kind": { "type": "string", "enum": ["uia", "dom", "text", "ocr", "image", "window-region", "point"] },
                             "query": visual_query_schema(),
                             "bounds": bounds_schema(),
-                            "guardBounds": bounds_schema(),
+                            "guardBounds": guard_bounds_schema(),
                             "windowHandleHash": resolve_window_hash_schema(),
                             "sessionId": resolve_session_id_schema(),
                             "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800 }
@@ -486,7 +492,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "kind": { "type": "string", "enum": ["uia", "dom", "text", "ocr", "image", "window-region", "point"] },
                     "query": visual_query_schema(),
                     "bounds": bounds_schema(),
-                    "guardBounds": bounds_schema(),
+                    "guardBounds": guard_bounds_schema(),
                     "windowHandleHash": resolve_window_hash_schema(),
                     "sessionId": resolve_session_id_schema(),
                     "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800, "description": "UIA search uses a shared deadline. uiaSearchTiming reports windowLookupMs and elementFromHandleMs separately, with null for skipped steps. In-flight provider calls may return after the deadline." }

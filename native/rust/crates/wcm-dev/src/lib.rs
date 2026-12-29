@@ -438,7 +438,7 @@ mod tests {
             .find(|action| action.action == "install-client-config")
             .ok_or_else(|| "expected install-client-config action".to_owned())?;
         assert!(
-            install_hint.command.contains("--profile \"manual\""),
+            install_hint.command.contains("--profile 'manual'"),
             "default install hint should use the manual profile: {}",
             install_hint.command
         );
@@ -522,6 +522,75 @@ mod tests {
         });
         fs::remove_dir_all(&temp).map_err(|e| e.to_string())?;
         Ok(result)
+    }
+
+    #[test]
+    fn client_config_checks_command_even_when_binary_is_missing() -> Result<(), String> {
+        let temp = make_temp_dir("missing-binary")?;
+        let config = temp.join("client.json");
+        let binary = temp.join("missing.exe");
+        let check = |entry: Value| -> Result<ClientConfigCheckResult, String> {
+            let body = json!({"mcpServers": {"windows-control-mcp": entry}});
+            fs::write(&config, body.to_string()).map_err(|e| e.to_string())?;
+            Ok(check_client_config(ClientConfigOptions {
+                root: Some(temp.clone()),
+                config_path: Some(config.clone()),
+                entrypoint_path: Some(binary.clone()),
+                ..Default::default()
+            }))
+        };
+        let matched = check(json!({"command": binary}))?;
+        let missing = check(json!({}))?;
+        let wrong = check(json!({"command": "other.exe"}))?;
+        fs::remove_dir_all(&temp).map_err(|e| e.to_string())?;
+
+        assert!(!matched.ok && matched.has_windows_control_mcp);
+        assert_eq!(matched.config_status, "server-missing");
+        assert!(matched.next_actions.is_empty());
+        for checked in [missing, wrong] {
+            assert!(!checked.ok && !checked.has_windows_control_mcp);
+            assert_eq!(checked.config_status, "entry-invalid");
+            assert!(checked.issues.iter().any(|i| i.code == "server_missing"));
+            assert!(checked.issues.iter().any(|i| i.code == "command_mismatch"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn client_repair_preserves_custom_root_and_binary_arguments() -> Result<(), String> {
+        let temp = make_temp_dir("binary-hint")?;
+        let binary = "Team's $tool.exe";
+        fs::write(temp.join(binary), b"fixture").map_err(|e| e.to_string())?;
+        let config = temp.join("client settings.json");
+        let options = ClientConfigOptions {
+            root: Some(temp.clone()),
+            config_path: Some(config.clone()),
+            entrypoint_path: Some(binary.into()),
+            expected_profile: Some("manual".to_owned()),
+            ..Default::default()
+        };
+        let missing = check_client_config(options.clone());
+        let body = json!({"mcpServers": {"windows-control-mcp": {"command": "other.exe"}}});
+        fs::write(&config, body.to_string()).map_err(|e| e.to_string())?;
+        let invalid = check_client_config(options);
+        fs::remove_dir_all(&temp).map_err(|e| e.to_string())?;
+
+        for checked in [missing, invalid] {
+            let hint = &checked.next_actions[0].command;
+            assert!(
+                hint.contains(&format!(
+                    "--manifest-path '{}'",
+                    temp.join("native").join("rust").join("Cargo.toml").display(),
+                )),
+                "{hint}",
+            );
+            assert!(hint.contains(&format!("--root '{}'", temp.display())), "{hint}");
+            assert!(hint.contains(&format!("--config-path '{}'", config.display())), "{hint}");
+            assert!(hint.contains("--profile 'manual'"), "{hint}");
+            let quoted = temp.join("Team''s $tool.exe");
+            assert!(hint.contains(&format!("--entrypoint-path '{}'", quoted.display())), "{hint}");
+        }
+        Ok(())
     }
 
     #[test]

@@ -1611,14 +1611,47 @@ pub(crate) fn structured_content<'a>(response: &'a Value, label: &str) -> Result
     if let Some(err) = response.get("error") {
         return Err(format!("{label} returned JSON-RPC error: {err}"));
     }
-    response
+    let content = response
         .pointer("/result/structuredContent")
-        .ok_or_else(|| format!("{label} missing result.structuredContent: {response}"))
+        .ok_or_else(|| format!("{label} missing result.structuredContent: {response}"))?;
+    let ok = content
+        .get("ok")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| format!("{label} missing boolean result.structuredContent.ok: {response}"))?;
+    let is_error = response
+        .pointer("/result/isError")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| format!("{label} missing boolean result.isError: {response}"))?;
+    if ok == is_error {
+        return Err(format!(
+            "{label} has inconsistent result.isError and result.structuredContent.ok: {response}"
+        ));
+    }
+    Ok(content)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_response_requires_consistent_boolean_outcomes() {
+        for ok in [true, false] {
+            let response = json!({"result":{"isError":!ok,"structuredContent":{"ok":ok}}});
+            assert_eq!(structured_content(&response, "test").unwrap()["ok"], ok);
+        }
+        for result in [
+            json!({"isError":true,"structuredContent":{"ok":true}}),
+            json!({"isError":false,"structuredContent":{"ok":false}}),
+            json!({"isError":false,"structuredContent":{}}),
+            json!({"isError":false,"structuredContent":{"ok":"true"}}),
+            json!({"isError":"false","structuredContent":{"ok":true}}),
+            json!({"structuredContent":{"ok":true}}),
+        ] {
+            let response = json!({"result":result});
+            assert!(structured_content(&response, "test").is_err(), "{response}");
+        }
+    }
 
     #[test]
     fn agent_smoke_requires_the_bound_endpoint_and_same_running_session() {

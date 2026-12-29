@@ -265,19 +265,23 @@ mod imp {
         truncated
     }
 
-    pub fn clipboard_get(max_chars: usize, include_text: bool) -> Result<JsonObject, ProviderError> {
-        let safe_max = max_chars.min(200_000);
-        let _guard = ClipboardGuard::open_with_retry(None)?;
-
+    fn text_payload(units: &[u16], max_chars: usize, include_text: bool) -> JsonObject {
+        let length = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
         let mut clipboard = JsonObject::new();
         clipboard.insert("type".to_string(), json!("text"));
-        clipboard.insert("length".to_string(), json!(0));
+        clipboard.insert("length".to_string(), json!(length));
+        if include_text {
+            let prefix = truncate_utf16_units(&units[..length], max_chars.min(200_000));
+            clipboard.insert("text".to_string(), json!(String::from_utf16_lossy(prefix)));
+        }
+        clipboard_payload(clipboard)
+    }
+
+    pub fn clipboard_get(max_chars: usize, include_text: bool) -> Result<JsonObject, ProviderError> {
+        let _guard = ClipboardGuard::open_with_retry(None)?;
 
         if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_err() {
-            if include_text {
-                clipboard.insert("text".to_string(), json!(""));
-            }
-            return Ok(clipboard_payload(clipboard));
+            return Ok(text_payload(&[], max_chars, include_text));
         }
 
         let handle = unsafe { GetClipboardData(CF_UNICODETEXT) }
@@ -287,21 +291,13 @@ mod imp {
         let byte_size = unsafe { GlobalSize(hglobal) };
         let max_units = byte_size / 2;
         let units = if max_units == 0 {
-            Vec::new()
+            &[][..]
         } else {
-            let raw_slice =
-                unsafe { std::slice::from_raw_parts(lock.ptr.cast::<u16>(), max_units) };
-            let nul_pos = raw_slice.iter().position(|&u| u == 0).unwrap_or(max_units);
-            raw_slice[..nul_pos].to_vec()
+            unsafe { std::slice::from_raw_parts(lock.ptr.cast::<u16>(), max_units) }
         };
+        let payload = text_payload(units, max_chars, include_text);
         drop(lock);
-
-        clipboard.insert("length".to_string(), json!(units.len()));
-        if include_text {
-            let text = String::from_utf16_lossy(truncate_utf16_units(&units, safe_max));
-            clipboard.insert("text".to_string(), json!(text));
-        }
-        Ok(clipboard_payload(clipboard))
+        Ok(payload)
     }
 
     pub fn clipboard_set(text: &str) -> Result<JsonObject, ProviderError> {
@@ -360,6 +356,36 @@ mod imp {
         out.insert("mode".to_string(), json!("rust-win32"));
         out.insert("clipboard".to_string(), Value::Object(clipboard));
         out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn text_payload_counts_without_exposing_text_and_preserves_surrogate_pairs() {
+            let units = [65, 0xD83D, 0xDE00, 66, 0, 67];
+            let metadata = text_payload(&units, 10, false);
+            assert_eq!(metadata["clipboard"]["length"], 4);
+            assert!(metadata["clipboard"].get("text").is_none());
+            for (limit, expected) in [(0, ""), (2, "A"), (3, "A😀"), (10, "A😀B")] {
+                let payload = text_payload(&units, limit, true);
+                assert_eq!(payload["clipboard"]["length"], 4);
+                assert_eq!(payload["clipboard"]["text"], expected);
+            }
+        }
+
+        #[test]
+        fn text_payload_handles_empty_and_unterminated_buffers_with_a_hard_text_limit() {
+            let empty = text_payload(&[], 10, true);
+            assert_eq!(empty["clipboard"]["length"], 0);
+            assert_eq!(empty["clipboard"]["text"], "");
+
+            let units = vec![65; 200_001];
+            let payload = text_payload(&units, usize::MAX, true);
+            assert_eq!(payload["clipboard"]["length"], 200_001);
+            assert_eq!(payload["clipboard"]["text"].as_str().unwrap().len(), 200_000);
+        }
     }
 }
 

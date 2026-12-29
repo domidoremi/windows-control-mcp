@@ -821,6 +821,14 @@ pub fn build_automation_plan_checked(
         "$.budget.maxScreenshots",
         "automation.step budget.maxScreenshots",
     )?;
+    // Geometry targets cannot be resolved without bounds. Keep this check after
+    // action, verify and budget validation so their more specific errors win.
+    if parsed_bounds.is_none() && matches!(resolve_kind, "point" | "window-region") {
+        return Err(AutomationPlanError::new(
+            "$.resolve.bounds",
+            format!("automation.step resolve.kind={resolve_kind} requires resolve.bounds."),
+        ));
+    }
     let verify_preview = want_preview && action_type != "preview";
     let planned_screenshots = usize::from(want_screenshot);
 
@@ -1162,9 +1170,10 @@ mod tests {
 
     #[test]
     fn automation_plan_validates_action_and_budget_contracts_and_normalizes_integral_floats() {
+        let point_bounds = json!({ "kind": "point", "bounds": { "left": 1, "top": 2, "width": 0, "height": 0 } });
         let int_plan = build_automation_plan_checked(
             json!({
-                "resolve": { "kind": "point" },
+                "resolve": point_bounds,
                 "action": { "type": "scroll", "direction": "down", "amount": 5, "timeoutMs": 500 },
                 "budget": { "maxSteps": 3, "maxScreenshots": 0 },
             })
@@ -1174,7 +1183,7 @@ mod tests {
         .unwrap();
         let float_plan = build_automation_plan_checked(
             json!({
-                "resolve": { "kind": "point" },
+                "resolve": point_bounds,
                 "action": { "type": "scroll", "direction": "down", "amount": 5.0, "timeoutMs": 500.0 },
                 "budget": { "maxSteps": 3.0, "maxScreenshots": 0.0 },
             })
@@ -1353,9 +1362,10 @@ mod tests {
 
     #[test]
     fn automation_plan_validates_verify_fields_and_eliminates_phantom_verify_step() {
+        let point_bounds = json!({ "kind": "point", "bounds": { "left": 1, "top": 2, "width": 0, "height": 0 } });
         let base_no_verify = build_automation_plan_checked(
             json!({
-                "resolve": { "kind": "point" },
+                "resolve": point_bounds,
                 "action": { "type": "preview" }
             })
             .as_object()
@@ -1372,7 +1382,7 @@ mod tests {
         // Preview action with verify.preview=true does not schedule a redundant target.preview.
         let preview_with_verify_preview = build_automation_plan_checked(
             json!({
-                "resolve": { "kind": "point" },
+                "resolve": point_bounds,
                 "action": { "type": "preview" },
                 "verify": { "preview": true, "expected": {} }
             })

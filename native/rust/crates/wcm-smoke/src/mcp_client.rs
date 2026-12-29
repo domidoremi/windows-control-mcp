@@ -193,7 +193,7 @@ impl McpStdioClient {
                 ));
             }
         };
-        let response: Value = match serde_json::from_str(line.trim()) {
+        let response: Value = match serde_json::from_str(&line) {
             Ok(response) => response,
             Err(error) => {
                 return Err(self.request_failure(

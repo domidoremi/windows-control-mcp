@@ -21,6 +21,10 @@ use super::{
 const PROFILE_KEY: &str = "WINDOWS_CONTROL_MCP_PROFILE";
 const TRUSTED_KEY: &str = "WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO";
 
+fn powershell_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
 fn client_profile_env(entry: &Map<String, Value>, issues: &mut Vec<Issue>) -> RuntimeEnv {
     let mut settings = RuntimeEnv::new();
     let Some(env) = entry.get("env") else {
@@ -128,11 +132,24 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
             config_path.display()
         )
     } else {
-        format!(
-            "cargo run --manifest-path native/rust/Cargo.toml --bin windows-control-dev -- install-client --apply --config-path \"{}\" --profile \"{}\"",
-            config_path.display(),
-            expected_profile
-        )
+        let mut command = format!(
+            "cargo run --manifest-path {} --bin windows-control-dev -- install-client --apply --root {} --config-path {} --profile {}",
+            powershell_literal(&entry_paths.manifest_path.to_string_lossy()),
+            powershell_literal(&base_root.to_string_lossy()),
+            powershell_literal(&config_path.to_string_lossy()),
+            powershell_literal(&expected_profile),
+        );
+        if options
+            .entrypoint_path
+            .as_deref()
+            .is_some_and(|path| !path.as_os_str().is_empty())
+        {
+            command.push_str(&format!(
+                " --entrypoint-path {}",
+                powershell_literal(&entry_paths.entrypoint_path.to_string_lossy()),
+            ));
+        }
+        command
     };
 
     let file = config_file_exists(&config_path);
@@ -221,8 +238,7 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
         let effective_profile = resolve_automation_profile(&profile_env);
         automation_profile = Some(effective_profile.to_owned());
 
-        let command_matches = !spec.command_resolved_from_path
-            || normalize_path_text(command) == normalize_path_text(&spec.command)
+        let command_matches = normalize_path_text(command) == normalize_path_text(&spec.command)
             || (!entry_paths.binary_mode
                 && (command.eq_ignore_ascii_case("cargo")
                     || command.eq_ignore_ascii_case("cargo.exe")));

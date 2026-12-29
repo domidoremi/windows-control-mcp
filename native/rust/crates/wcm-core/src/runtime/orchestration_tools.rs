@@ -3,7 +3,7 @@ use std::sync::{Arc, Weak};
 use serde_json::{Value, json};
 
 use crate::admin::{create_admin_request, validate_admin_request_args};
-use crate::catalog::{is_trusted_full_auto, resolve_automation_profile};
+use crate::catalog::{TOOL_CATALOG, is_tool_enabled, is_trusted_full_auto, resolve_automation_profile};
 use crate::audit::{AuditQueryError, query_audit_records_checked, write_audit_record};
 use crate::exec::{ProcessError, run_validated_command, validate_exec_run_args};
 use crate::plan::{
@@ -270,7 +270,7 @@ impl Runtime {
                 return res;
             }
         }
-        self.resolve_dom_target(tool, started_at, args)
+        self.resolve_dom_target(tool, started_at, args, None)
     }
 
     pub(super) fn resolve_dom_target(
@@ -278,6 +278,7 @@ impl Runtime {
         tool: &ToolDefinition,
         started_at: i64,
         query: &JsonObject,
+        guard: Option<&crate::plan::ValidatedBounds>,
     ) -> JsonObject {
         match dom::dom_find(&self.env, query) {
             Ok(payload) => {
@@ -291,9 +292,6 @@ impl Runtime {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                if !target_id.is_empty() {
-                    self.set_target(target_id.clone(), target.clone());
-                }
                 let mut data = JsonObject::new();
                 data.insert("targetId".to_string(), json!(target_id));
                 data.insert("kind".to_string(), json!("dom"));
@@ -317,7 +315,7 @@ impl Runtime {
                         ev.insert(key.to_string(), value.clone());
                     }
                 }
-                success(tool, started_at, data, ev)
+                self.finish_dynamic_resolution(tool, started_at, guard, data, ev)
             }
             Err(err) => {
                 let mut ev = err.payload.clone();
@@ -1046,6 +1044,29 @@ impl Runtime {
             );
         }
 
+        // The workflow allowlist is broader than the tools enabled in this runtime.
+        // Check the entire plan before any step can have side effects. Dispatch still
+        // performs the normal tool-specific checks.
+        for (index, step) in plan.steps.iter().enumerate() {
+            let definition = TOOL_CATALOG.iter().find(|candidate| candidate.name == step.tool);
+            if definition.is_some_and(|candidate| is_tool_enabled(candidate, &self.env)) {
+                continue;
+            }
+            let mut ev = skipped_plan_evidence(&plan.current_plan_id);
+            ev.insert("inputPath".to_string(), json!(format!("$.steps[{index}].tool")));
+            ev.insert("failedStepIndex".to_string(), json!(index));
+            ev.insert("failedStep".to_string(), json!(step.tool));
+            if let Some(key) = definition.and_then(|candidate| candidate.enable_env) {
+                ev.insert("enableEnv".to_string(), json!(key));
+            }
+            return failure(
+                tool, started_at, "capability_disabled",
+                format!("Workflow step {index} ({}) is not enabled. No steps ran.", step.tool),
+                "Use capabilities.list to check available tools, then revise and preview the workflow.",
+                ev, true,
+            );
+        }
+
         if dry_run {
             let mut data = JsonObject::new();
             data.insert("dryRun".to_string(), json!(true));
@@ -1521,6 +1542,54 @@ mod tests {
     }
 
     #[test]
+    fn workflow_disabled_step_blocks_preview_and_execution_before_any_side_effects() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-capability-preflight");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let runtime = Runtime::new(env.clone());
+        let mut args = json!({
+            "steps": [
+                {"tool":"target.resolve", "arguments":point_plan()["resolve"]},
+                {"tool":"audit.query"}
+            ],
+            "idempotencyKey":"preflight"
+        });
+        for preview in [true, false] {
+            args["dryRun"] = json!(preview);
+            let blocked = runtime.run_tool("workflow.run", &args);
+            assert_eq!(blocked["error"]["code"], "capability_disabled");
+            let evidence = &blocked["evidence"];
+            assert_eq!(evidence["stepsRun"], 0);
+            assert_eq!(evidence["dispatched"], false);
+            assert_eq!(evidence["inputPath"], "$.steps[1].tool");
+            assert_eq!(evidence["failedStepIndex"], 1);
+            assert_eq!(evidence["failedStep"], "audit.query");
+            assert_eq!(evidence["enableEnv"], "WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY");
+            assert!(evidence.get("stepReceipts").is_none());
+            assert!(!dir.path().exists());
+            let state = runtime.state.read().unwrap();
+            assert!(state.targets.is_empty());
+            assert!(state.in_flight_plans.is_empty());
+            assert!(state.cached_plans.is_empty());
+        }
+
+        // audit.query requires its explicit switch even in dev-auto.
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".into(), "1".into());
+        let enabled = Runtime::new(env);
+        args["dryRun"] = json!(true);
+        let preview = enabled.run_tool("workflow.run", &args);
+        assert_eq!(preview["ok"], true);
+        assert!(!dir.path().exists());
+        args["expectedPlanId"] = preview["data"]["planId"].clone();
+        args["dryRun"] = json!(false);
+        let result = enabled.run_tool("workflow.run", &args);
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["evidence"]["stepsRun"], 2);
+        assert_eq!(enabled.state.read().unwrap().targets.len(), 1);
+    }
+
+    #[test]
     fn idempotency_blocks_concurrent_workflow_before_target_creation_or_audit() {
         let dir = TestWorkflowRuntimeDirectory::new("workflow-idempotency");
         let mut env = crate::RuntimeEnv::new();
@@ -1626,13 +1695,19 @@ mod tests {
     #[test]
     fn automation_step_preserves_resolve_failure_recoverability() {
         for keyed in [false, true] {
-            for (resolve, code, path, recoverable) in [
-                (json!({"kind":"point"}), "validation_failed", "$.bounds", false),
-                (json!({"kind":"point", "sessionId":"missing-retry-session"}),
-                    "target_not_found", "$.sessionId", true),
+            for (session_id, code, recoverable) in [
+                (" ", "validation_failed", false),
+                ("missing-retry-session", "target_not_found", true),
             ] {
                 let runtime = Runtime::new(crate::RuntimeEnv::new());
-                let mut args = json!({"resolve":resolve, "action":{"type":"preview"}});
+                // Valid geometry reaches target.resolve instead of failing plan preflight.
+                let mut args = json!({
+                    "resolve": {
+                        "kind":"point", "bounds":{"left":5,"top":5,"width":0,"height":0},
+                        "sessionId":session_id
+                    },
+                    "action":{"type":"preview"}
+                });
                 if keyed {
                     args["idempotencyKey"] = json!("resolve-retry");
                 }
@@ -1642,8 +1717,8 @@ mod tests {
                 let evidence = &result["evidence"];
                 assert_eq!(evidence["failedStep"], "target.resolve");
                 assert_eq!(evidence["resolveResult"]["error"]["recoverable"], recoverable);
-                assert_eq!(result["error"]["recoverable"], recoverable, "keyed={keyed}, {path}");
-                assert_eq!(evidence["resolveResult"]["evidence"]["inputPath"], path);
+                assert_eq!(result["error"]["recoverable"], recoverable, "keyed={keyed}, sessionId={session_id:?}");
+                assert_eq!(evidence["resolveResult"]["evidence"]["inputPath"], "$.sessionId");
                 assert_eq!(evidence["stepsRun"], 1);
                 assert_eq!(evidence["actionAttempted"], false);
                 assert_eq!(evidence["dispatched"], false);
@@ -1868,6 +1943,60 @@ mod tests {
         assert_eq!(retry["evidence"]["priorFailure"]["adminRequestIds"]["0"], first_request_id);
         assert_eq!(changed_plan_retry["error"]["code"], "validation_failed");
         assert_eq!(changed_plan_retry["evidence"]["inputPath"], "$.idempotencyKey");
+    }
+
+    #[test]
+    fn workflow_idempotency_blocks_recreating_resources_after_partial_failure() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-partial-resources");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_ADMIN_REQUEST".into(), "1".into());
+        let runtime = Runtime::new(env);
+        let args = json!({
+            "idempotencyKey": " partial ",
+            "steps": [
+                {"tool":"observe.start","arguments":{"includeWindowSummary":false}},
+                {"tool":"admin.request","arguments":{"action":"fixture","reason":"test"}},
+                {"tool":"target.preview","arguments":{"targetId":"point:missing"}}
+            ]
+        });
+        let first = runtime.run_tool("workflow.run", &args);
+        let audit_after_first = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert_eq!(first["ok"], false);
+        assert_eq!(first["evidence"]["failedStepIndex"], 2);
+        assert_eq!(runtime.state.read().unwrap().sessions.len(), 1);
+        assert_eq!(std::fs::read_dir(dir.path().join("admin-requests")).unwrap().count(), 1);
+        assert_eq!(audit_after_first.lines().count(), 2);
+
+        let retry = runtime.run_tool("workflow.run", &args);
+        let conflict = runtime.run_tool("workflow.run", &json!({
+            "idempotencyKey":"partial","steps":[{"tool":"health"}]
+        }));
+        assert_eq!(runtime.state.read().unwrap().sessions.len(), 1);
+        assert_eq!(std::fs::read_dir(dir.path().join("admin-requests")).unwrap().count(), 1);
+        assert_eq!(std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap(), audit_after_first);
+        assert_eq!(retry["ok"], false);
+        let evidence = &retry["evidence"];
+        assert_eq!(evidence["degradedReason"], "prior_workflow_side_effect");
+        assert_eq!(evidence["stepsRun"], 0);
+        assert_eq!(evidence["dispatched"], false);
+        assert_eq!(evidence["priorFailure"]["failedStepIndex"], 2);
+        assert_eq!(evidence["sourceAuditId"], first["evidence"]["auditId"]);
+        let source_audit_id = evidence["sourceAuditId"].as_str().unwrap();
+        assert!(!source_audit_id.is_empty());
+        assert!(audit_after_first.contains(source_audit_id));
+        assert_eq!(evidence["priorFailure"]["adminRequestIds"]["1"], first["evidence"]["adminRequestIds"]["1"]);
+        assert_eq!(evidence["priorFailure"]["observationSessionIds"]["0"], first["evidence"]["observationSessionIds"]["0"]);
+        assert!(evidence.get("stepReceipts").is_none());
+        assert!(runtime.get_completed_idempotency_record("workflow.run:partial").is_none());
+        assert_eq!(conflict["error"]["code"], "validation_failed");
+        assert_eq!(conflict["evidence"]["recordedPlanId"], first["evidence"]["planId"]);
+        assert_eq!(conflict["evidence"]["stepsRun"], 0);
+        let stop = runtime.run_tool("observe.stop", &json!({
+            "sessionId":evidence["priorFailure"]["observationSessionIds"]["0"]
+        }));
+        assert_eq!(stop["data"]["stopped"], true);
     }
 
     #[test]
@@ -2555,6 +2684,45 @@ mod tests {
                 changed["evidence"]["planDiff"]["status"], "changed",
                 "{kind}"
             );
+        }
+    }
+
+    #[test]
+    fn automation_step_requires_geometry_before_planning_and_allows_corrected_retry() {
+        for (kind, extent) in [("point", 0), ("window-region", 1)] {
+            let runtime = Runtime::new(crate::RuntimeEnv::new());
+            let mut args = json!({
+                "resolve": {"kind":kind, "guardBounds":{"left":0,"top":0,"width":8,"height":8}},
+                "idempotencyKey":"geometry"
+            });
+            for dry_run in [true, false] {
+                args["dryRun"] = json!(dry_run);
+                let result = runtime.run_tool("automation.step", &args);
+                assert_eq!(result["ok"], false, "{args}");
+                assert_eq!(result["error"]["code"], "validation_failed");
+                assert_eq!(result["evidence"]["inputPath"], "$.resolve.bounds");
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert_eq!(result["evidence"]["dispatched"], false);
+                assert!(result["evidence"].get("resolveResult").is_none());
+                assert!(result.get("data").and_then(|data| data.get("planId")).is_none());
+                let state = runtime.state.read().unwrap();
+                assert!(state.targets.is_empty());
+                assert!(state.in_flight_plans.is_empty());
+                assert!(state.cached_plans.is_empty());
+            }
+            args["resolve"]["bounds"] = json!({"left":1,"top":2,"width":extent,"height":extent});
+            args["dryRun"] = json!(true);
+            let plan = runtime.run_tool("automation.step", &args);
+            assert_eq!(plan["ok"], true, "{args}");
+            assert!(plan["data"]["planId"].is_string());
+            args["expectedPlanId"] = plan["data"]["planId"].clone();
+            args["dryRun"] = json!(false);
+            let preview = runtime.run_tool("automation.step", &args);
+            assert_eq!(preview["ok"], true, "{args}");
+            assert_eq!(preview["evidence"]["stepsRun"], 2);
+            assert_eq!(preview["evidence"]["resolveResult"]["evidence"]["dispatched"], false);
+            assert_eq!(preview["evidence"]["actionResult"]["evidence"]["dispatched"], false);
+            assert_eq!(runtime.state.read().unwrap().targets.len(), 1);
         }
     }
 
