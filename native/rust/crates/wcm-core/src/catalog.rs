@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use serde_json::{Value, json};
 
@@ -158,6 +158,10 @@ fn interaction_impact_schema() -> Value {
     schema
 }
 
+fn process_id_schema(description: &str) -> Value {
+    json!({ "type": "integer", "minimum": 1, "maximum": u32::MAX, "description": description })
+}
+
 fn evidence_level_schema() -> Value {
     json!({
         "type": "string",
@@ -192,7 +196,7 @@ fn add_mcp_response_control_properties(schema: &mut JsonObject) {
     schema.insert("properties".to_string(), Value::Object(properties));
 }
 
-// Only the raw definitions are shared. Visibility always depends on the calling runtime.
+// Definitions are immutable. Visibility always depends on the calling runtime.
 pub(crate) static TOOL_CATALOG: LazyLock<Vec<ToolDefinition>> = LazyLock::new(build_tool_catalog);
 
 pub fn tool_catalog() -> Vec<ToolDefinition> {
@@ -242,7 +246,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "providers": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional provider names to filter."
+                        "description": "Filter health entries by case-sensitive name. Omit or pass [] for all. Unmatched entries are counted in unmatchedProviderCount and produce one warning; matching statuses are still returned."
                     }
                 }),
                 &[],
@@ -339,11 +343,15 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             default_visible: true,
             enable_env: None,
             input_schema: {
+                let mut query = visual_query_schema();
+                query["properties"]["processId"] = process_id_schema(
+                    "Only for window_present and window_absent. Match the processId from window.list alone or together with titleContains, className, processName or windowHandleHash. Windows can reuse process IDs after exit.",
+                );
                 let mut schema = object_schema(
                     json!({
                         "condition": {
                             "type": "string",
-                            "description": "image_present and image_absent reuse the first decoded PNG for this wait. A new wait reads the template again. Template input and decoding failures return minimizedWakeAttempted=false, captureAttempted=false and conditionVerified=false. For window_present and window_absent, enumerationComplete does not guarantee searchComplete. If no definite match exists and a remaining candidate lacks a required field, return conditionVerified=false with window_title_unavailable, window_class_name_unavailable or window_process_name_unavailable. uia_toggle_state requires expectedToggleState and an explicit windowHandleHash, query.windowHandleHash or native session window. toggleState reports the observed state. toggleStateObservation retains method, readAttempted, readCompleted, rawState, hresult, error and elapsedMs. uiaStateIdentityScope, uiaStateIdentityPhase and uiaStateIdentityMatched retain identity evidence. Read failures, unknown states, missing TogglePattern or identity changes end immediately without retry or fallback. A completed query finding no element or a valid nonmatching state can keep waiting; incomplete or failed reads cannot count as nonmatches. Synchronous COM can exceed the overall deadline; late matches cannot succeed.",
+                            "description": "image_present and image_absent reuse the first decoded PNG for this wait. A new wait reads the template again. Template input and decoding failures return minimizedWakeAttempted=false, captureAttempted=false and conditionVerified=false. For window_present and window_absent, enumerationComplete does not guarantee searchComplete. If no definite match exists and a remaining candidate lacks a required field, return conditionVerified=false with window_title_unavailable, window_class_name_unavailable, window_process_name_unavailable or window_process_id_unavailable. uia_toggle_state requires expectedToggleState and an explicit windowHandleHash, query.windowHandleHash or native session window. toggleState reports the observed state. toggleStateObservation retains method, readAttempted, readCompleted, rawState, hresult, error and elapsedMs. uiaStateIdentityScope, uiaStateIdentityPhase and uiaStateIdentityMatched retain identity evidence. Read failures, unknown states, missing TogglePattern or identity changes end immediately without retry or fallback. A completed query finding no element or a valid nonmatching state can keep waiting; incomplete or failed reads cannot count as nonmatches. Synchronous COM can exceed the overall deadline; late matches cannot succeed.",
                             "enum": [
                                 "text_present", "text_absent",
                                 "image_present", "image_absent",
@@ -355,7 +363,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                         "expectedToggleState": { "type": "string", "enum": ["off", "on", "indeterminate"], "description": "Required only for condition=uia_toggle_state; other conditions reject this argument. A matching independent CurrentToggleState read establishes conditionVerified only and leaves the original click receipt unchanged." },
                         "sessionId": { "type": "string", "description": "Explicit native UIA waiting through an observe.start(includeUiaEvents=true) session. The query must use that session's window. Only uia_present/uia_absent/uia_toggle_state are supported. Signals wake independent reads with periodic rechecks; they do not prove the requested condition." },
                         "windowHandleHash": { "type": "string", "description": "Supply here or in query.windowHandleHash. Both are trimmed and must be non-empty when provided. If both are supplied, they must match ignoring ASCII case. Invalid values stop the wait before session lookup, capture or wake." },
-                        "query": visual_query_schema(),
+                        "query": query,
                         "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 30000, "default": 3000 },
                         "intervalMs": { "type": "integer", "minimum": 50, "maximum": 2000, "default": 200, "description": "Polling interval, or minimum delay between native-triggered condition reads; not the UIA scan budget." },
                         "eventFallbackMs": { "type": "integer", "minimum": 50, "maximum": 10000, "default": 2000, "description": "Periodic condition recheck when sessionId selects native waiting; must be at least intervalMs. Missing UIA signals never prove unchanged state or content absence." },
@@ -437,7 +445,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                             "screenshot": {
                                 "type": "boolean",
                                 "default": false,
-                                "description": "Run screenshot.capture(targetId=...) after the action; records capture/wake/session evidence without setting verified=true."
+                                "description": "Run screenshot.capture(targetId=...) after the action without setting verified=true. savedScreenshot.fileName identifies the PNG under the runtime screenshots directory, including on replay. Replay does not recheck the file or the target."
                             },
                             "minimizedStrategy": {
                                 "type": "string",
@@ -642,7 +650,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "windowHandleHash": { "type": "string", "description": "When combined with targetId, the target must identify the same window after trimming and ignoring ASCII case. Omit for DOM targets. Conflicts stop before wake or capture." },
                     "targetId": { "type": "string" },
-                    "includePixels": { "type": "boolean", "default": false, "description": "Read the completed PNG into data.pngBase64. The PNG limit is 16 MiB before Base64 encoding. For window captures, check pngDimensions and skip transparent 1x1 placeholders (pngPlaceholder=true, allBlackFrame=null). Read, size, content or budget failure returns an error with capture evidence and captureOutputDelivered=false. Compare bytes and pngBytesRead for inline_png_size_mismatch. inline_png_content_mismatch means the SHA-256 check could not confirm the saved content. Use evidenceLevel=standard or debug to retain data. pngInlinePrepared reports local preparation only." },
+                    "includePixels": { "type": "boolean", "default": false, "description": "Read the completed PNG into data.pngBase64. Use evidenceLevel=standard or debug for pixels. The summary reports only pngBase64Length for the encoded image. The PNG limit is 16 MiB before Base64 encoding. For window captures, check pngDimensions and skip transparent 1x1 placeholders (pngPlaceholder=true, allBlackFrame=null). Read, size, content or budget failure returns an error with capture evidence and captureOutputDelivered=false. Compare bytes and pngBytesRead for inline_png_size_mismatch. inline_png_content_mismatch means the SHA-256 check could not confirm the saved content. pngInlinePrepared reports local preparation only." },
                     "captureCursor": { "type": "boolean", "default": false, "description": "Request cursor inclusion on WGC only. wgcCursorSettingAcknowledged reports setter success, failure or null when not attempted. Check captureRoute separately. Cursor pixels are not verified." },
                     "minimizedStrategy": {
                         "type": "string",
@@ -668,9 +676,12 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
                     "includeUntitled": { "type": "boolean", "default": false },
+                    "processId": process_id_schema(
+                        "Return only windows owned by this process. Combine with titleContains and includeUntitled before applying limit. An unreadable process ID on a possible match sets processIdFilterComplete=false and observationCompleted=false. Windows can reuse process IDs after exit."
+                    ),
                     "titleContains": {
                         "type": "string", "minLength": 1,
-                        "description": "Match a non-blank literal substring before applying limit. ASCII letters ignore case. Spaces are significant. Only readable matching titles qualify, even with includeUntitled=true."
+                        "description": "Match a non-blank literal substring before applying limit. ASCII letters ignore case. Spaces are significant. Only readable matching titles qualify, even with includeUntitled=true. A complete search with exactly one match returns summary.windowHandleHash. Use standard evidence for the full rows."
                     }
                 }),
                 &[],
@@ -733,7 +744,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 "executable": { "type": "string", "description": "Absolute local .exe path; no shell or PATH lookup." },
                 "arguments": { "type": "array", "items": { "type": "string" }, "maxItems": 64 },
                 "cwd": { "type": "string" },
-                "includePixels": { "type": "boolean", "default": false },
+                "includePixels": { "type": "boolean", "default": false, "description": "For capture, use evidenceLevel=standard or debug to read data.workerResult.pngBase64. The summary reports only pngBase64Length for the encoded image." },
                 "minimizedStrategy": { "type": "string", "enum": ["report_only", "background_wake"], "default": "report_only", "description": "Capture only. Explicit background_wake may restore the target without activation; failed safety checks retain the resulting state and do not continue capture." },
                 "operation": { "type": "string", "enum": ["invoke", "setValue", "scroll", "select"], "default": "invoke", "description": "UIA readback is separate from dispatch. valueVerified, selectionVerified, scrollDirectionVerified and invoke via TogglePattern (toggleChangeVerified) or SelectionItemPattern (selectionVerified) require acknowledgement, matching state or movement and a successful post-dispatch window identity check. ListItem InvokePattern only observes selection when readable. ExpandCollapsePattern invoke reports expansionChangeObserved and requires acknowledgement and the requested state for expansionVerified." },
                 "executionMode": { "type": "string", "enum": ["semantic"], "default": "semantic" },
@@ -961,7 +972,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "workflow.run",
             title: "Run Workflow",
-            description: "Run a gated serial workflow of allowlisted Windows Control MCP tools. Successful workflows return adminRequestIds for admin.request and observationSessionIds for observe.start, keyed by zero-based step index, including on idempotent replay. These IDs do not indicate approval or a still-active session. If a later step fails, evidence.adminRequestIds and evidence.observationSessionIds retain earlier requests and starts. For executed plans, evidence.auditRecorded reports the workflow audit write, not request creation. Do not resubmit requests after an audit failure.",
+            description: "Run a gated serial workflow of allowlisted tools. Results include adminRequestIds, observationSessionIds and savedScreenshots by zero-based step index. Check evidence on failure or evidence.priorFailure on a refused retry. A failed start's observationCleanupSessionId is only for observe.stop. After a lost reply, check audit.query with includeSummary=true for recovery IDs. savedScreenshots records PNGs written by screenshot.capture or automation.step verification: fileName is under the runtime screenshots directory; check captureReliable and pngPlaceholder before use. Replay returns historical receipts, not current file, approval or session status. evidence.auditRecorded reports the workflow audit write, not request creation. Do not resubmit requests after an audit failure.",
             capability: "workflow.run",
             provider: "workflow",
             risk: ToolRisk::Workflow,
@@ -1001,7 +1012,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "audit.query",
             title: "Query Audit",
-            description: "Query local audit records newest first. scanComplete covers only the current log. scanTruncated means limit or maxScan left older lines unchecked. unreadableRecords counts invalid lines and, with since, missing or invalid timestamps. Use standard evidence for records. Filter workflow.run by idempotencyKey with includeSummary=true. Failed runs can include summary.failedStepIndex (zero-based), failedStep and sideEffectObserved (includes uncertain dispatch). Missing or false does not prove retry safety. Check each record's summary.adminRequestIds even on failure. Missing IDs do not prove no request was created.",
+            description: "Query local audit records newest first. Use standard evidence for records. When scanTruncated=true, pass nextCursor as cursor even if count=0. unreadableRecords counts invalid lines on this page and, with since, missing or invalid timestamps. scanComplete requires reaching the start of the log without unreadable records on any page. Filter workflow.run by idempotencyKey with includeSummary=true. Check summary.adminRequestIds and observationSessionIds even on failure. For observe.stop only, check observationCleanupSessionId. IDs are historical. Failed runs can include summary.failedStepIndex (zero-based), failedStep and sideEffectObserved (includes uncertain dispatch). Missing IDs or a false flag do not prove retry safety.",
             capability: "audit.query",
             provider: "audit",
             risk: ToolRisk::Read,
@@ -1017,6 +1028,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "action": { "type": "string" },
                     "outcome": { "type": "string", "enum": ["success", "failure"] },
                     "since": { "type": "string", "description": "Inclusive RFC 3339 timestamp with UTC offset (e.g. 2026-05-30T00:00:00Z). Blank disables the time filter." },
+                    "cursor": { "type": "string", "minLength": 1, "maxLength": 90, "description": "Use nextCursor with the same filters for older records. You may change limit, maxScan and includeSummary. Omit cursor to see new entries or restart after log replacement." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
                     "maxScan": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 200 },
                     "includeSummary": { "type": "boolean", "default": false }
@@ -1085,7 +1097,11 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
 }
 
 pub fn tool_by_name(name: &str) -> Option<ToolDefinition> {
-    TOOL_CATALOG.iter().find(|tool| tool.name == name).cloned()
+    tool_by_name_ref(name).cloned()
+}
+
+pub(crate) fn tool_by_name_ref(name: &str) -> Option<&'static ToolDefinition> {
+    TOOL_CATALOG.iter().find(|tool| tool.name == name)
 }
 
 pub fn resolve_automation_profile(env: &RuntimeEnv) -> &'static str {
@@ -1188,11 +1204,22 @@ pub fn list_visible_tool_definitions(env: &RuntimeEnv) -> Vec<ToolDefinition> {
 }
 
 pub fn list_mcp_tool_definitions(env: &RuntimeEnv) -> Vec<ToolDefinition> {
-    let mut tools = list_visible_tool_definitions(env);
-    for tool in &mut tools {
-        add_mcp_response_control_properties(&mut tool.input_schema);
-    }
-    tools
+    iter_visible_tools(env).map(mcp_tool_definition).collect()
+}
+
+fn mcp_tool_definition(raw: &ToolDefinition) -> ToolDefinition {
+    let mut tool = raw.clone();
+    add_mcp_response_control_properties(&mut tool.input_schema);
+    tool
+}
+
+pub fn visible_mcp_tool_by_name(name: &str, env: &RuntimeEnv) -> Option<&'static ToolDefinition> {
+    // One slot per catalog entry: a first call to health need not copy every schema.
+    static MCP_TOOLS: LazyLock<Vec<OnceLock<ToolDefinition>>> = LazyLock::new(|| {
+        TOOL_CATALOG.iter().map(|_| OnceLock::new()).collect()
+    });
+    let (index, raw) = TOOL_CATALOG.iter().enumerate().find(|(_, tool)| tool.name == name)?;
+    is_tool_enabled(raw, env).then(|| MCP_TOOLS[index].get_or_init(|| mcp_tool_definition(raw)))
 }
 
 pub fn profile_gate_manifest(profile: &str) -> JsonObject {
@@ -1453,6 +1480,29 @@ mod tests {
         let next = list_mcp_tool_definitions(&RuntimeEnv::new());
         assert!(next[0].input_schema["properties"].get("extra").is_none());
         assert!(tool_by_name("missing.tool").is_none());
+    }
+
+    #[test]
+    fn shared_call_schemas_match_the_published_catalog_and_respect_each_runtime() {
+        let enabled: RuntimeEnv = TOOL_CATALOG
+            .iter()
+            .filter_map(|tool| tool.enable_env)
+            .map(|key| (key.to_string(), "1".to_string()))
+            .collect();
+        let manual = RuntimeEnv::new();
+        let published = list_mcp_tool_definitions(&enabled);
+        assert_eq!(published.len(), TOOL_CATALOG.len());
+        for tool in published {
+            let shared = visible_mcp_tool_by_name(tool.name, &enabled).unwrap();
+            assert_eq!(shared.name, tool.name);
+            assert_eq!(shared.input_schema, tool.input_schema, "{}", tool.name);
+            assert_eq!(
+                visible_mcp_tool_by_name(tool.name, &manual).is_some(),
+                tool.default_visible,
+                "{}", tool.name,
+            );
+        }
+        assert!(visible_mcp_tool_by_name("missing.tool", &enabled).is_none());
     }
 
     #[test]

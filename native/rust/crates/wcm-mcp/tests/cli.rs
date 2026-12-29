@@ -1,5 +1,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use std::ffi::OsStr;
+use std::fmt::Debug;
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -7,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-fn run_cli(args: &[&str], input: Option<&str>) -> Output {
+fn run_cli(args: &[impl AsRef<OsStr> + Debug], input: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_windows-control-mcp-native"));
     for (key, _) in std::env::vars_os() {
         if key
@@ -51,13 +53,13 @@ fn run_cli(args: &[&str], input: Option<&str>) -> Output {
 
 #[test]
 fn help_flags_exit_without_waiting_for_stdin() {
-    for flag in ["--help", "-h"] {
+    for flag in ["--help", "-h", "help"] {
         let output = run_cli(&[flag], None);
         assert!(output.status.success());
         assert!(output.stderr.is_empty());
         let help = String::from_utf8(output.stdout).unwrap();
         assert!(help.contains("Usage: windows-control-mcp-native"));
-        assert!(help.contains("--help") && help.contains("--version"));
+        assert!(help.contains("--stdio") && help.contains("--help") && help.contains("--version"));
         assert!(help.contains("stdin") && help.contains("stdout"));
     }
 }
@@ -73,6 +75,40 @@ fn version_flags_exit_without_waiting_for_stdin() {
             format!("windows-control-mcp-native {}\n", wcm_mcp::server_version())
         );
     }
+}
+
+#[test]
+fn unsupported_or_mixed_options_fail_without_echoing_values() {
+    for args in [
+        &["--unknown=private-value"][..],
+        &["--version", "private-value"],
+        &["--help", "private-value"],
+        &["--stdio", "--help"],
+        &["--stdio", "--stdio"],
+    ] {
+        let output = run_cli(args, None);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap().trim(),
+            "windows-control-mcp-native: invalid arguments. Run with --help for usage."
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn non_unicode_arguments_return_a_usage_error_instead_of_panicking() {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    let output = run_cli(&[OsString::from_wide(&[0xd800])], None);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap().trim(),
+        "windows-control-mcp-native: invalid arguments. Run with --help for usage."
+    );
 }
 
 #[test]

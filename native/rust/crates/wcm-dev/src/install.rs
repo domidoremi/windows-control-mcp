@@ -51,6 +51,7 @@ pub struct ClientTargetInfo {
 pub struct InstallResult {
     pub ok: bool,
     pub dry_run: bool,
+    pub changed: bool,
     pub config_path: String,
     pub client_target: ClientTargetInfo,
     pub server_path: String,
@@ -283,6 +284,7 @@ pub fn install_client(options: InstallOptions) -> Result<InstallResult, String> 
         return Ok(InstallResult {
             ok: true,
             dry_run: true,
+            changed: false,
             config_path: config_path.to_string_lossy().to_string(),
             client_target: target,
             server_path: entry_paths.entrypoint_path.to_string_lossy().to_string(),
@@ -304,14 +306,23 @@ pub fn install_client(options: InstallOptions) -> Result<InstallResult, String> 
     } else {
         EditableConfig::default()
     };
-    let entry = to_raw_value(&entry_value).map_err(|err| format!("serialize JSON: {err}"))?;
-    config_obj.servers.insert(SERVER_NAME.to_owned(), entry);
-
-    let backup_path = config_obj.save(&config_path, &backup_dir, "claude_desktop_config")?;
+    let current = config_obj.servers.get(SERVER_NAME)
+        .map(|raw| serde_json::from_str::<Value>(raw.get()))
+        .transpose()
+        .map_err(|err| format!("parse JSON {}: {err}", config_path.display()))?;
+    let changed = current.as_ref() != Some(&entry_value);
+    let backup_path = if changed {
+        let entry = to_raw_value(&entry_value).map_err(|err| format!("serialize JSON: {err}"))?;
+        config_obj.servers.insert(SERVER_NAME.to_owned(), entry);
+        config_obj.save(&config_path, &backup_dir, "claude_desktop_config")?
+    } else {
+        None
+    };
 
     Ok(InstallResult {
         ok: true,
         dry_run: false,
+        changed,
         config_path: config_path.to_string_lossy().to_string(),
         client_target: target,
         server_path: entry_paths.entrypoint_path.to_string_lossy().to_string(),
@@ -323,7 +334,9 @@ pub fn install_client(options: InstallOptions) -> Result<InstallResult, String> 
         profile,
         backup_path,
         backup_dir: Some(backup_dir.to_string_lossy().to_string()),
-        message: None,
+        message: (!changed).then(|| {
+            "The windows-control-mcp entry already matches. No client config was modified.".to_owned()
+        }),
         template: None,
     })
 }
@@ -410,17 +423,34 @@ pub fn rollback_client(backup_path: &Path, config_path: &Path) -> Result<Rollbac
             config_path.display()
         ));
     }
-    let raw = fs::read_to_string(backup_path)
-        .map_err(|err| format!("read backup JSON {}: {err}", backup_path.display()))?;
-    let mut validated = parse_json_object(backup_path, &raw)?;
-    ensure_json_servers(&mut validated)?;
-    // Restore the exact snapshot we validated, including the original numeric literals.
-    write_config(config_path, raw.as_bytes(), ConfigWrite::Restore)?;
+    // Capture bytes, not JSON: rollback must also be able to repair a damaged config.
+    let original = rollback_snapshot(config_path)
+        .map_err(|err| format!("read client config {}: {err}", config_path.display()))?;
+    restore_backup(backup_path, config_path, original.as_deref())?;
     Ok(RollbackResult {
         ok: true,
         config_path: config_path.to_string_lossy().to_string(),
         restored_from: backup_path.to_string_lossy().to_string(),
     })
+}
+
+fn rollback_snapshot(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    if writable_config_exists(path)? {
+        // A removal after the metadata check is an error, not permission to recreate the file.
+        Ok(Some(fs::read(path)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn restore_backup(backup_path: &Path, config_path: &Path, original: Option<&[u8]>) -> Result<(), String> {
+    let raw = fs::read_to_string(backup_path)
+        .map_err(|err| format!("read backup JSON {}: {err}", backup_path.display()))?;
+    let mut validated = parse_json_object(backup_path, &raw)?;
+    ensure_json_servers(&mut validated)?;
+    // Restore the exact snapshot we validated, including the original numeric literals.
+    let intent = original.map_or(ConfigWrite::Create, ConfigWrite::Edit);
+    write_config(config_path, raw.as_bytes(), intent)
 }
 
 fn backup_config(original: &[u8], backup_dir: &Path, prefix: &str) -> Result<PathBuf, String> {
@@ -484,11 +514,10 @@ pub(crate) fn parse_json_object(path: &Path, raw: &str) -> Result<Map<String, Va
 enum ConfigWrite<'a> {
     Create,
     Edit(&'a [u8]),
-    Restore,
 }
 
 fn write_config(path: &Path, contents: &[u8], intent: ConfigWrite<'_>) -> Result<(), String> {
-    if !matches!(intent, ConfigWrite::Edit(_)) && let Some(parent) = path.parent() {
+    if matches!(intent, ConfigWrite::Create) && let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| format!("create parent directory {}: {err}", parent.display()))?;
     }
@@ -510,23 +539,24 @@ fn replace_config(
         .map_err(|err| remove_incomplete(&pending, err))
 }
 
-fn check_config_target(path: &Path, intent: ConfigWrite<'_>) -> io::Result<bool> {
-    let existing = match fs::symlink_metadata(path) {
-        Ok(meta) if !meta.is_file() => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected a regular config file; specify the target path for links",
-            ));
-        }
+fn writable_config_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular config file; specify the target path for links",
+        )),
         Ok(meta) if meta.permissions().readonly() => {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "config is read-only"));
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "config is read-only"))
         }
-        Ok(_) => true,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-        Err(err) => return Err(err),
-    };
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn check_config_target(path: &Path, intent: ConfigWrite<'_>) -> io::Result<bool> {
+    let existing = writable_config_exists(path)?;
     match intent {
-        ConfigWrite::Restore => Ok(existing),
         ConfigWrite::Create if !existing => Ok(false),
         ConfigWrite::Edit(original) if existing && fs::read(path)? == original => Ok(true),
         _ => Err(io::Error::other(
@@ -685,6 +715,57 @@ mod tests {
         assert_eq!(after_create, newer);
         assert_eq!(saved, [original.as_slice(), original.as_slice()]);
         assert_eq!(remaining, 1); // Only the backup directory.
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_refuses_a_later_save_creation_or_deletion() -> io::Result<()> {
+        let dir = env::temp_dir().join(format!("wcm-rollback-{}", wcm_core::trace_id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("client.json");
+        let backup = dir.join("backup.json");
+        let saved = br#"{"restored":true}"#;
+        let newer = br#"{"id":2}"#;
+        fs::write(&backup, saved)?;
+
+        let absent = rollback_snapshot(&path)?;
+        fs::write(&path, br#"{"id":1}"#)?;
+        let original = rollback_snapshot(&path)?;
+        fs::write(&path, newer)?;
+        let edited = restore_backup(&backup, &path, original.as_deref());
+        let after_edit = fs::read(&path)?;
+        let created = restore_backup(&backup, &path, absent.as_deref());
+        let after_create = fs::read(&path)?;
+        fs::remove_file(&path)?;
+        let deleted = restore_backup(&backup, &path, original.as_deref());
+        let remaining = fs::read_dir(&dir)?.count();
+        let backup_after = fs::read(&backup)?;
+        fs::remove_dir_all(&dir)?;
+
+        for result in [edited, created, deleted] {
+            let err = result.unwrap_err();
+            assert!(err.contains("config changed"), "{err}");
+        }
+        assert_eq!(after_edit, newer);
+        assert_eq!(after_create, newer);
+        assert_eq!(remaining, 1); // Only the untouched backup; no new config or staging file.
+        assert_eq!(backup_after, saved);
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_can_repair_a_non_utf8_config() -> io::Result<()> {
+        let dir = env::temp_dir().join(format!("wcm-rollback-{}", wcm_core::trace_id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("client.json");
+        let backup = dir.join("backup.json");
+        let saved = br#"{"mcpServers":{}}"#;
+        fs::write(&path, b"\xff\xfe{")?;
+        fs::write(&backup, saved)?;
+        rollback_client(&backup, &path).map_err(io::Error::other)?;
+        let repaired = fs::read(&path)?;
+        fs::remove_dir_all(&dir)?;
+        assert_eq!(repaired, saved);
         Ok(())
     }
 

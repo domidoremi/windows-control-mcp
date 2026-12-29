@@ -52,6 +52,26 @@ fn observation_start_requires_key_retention(result: &JsonObject) -> bool {
             || evidence.get("nativeCleanupPending") == Some(&json!(true)))
 }
 
+struct NativeDrain {
+    subscription: uia_events::NativeSubscription,
+    session_id: String,
+    last_refreshed_at: i64,
+    cursor: usize,
+    window_summary_complete: bool,
+}
+
+impl NativeDrain {
+    fn prepare(session: &ObservationSession) -> Option<Self> {
+        Some(Self {
+            subscription: session.native_uia.clone()?,
+            session_id: session.id.clone(),
+            last_refreshed_at: session.last_refreshed_at,
+            cursor: session.cursor,
+            window_summary_complete: session.window_summary_complete,
+        })
+    }
+}
+
 struct NativeWait {
     session_id: String,
     subscription: uia_events::NativeSubscription,
@@ -366,7 +386,7 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
-        let mut requested: Vec<String> = Vec::new();
+        let mut requested = Vec::new();
         if let Some(providers_val) = args.get("providers") {
             let Some(items) = providers_val.as_array() else {
                 let mut res = self.validation_failure(
@@ -395,7 +415,7 @@ impl Runtime {
                     }
                     return res;
                 };
-                requested.push(name.to_string());
+                requested.push(name);
             }
         }
 
@@ -413,10 +433,10 @@ impl Runtime {
                 },
             ),
             ("maa", if maa::maa_mode(&self.env) == "mock" { "mock" } else if cfg!(windows) { "available" } else { "unavailable" }),
-            ("agent", "stopped"),
+            ("agent", if self.agent_hosted { "running" } else { "unknown" }),
         ];
         for (provider_name, status) in all_statuses {
-            if requested.is_empty() || requested.iter().any(|r| r == provider_name) {
+            if requested.is_empty() || requested.contains(&provider_name) {
                 providers.insert(
                     provider_name.to_string(),
                     json!({
@@ -428,15 +448,36 @@ impl Runtime {
             }
         }
 
+        // Standalone runtimes do not probe or start an external Agent.
+        if let Some(agent) = providers.get_mut("agent") {
+            agent["hostedByCurrentProcess"] = json!(self.agent_hosted);
+            if self.agent_hosted {
+                agent["pid"] = json!(std::process::id());
+            }
+        }
+
         let mut data = JsonObject::new();
+        // A capability's provider may not have a health entry. Keep any matched statuses.
+        let mut unmatched = requested.iter().enumerate()
+            .filter_map(|(index, name)| (!providers.contains_key(*name)).then_some(index))
+            .peekable();
+        let first_unmatched = unmatched.peek().copied();
+        data.insert("unmatchedProviderCount".to_string(), json!(unmatched.count()));
         data.insert("providers".to_string(), Value::Object(providers));
-        if requested.is_empty() || requested.iter().any(|provider| provider == "uia") {
+        if requested.is_empty() || requested.contains(&"uia") {
             data.insert("nativeUiaEvents".to_string(), json!(uia_events::registry_status()));
         }
         let mut evidence = JsonObject::new();
         evidence.insert("requested".to_string(), json!(requested));
         evidence.insert("nativeRuntime".to_string(), json!("rust"));
-        success(tool, started_at, data, evidence)
+        let mut result = success(tool, started_at, data, evidence);
+        if let Some(index) = first_unmatched {
+            let names = all_statuses.map(|(name, _)| name).join(", ");
+            result.insert("warnings".to_string(), json!([format!(
+                "No health entry for $.providers[{index}]. Supported names (case-sensitive): {names}."
+            )]));
+        }
+        result
     }
 
     pub(super) fn observe_start(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
@@ -1004,15 +1045,32 @@ impl Runtime {
         window_refresh_applied: bool,
         snapshot_delta: Option<&mut Vec<JsonObject>>,
     ) -> Result<Option<JsonObject>, crate::providers::ProviderError> {
-        let Some(subscription) = &session.native_uia else {
+        self.drain_native_into(
+            NativeDrain::prepare(session),
+            session,
+            window_refresh_applied,
+            snapshot_delta,
+            Clone::clone,
+        )
+    }
+
+    fn drain_native_into<T>(
+        &self,
+        drain: Option<NativeDrain>,
+        snapshot: &mut T,
+        window_refresh_applied: bool,
+        snapshot_delta: Option<&mut Vec<JsonObject>>,
+        select: impl FnOnce(&ObservationSession) -> T,
+    ) -> Result<Option<JsonObject>, crate::providers::ProviderError> {
+        let Some(drain) = drain else {
             return Ok(None);
         };
         // Serialize in-memory dequeue and sequence assignment with session removal and other readers.
         let result = self
-            .with_live_session(&session.id, |live| {
-                let batch = subscription.drain()?;
+            .with_live_session(&drain.session_id, |live| {
+                let batch = drain.subscription.drain()?;
                 live.push_events(batch.events, snapshot_delta);
-                Ok((live.clone(), batch.status))
+                Ok((select(live), batch.status))
             })
             .unwrap_or_else(|| {
                 let mut error = crate::providers::ProviderError::new(
@@ -1026,14 +1084,14 @@ impl Runtime {
                 );
                 error
                     .payload
-                    .insert("nativeUiaEvents".to_string(), json!(subscription.status()));
+                    .insert("nativeUiaEvents".to_string(), json!(drain.subscription.status()));
                 Err(error)
             });
         let (updated, status) = result.map_err(|mut error| {
-            error.payload.insert("sessionId".to_string(), json!(session.id));
-            error.payload.insert("lastRefreshedAt".to_string(), json!(session.last_refreshed_at));
-            error.payload.insert("eventCursor".to_string(), json!(session.cursor));
-            error.payload.insert("windowSummaryComplete".to_string(), json!(session.window_summary_complete));
+            error.payload.insert("sessionId".to_string(), json!(drain.session_id));
+            error.payload.insert("lastRefreshedAt".to_string(), json!(drain.last_refreshed_at));
+            error.payload.insert("eventCursor".to_string(), json!(drain.cursor));
+            error.payload.insert("windowSummaryComplete".to_string(), json!(drain.window_summary_complete));
             error.payload.insert("windowRefreshApplied".to_string(), json!(window_refresh_applied));
             error.payload.insert("route".to_string(), json!("uia-native-events"));
             error.payload.insert("nativeEventBufferDrained".to_string(), json!(false));
@@ -1042,7 +1100,7 @@ impl Runtime {
             error
         })?;
         // Keep the original page available on failure; replace it only after a successful drain.
-        *session = updated;
+        *snapshot = updated;
         Ok(Some(status))
     }
 
@@ -1373,8 +1431,14 @@ impl Runtime {
                 "observe.events.cachedOnly must be boolean and cannot be true with refresh=true.",
             ),
         };
+        // Keep a page for failure receipts, not a copy of all events and windows.
+        let select = |s: &ObservationSession| EventPage::read(s, requested_cursor, limit);
+        let read = |s: &mut ObservationSession| {
+            let drain = if cached_only { None } else { NativeDrain::prepare(s) };
+            (select(s), drain)
+        };
         let mut refresh_applied = false;
-        let mut session = if refresh {
+        let current = if refresh {
             if self.with_live_session(session_id, |_| ()).is_none() {
                 return self.missing_observation_read(tool, started_at, None);
             }
@@ -1385,42 +1449,34 @@ impl Runtime {
             let curr_active = current_active_window_hash();
             let observed_at = Instant::now();
             let now = now_ms();
-            let Some(updated) = self.update_session(session_id, |s| {
+            self.with_live_session(session_id, |s| {
                 let (emitted, applied) = refresh_window_summary(s, curr_windows, curr_active, now, observed_at);
                 refresh_applied = applied;
                 s.push_events(emitted, None);
-            }) else {
-                return self.missing_observation_read(tool, started_at, None);
-            };
-            updated
+                read(s)
+            })
         } else {
-            let Some(session) = self.live_session(session_id) else {
-                return self.missing_observation_read(tool, started_at, None);
-            };
-            session
+            self.with_live_session(session_id, read)
         };
-
-        let native = if cached_only {
-            Ok(None)
-        } else {
-            self.drain_native_events(&mut session, refresh_applied, None)
+        let Some((mut page, drain)) = current else {
+            return self.missing_observation_read(tool, started_at, None);
         };
-        let (effective_cursor, events) = observation_event_page(&session, requested_cursor, limit);
-        let next_cursor = effective_cursor + events.len();
+        let native = self.drain_native_into(drain, &mut page, refresh_applied, None, select);
+        let next_cursor = page.cursor + page.events.len();
 
         let mut data = JsonObject::new();
-        data.insert("cursor".to_string(), json!(effective_cursor));
+        data.insert("cursor".to_string(), json!(page.cursor));
         data.insert("nextCursor".to_string(), json!(next_cursor));
-        data.insert("totalEvents".to_string(), json!(session.cursor));
-        data.insert("droppedEvents".to_string(), json!(session.dropped_events));
-        data.insert("missedEvents".to_string(), json!(session.dropped_events.saturating_sub(requested_cursor)));
+        data.insert("totalEvents".to_string(), json!(page.total));
+        data.insert("droppedEvents".to_string(), json!(page.dropped));
+        data.insert("missedEvents".to_string(), json!(page.dropped.saturating_sub(requested_cursor)));
         let mut evidence = JsonObject::new();
         if cached_only {
             data.insert("cachedOnly".to_string(), json!(true));
             evidence.insert("nativeEventBufferDrained".to_string(), json!(false));
         }
-        attach_observation_receipts(&mut evidence, events.iter());
-        attach_frame_event_receipts(&mut evidence, events.iter());
+        attach_observation_receipts(&mut evidence, page.events.iter());
+        attach_frame_event_receipts(&mut evidence, page.events.iter());
         let native_status = match native {
             Ok(status) => status,
             Err(mut error) => {
@@ -1434,13 +1490,13 @@ impl Runtime {
                 );
             }
         };
-        data.insert("sessionId".to_string(), json!(session.id));
-        data.insert("events".to_string(), Value::Array(events.iter().cloned().map(Value::Object).collect()));
+        data.insert("sessionId".to_string(), json!(session_id));
+        data.insert("events".to_string(), Value::Array(page.events.into_iter().map(Value::Object).collect()));
         data.insert("bounded".to_string(), json!(true));
-        data.insert("windowSummaryComplete".to_string(), json!(session.window_summary_complete));
-        attach_active_window_observation(&mut data, session.active_window_hash.as_deref());
+        data.insert("windowSummaryComplete".to_string(), json!(page.window_summary_complete));
+        attach_active_window_observation(&mut data, page.active_window_hash.as_deref());
 
-        evidence.insert("bufferSize".to_string(), json!(session.events.len()));
+        evidence.insert("bufferSize".to_string(), json!(page.buffer_size));
         evidence.insert("refreshed".to_string(), json!(refresh));
         evidence.insert("windowRefreshApplied".to_string(), json!(refresh_applied));
         evidence.insert("nativeRuntime".to_string(), json!("rust"));
@@ -1709,6 +1765,20 @@ impl Runtime {
                 );
             }
         };
+        if let Some(value) = query.get("processId") {
+            if !matches!(condition, "window_present" | "window_absent") {
+                return self.wait_validation_failure(
+                    tool, started_at, "$.query.processId", "wait_process_id_unsupported",
+                    "query.processId is supported only for window_present and window_absent.",
+                );
+            }
+            if window_process_id(value).is_none() {
+                return self.wait_validation_failure(
+                    tool, started_at, "$.query.processId", "wait_process_id_invalid",
+                    "query.processId must be an integer between 1 and 4294967295.",
+                );
+            }
+        }
         let mut selected: Option<&str> = None;
         for (source, path) in [(args, "$.windowHandleHash"), (&query, "$.query.windowHandleHash")] {
             let Some(value) = source.get("windowHandleHash") else { continue };
@@ -2973,6 +3043,31 @@ fn attach_native_drain_status(
     evidence.insert("nativeEventBufferDrained".into(), json!(true));
 }
 
+struct EventPage {
+    cursor: usize,
+    events: Vec<JsonObject>,
+    total: usize,
+    dropped: usize,
+    buffer_size: usize,
+    window_summary_complete: bool,
+    active_window_hash: Option<String>,
+}
+
+impl EventPage {
+    fn read(session: &ObservationSession, requested_cursor: usize, limit: usize) -> Self {
+        let (cursor, events) = observation_event_page(session, requested_cursor, limit);
+        Self {
+            cursor,
+            events: events.to_vec(),
+            total: session.cursor,
+            dropped: session.dropped_events,
+            buffer_size: session.events.len(),
+            window_summary_complete: session.window_summary_complete,
+            active_window_hash: session.active_window_hash.clone(),
+        }
+    }
+}
+
 fn observation_event_page(
     session: &ObservationSession, requested_cursor: usize, limit: usize,
 ) -> (usize, &[JsonObject]) {
@@ -3034,7 +3129,7 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
     screenshot::copy_capture_evidence(source, destination);
     for key in [
         "route", "requestedIndex", "uiaSearchTiming", "searchComplete", "visitedNodes", "maxDepthReached", "truncated",
-        "truncationReason", "providerReadError", "enumerationScope", "enumerationComplete",
+        "truncationReason", "providerReadError", "enumerationScope", "enumerationComplete", "requestedProcessId",
         "beforeCapture", "afterCapture", "visualChangeObserved", "visualChangeObservedDuringWait",
         "resized", "diff", "imageMatch",
         "baselineReset", "baselineResetReason", "previousCaptureRoute", "baselineUnchanged", "discardedReason",
@@ -3109,6 +3204,12 @@ fn mark_window_wait_read(payload: &mut JsonObject) {
     payload.insert("visualChangeObserved".into(), Value::Null);
 }
 
+pub(super) fn window_process_id(value: &Value) -> Option<u32> {
+    value.as_f64()
+        .filter(|n| n.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(n))
+        .map(|n| n as u32)
+}
+
 fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::providers::ProviderError> {
     let selector_keys = ["windowHandleHash", "titleContains", "className", "processName"];
     let window_validation_err = |input_path: &str, message: &str| {
@@ -3127,7 +3228,8 @@ fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::provide
             payload,
         ))
     };
-    if !selector_keys.iter().any(|key| query.contains_key(*key)) {
+    let process_id = query.get("processId").and_then(window_process_id);
+    if process_id.is_none() && !selector_keys.iter().any(|key| query.contains_key(*key)) {
         return window_validation_err("$.query", "Window conditions require a non-empty window selector.");
     }
     for key in selector_keys {
@@ -3142,9 +3244,12 @@ fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::provide
     }
     let list = match query.get("windowHandleHash").and_then(Value::as_str) {
         Some(hash) => window::window_list_by_hash(hash),
-        None => window::window_wait_candidates(query.get("titleContains").and_then(Value::as_str)),
+        None => window::window_wait_candidates(query.get("titleContains").and_then(Value::as_str), process_id),
     }.map_err(|mut error| {
         mark_window_wait_read(&mut error.payload);
+        if let Some(pid) = process_id {
+            error.payload.insert("requestedProcessId".into(), json!(pid));
+        }
         error
     })?;
     match_window_list(query, &list)
@@ -3160,6 +3265,7 @@ fn match_window_list(query: &JsonObject, list: &JsonObject) -> Result<JsonObject
         .map(|s| s.to_ascii_lowercase());
     let class_name = query.get("className").and_then(Value::as_str);
     let process_name = query.get("processName").and_then(Value::as_str);
+    let process_id = query.get("processId").and_then(window_process_id);
 
     let enumerated = list.get("observationCompleted").and_then(Value::as_bool) == Some(true);
     let mut matched = None;
@@ -3201,6 +3307,13 @@ fn match_window_list(query: &JsonObject, list: &JsonObject) -> Result<JsonObject
                 _ => {}
             }
         }
+        if let Some(pid) = process_id {
+            match obj.get("processId").and_then(window_process_id) {
+                Some(actual) if actual != pid => continue,
+                None => { missing.get_or_insert(("window_process_id_unavailable", "process ID")); }
+                _ => {}
+            }
+        }
         if let Some(field) = missing {
             unreadable.get_or_insert(field);
         } else {
@@ -3215,6 +3328,9 @@ fn match_window_list(query: &JsonObject, list: &JsonObject) -> Result<JsonObject
     let complete = enumerated && unreadable.is_none();
     let mut payload = JsonObject::new();
     mark_window_wait_read(&mut payload);
+    if let Some(pid) = process_id {
+        payload.insert("requestedProcessId".into(), json!(pid));
+    }
     payload.insert("enumerationComplete".into(), json!(enumerated));
     for key in ["route", "windowHandleHash", "count", "truncated", "enumerationScope"] {
         if let Some(value) = list.get(key) {
@@ -4894,6 +5010,7 @@ mod tests {
             if failed {
                 assert_eq!(evidence["nativeUiaEvents"]["eventBufferAvailable"], false);
             } else {
+                assert_eq!(evidence["bufferSize"], ObservationSession::MAX_EVENTS);
                 assert_eq!(page["events"][0]["type"], "window_closed");
                 assert_eq!(page["events"][1]["type"], "frame_capture_failed");
                 assert_eq!(page["nativeUiaEvents"], evidence["nativeUiaEvents"]);
@@ -5334,11 +5451,16 @@ mod tests {
         }
         observed.events.remove(0);
         observed.dropped_events = 1;
+        observed.window_summary_complete = true;
+        observed.active_window_hash = Some("active".into());
         runtime.store_session(observed).unwrap();
         let args = json!({ "sessionId": "test", "cursor": 0.0, "limit": 1.0 });
         let first = runtime.observe_events_dispatch(&tool, now_ms(), args.as_object().unwrap());
         assert_eq!(first["data"]["cursor"], json!(1));
         assert_eq!(first["data"]["missedEvents"], 1);
+        assert_eq!(first["evidence"]["bufferSize"], 2);
+        assert_eq!(first["data"]["windowSummaryComplete"], true);
+        assert_eq!(first["data"]["activeWindowHash"], "active");
         let resume = json!({ "sessionId": "test", "cursor": first["data"]["nextCursor"] });
         let resumed = runtime.observe_events_dispatch(&tool, now_ms(), resume.as_object().unwrap());
         assert_eq!(resumed["data"]["droppedEvents"], 1);
@@ -6448,6 +6570,69 @@ mod tests {
         let empty = json!({"title":"", "titleReadComplete":true, "className":"", "processName":""});
         let (absent, _) = evaluate_presence_observation("window_absent", observe(json!([empty]))).unwrap();
         assert!(absent);
+    }
+
+    #[test]
+    fn window_wait_distinguishes_identical_titles_in_different_processes() {
+        let query = json!({"titleContains":"Report", "processName":"editor", "processId":42});
+        let first = json!({"title":"Report", "processName":"Editor", "processId":41});
+        let second = json!({"title":"Report", "processName":"Editor", "processId":42});
+        let observe = |windows: Value| {
+            let list = json!({"observationCompleted":true, "windows":windows});
+            match_window_list(query.as_object().unwrap(), list.as_object().unwrap())
+        };
+        let found = observe(json!([first, second])).unwrap();
+        assert_eq!(found["window"], second);
+        assert_eq!(found["requestedProcessId"], 42);
+        let (absent, evidence) = evaluate_presence_observation("window_absent", observe(json!([
+            first, {"title":"Other", "processId":0}, {"processId":41},
+        ]))).unwrap();
+        assert!(absent);
+        assert_eq!(evidence["requestedProcessId"], 42);
+        assert_eq!(evidence["searchComplete"], true);
+    }
+
+    #[test]
+    fn window_wait_unreadable_process_id_does_not_prove_absence() {
+        let query = json!({"processId":42.0});
+        let observe = |windows: Value| {
+            let list = json!({"observationCompleted":true, "windows":windows});
+            match_window_list(query.as_object().unwrap(), list.as_object().unwrap())
+        };
+        for unknown in [json!({}), json!({"processId":0}), json!({"processId":"42"})] {
+            let err = evaluate_presence_observation("window_absent", observe(json!([unknown]))).unwrap_err();
+            assert_eq!(err.code, "provider_unavailable");
+            assert_eq!(err.payload["degradedReason"], "window_process_id_unavailable");
+            assert_eq!(err.payload["observationCompleted"], false);
+            assert_eq!(err.payload["requestedProcessId"], 42);
+            let hit = observe(json!([unknown, {"processId":42}])).unwrap();
+            assert_eq!(hit["window"]["processId"], 42);
+            assert_eq!(hit["searchComplete"], false);
+        }
+    }
+
+    #[test]
+    fn window_wait_rejects_invalid_or_inapplicable_process_ids_before_observing() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let check = |condition: &str, pid: Value, reason: &str| {
+            let res = runtime.run_tool("observe.waitFor", &json!({
+                "condition":condition, "query":{"titleContains":"Report", "processId":pid},
+            }));
+            assert_eq!(res["error"]["code"], "validation_failed");
+            let ev = &res["evidence"];
+            assert_eq!(ev["inputPath"], "$.query.processId");
+            assert_eq!(ev["degradedReason"], reason);
+            assert_eq!(ev["attempts"], 0);
+            for field in ["matched", "conditionVerified", "captureAttempted", "dispatched"] {
+                assert_eq!(ev[field], false, "{field}");
+            }
+        };
+        for pid in [Value::Null, json!(0), json!(-1), json!(0x1_0000_0000u64), json!(1.5), json!("42"), json!(true)] {
+            check("window_absent", pid, "wait_process_id_invalid");
+        }
+        check("uia_present", json!(42), "wait_process_id_unsupported");
+        assert_eq!(window_process_id(&json!(1)), Some(1));
+        assert_eq!(window_process_id(&json!(u32::MAX)), Some(u32::MAX));
     }
 
     #[test]
@@ -8338,6 +8523,18 @@ mod tests {
     }
 
     #[test]
+    fn provider_health_does_not_assume_external_agent_status() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for args in [json!({}), json!({ "providers": ["agent"] })] {
+            let result = runtime.run_tool("provider.health", &args);
+            let agent = &result["data"]["providers"]["agent"];
+            assert_eq!(agent["status"], "unknown");
+            assert_eq!(agent["hostedByCurrentProcess"], false);
+            assert!(agent.get("pid").is_none());
+        }
+    }
+
+    #[test]
     fn capabilities_provider_health_and_observe_session_tools_reject_malformed_inputs_before_side_effects() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
 
@@ -8459,6 +8656,37 @@ mod tests {
             assert_eq!(ev["matched"], json!(false), "{bad_wait}");
             assert_eq!(ev["conditionVerified"], json!(false), "{bad_wait}");
             assert_eq!(ev["verified"], json!(false), "{bad_wait}");
+        }
+    }
+
+    #[test]
+    fn provider_health_warns_about_unmatched_filters_without_dropping_known_results() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for (names, count, path, has_core) in [
+            (json!(["typo"]), 1, "$.providers[0]", false),
+            (json!(["core", "typo", "core", "UIA"]), 2, "$.providers[1]", true),
+        ] {
+            let result = runtime.run_tool("provider.health", &json!({ "providers": names }));
+            assert_eq!(result["ok"], true);
+            assert_eq!(result["evidence"]["requested"], names);
+            assert!(result["data"].get("nativeUiaEvents").is_none());
+            let summary = crate::result::apply_evidence_level(result, None, None);
+            assert_eq!(summary["summary"]["unmatchedProviderCount"], count);
+            let providers = summary["summary"]["providers"].as_object().unwrap();
+            assert_eq!(providers.len(), usize::from(has_core));
+            if has_core {
+                assert_eq!(providers["core"]["status"], "available");
+            }
+            assert_eq!(summary["warningCount"], 1);
+            let warning = summary["warnings"][0].as_str().unwrap();
+            assert!(warning.contains(path) && warning.contains("uia"));
+            assert!(!warning.contains("typo"));
+        }
+        for args in [json!({}), json!({ "providers": [] }), json!({ "providers": ["core", "core"] })] {
+            let result = runtime.run_tool("provider.health", &args);
+            assert_eq!(result["data"]["providers"]["core"]["status"], "available");
+            assert_eq!(result["data"]["unmatchedProviderCount"], 0);
+            assert_eq!(result["warnings"], json!([]));
         }
     }
 }

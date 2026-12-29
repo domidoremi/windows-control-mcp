@@ -63,7 +63,7 @@ Claude Desktop などの mcpServers クライアントは JSON で同じ実行�
 1. window.list に {"evidenceLevel":"standard"} を渡し、対象の windowHandleHash を保持します。アプリがウィンドウを作り直した場合は再取得します。
    タイトルの一部が分かる場合は {"titleContains":"報告"} を追加します。部分一致で絞り込んでから limit を適用します（ASCII 英字の大文字・小文字は区別しません）。titleFilterComplete=false の場合、読み取れないタイトルがあるため、空の結果でも対象が存在しないとは判定できません。
    observe.waitFor で window_present または window_absent を待つ場合は、query 内に titleContains を指定します。ハンドル未指定時、タイトルが明らかに一致しないウィンドウは候補の上限 200 件に含めません。タイトルを読み取れず、他の条件でも除外できない候補がある場合、不在は確定できません。
-2. 識別子を screenshot.capture に渡し、通常は最初に minimizedStrategy: "report_only" を使用します。使用前に ok、error、フレームの信頼性を確認します。
+2. 識別子を screenshot.capture に渡し、通常は最初に minimizedStrategy: "report_only" を使用します。使用前に ok、error、フレームの信頼性を確認します。既定の要約では、保存した PNG のフルパスを summary.path に保持します。保存後にインライン読み取りが失敗した場合は、evidence.path と pngReadError を確認します。
 
 | タスク | 経路と既定の動作 |
 | --- | --- |

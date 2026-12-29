@@ -1,12 +1,13 @@
 use std::io::{self, BufRead, Read, Write};
 
 use serde_json::{Value, json};
+use wcm_core::catalog::visible_mcp_tool_by_name;
 use wcm_core::{
     IncomingJson, Runtime, SERVER_VERSION, TOOL_ERROR_CODES, ToolDefinition, apply_evidence_level, failure,
-    is_tool_enabled, now_ms, tool_by_name,
+    now_ms,
 };
 
-use crate::schema_validation::{validate_mcp_tool_arguments, validation_failure_evidence};
+use crate::schema_validation::{validate_against_schema, validation_failure_evidence};
 
 pub const DEFAULT_MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -184,16 +185,16 @@ impl<'a> Server<'a> {
         let evidence_level = arguments.get("evidenceLevel").and_then(Value::as_str);
         let max_output_tokens = arguments.get("maxOutputTokens");
 
-        let raw = if let Some(visible_tool) = self.visible_tool(name)
-            && let Some(issue) = validate_mcp_tool_arguments(&visible_tool, arguments)
+        let raw = if let Some(tool) = visible_mcp_tool_by_name(name, self.runtime.env())
+            && let Some(issue) = validate_against_schema(arguments, &tool.input_schema, "$")
         {
             failure(
-                &visible_tool,
+                tool,
                 now_ms(),
                 "validation_failed",
                 "MCP tool arguments do not match the published input schema.",
                 "Fix the reported input path and retry the tool call.",
-                validation_failure_evidence(&visible_tool, arguments, &issue),
+                validation_failure_evidence(tool, arguments, &issue),
                 false,
             )
         } else {
@@ -209,10 +210,6 @@ impl<'a> Server<'a> {
         reply["structuredContent"] = Value::Object(result);
         reply["content"] = Value::Array(vec![text]);
         success_response(id, reply)
-    }
-
-    fn visible_tool(&self, name: &str) -> Option<ToolDefinition> {
-        tool_by_name(name).filter(|tool| is_tool_enabled(tool, self.runtime.env()))
     }
 }
 

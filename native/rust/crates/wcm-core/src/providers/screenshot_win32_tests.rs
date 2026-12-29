@@ -2259,14 +2259,8 @@ fn live_minimized_memory_capture_requires_explicit_wake_and_records_actual_state
     assert_eq!(evidence["wgcCleanup"]["resourceReleaseVerified"], json!(false));
 }
 
-#[test]
-fn live_minimized_image_query_requires_explicit_wake_and_retains_capture_evidence() {
+fn print_fixture_marker_base64() -> String {
     use base64::Engine as _;
-
-    let _host = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    let (_class, window, _, _, _) = print_fixture(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    let hash = crate::providers::window::hash_handle_from_hwnd(window.0);
-    let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
 
     // Encode the known paint color, not pixels read from the target.
     let template_rgba = [240_u8, 32, 16, 255].repeat(12 * 12);
@@ -2279,12 +2273,70 @@ fn live_minimized_image_query_requires_explicit_wake_and_retains_capture_evidenc
         writer.write_image_data(&template_rgba).unwrap();
         writer.finish().unwrap();
     }
+    base64::engine::general_purpose::STANDARD.encode(template_png)
+}
+
+#[test]
+fn live_workflow_visual_wake_blocks_repetition_after_a_later_failure() {
+    let _host = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let (_class, window, _, _, _) = print_fixture(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let query = json!({
+        "windowHandleHash": crate::providers::window::hash_handle_from_hwnd(window.0),
+        "templateBase64": print_fixture_marker_base64(), "minScore": 1.0,
+        "minimizedStrategy": "background_wake",
+    });
+    for (tool, arguments) in [
+        ("observe.waitFor", json!({"condition":"image_present", "query":query})),
+        ("target.resolve", json!({"kind":"image", "query":query})),
+    ] {
+        let _ = unsafe { ShowWindow(window.0, SW_SHOWMINNOACTIVE) };
+        assert!(unsafe { IsIconic(window.0) }.as_bool());
+        let dir = std::env::temp_dir().join(format!("wcm-workflow-wake-{}", crate::trace_id()));
+        fs::create_dir(&dir).unwrap();
+        let mut env = crate::types::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+        let runtime = crate::runtime::Runtime::new(env);
+        let args = json!({
+            "idempotencyKey":"visual-wake",
+            "steps":[
+                {"tool":tool,"arguments":arguments},
+                {"tool":"target.preview","arguments":{"targetId":"missing-fixture-target"}}
+            ]
+        });
+        let first = runtime.run_tool("workflow.run", &args);
+        let woke = !unsafe { IsIconic(window.0) }.as_bool();
+        let _ = unsafe { ShowWindow(window.0, SW_SHOWMINNOACTIVE) };
+        let minimized_before_retry = unsafe { IsIconic(window.0) }.as_bool();
+        let retry = runtime.run_tool("workflow.run", &args);
+        let stayed_minimized = unsafe { IsIconic(window.0) }.as_bool();
+        fs::remove_file(crate::audit::audit_log_path(runtime.env())).unwrap();
+        fs::remove_dir(&dir).unwrap();
+
+        assert!(woke, "{tool}: {first:?}");
+        assert_eq!(first["evidence"]["failedStep"], "target.preview", "{tool}: {first:?}");
+        assert_eq!(first["evidence"]["stepReceipts"]["0"]["result"]["evidence"]["minimizedWakeApplied"], true);
+        assert_eq!(first["evidence"]["idempotencyKeyConsumed"], true, "{tool}");
+        assert_eq!(first["error"]["recoverable"], false);
+        assert!(minimized_before_retry, "{tool}: fixture was not minimized before retry");
+        assert_eq!(retry["evidence"]["degradedReason"], "prior_workflow_side_effect");
+        assert_eq!(retry["evidence"]["stepsRun"], 0);
+        assert!(stayed_minimized, "{tool} must not wake the window on retry");
+    }
+}
+
+#[test]
+fn live_minimized_image_query_requires_explicit_wake_and_retains_capture_evidence() {
+    let _host = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let (_class, window, _, _, _) = print_fixture(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let hash = crate::providers::window::hash_handle_from_hwnd(window.0);
+    let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
     let mut args = json!({
         "kind": "image",
         "evidenceLevel": "debug",
         "query": {
             "windowHandleHash": hash,
-            "templateBase64": base64::engine::general_purpose::STANDARD.encode(&template_png),
+            "templateBase64": print_fixture_marker_base64(),
             "minScore": 1.0,
         },
     });

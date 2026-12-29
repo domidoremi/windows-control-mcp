@@ -67,6 +67,7 @@ mod tests {
             ..Default::default()
         };
         let created = install_client(options.clone())?;
+        assert!(created.changed);
         assert!(created.backup_path.is_none());
         assert_eq!(created.profile, "manual");
         let config = crate::install::read_json_object(&config_path)?;
@@ -303,6 +304,51 @@ mod tests {
     }
 
     #[test]
+    fn reapplying_a_matching_client_entry_preserves_the_file_and_original_backup() -> Result<(), String> {
+        let temp = make_temp_dir("install-retry")?;
+        seed_rust_repo(&temp)?;
+        let config = temp.join("client.json");
+        let backup_dir = temp.join("backups");
+        let mut options = InstallOptions {
+            root: Some(temp.clone()),
+            apply: true,
+            config_path: Some(config.clone()),
+            backup_dir: Some(backup_dir.clone()),
+            ..InstallOptions::default()
+        };
+        let original = br#"{"mcpServers":{"other":{"command":"other"}}}"#;
+        fs::write(&config, original).map_err(|e| e.to_string())?;
+        let first = install_client(options.clone())?;
+        let first_backup = first.backup_path.as_ref().ok_or("missing initial backup")?;
+        // The client rewrote its JSON, but the installed entry still matches.
+        let parsed: Value = serde_json::from_slice(&fs::read(&config).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let formatted = format!("\u{feff}{parsed:#}\r\n");
+        fs::write(&config, &formatted).map_err(|e| e.to_string())?;
+        let retry = install_client(options.clone())?;
+        let after = fs::read_to_string(&config).map_err(|e| e.to_string())?;
+        let backups = fs::read_dir(&backup_dir).map_err(|e| e.to_string())?.count();
+        let preserved = fs::read(first_backup).map_err(|e| e.to_string())?;
+
+        options.profile = Some("input-auto".to_owned());
+        let update = install_client(options)?;
+        let updated = fs::read_to_string(&config).map_err(|e| e.to_string())?;
+        let previous = fs::read_to_string(update.backup_path.as_ref().ok_or("missing update backup")?)
+            .map_err(|e| e.to_string())?;
+        fs::remove_dir_all(&temp).map_err(|e| e.to_string())?;
+        assert_eq!(backups, 1);
+        assert_eq!(preserved, original);
+        assert_eq!(after, formatted);
+        assert!(first.changed && update.changed);
+        assert!(retry.ok && !retry.dry_run && !retry.changed);
+        assert!(retry.backup_path.is_none());
+        assert!(retry.message.as_deref().unwrap_or_default().contains("already matches"));
+        assert_eq!(previous, formatted);
+        assert!(updated.contains("input-auto"));
+        Ok(())
+    }
+
+    #[test]
     fn install_uninstall_rollback_roundtrip_and_rejects_toml() -> Result<(), String> {
         let temp = make_temp_dir("install-roundtrip")?;
         seed_rust_repo(&temp)?;
@@ -340,7 +386,7 @@ mod tests {
             entrypoint_path: None,
             backup_dir: Some(backup_dir.clone()),
         })?;
-        assert!(dry.ok && dry.dry_run);
+        assert!(dry.ok && dry.dry_run && !dry.changed);
         assert!(dry.template.is_some());
 
         let applied = install_client(InstallOptions {

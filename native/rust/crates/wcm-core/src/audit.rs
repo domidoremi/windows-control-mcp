@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::result::{now_ms, trace_id};
@@ -129,6 +130,12 @@ pub(crate) enum AuditQueryError {
     Read(io::ErrorKind),
 }
 
+impl From<io::Error> for AuditQueryError {
+    fn from(err: io::Error) -> Self {
+        Self::Read(err.kind())
+    }
+}
+
 fn parse_optional_audit_string<'a>(
     args: &'a JsonObject,
     key: &str,
@@ -223,21 +230,22 @@ pub(crate) fn query_audit_records_checked(
             ));
         }
     };
-    query_audit_records_filtered(
-        env,
-        limit,
-        max_scan,
-        include_summary,
-        filter_audit_id,
-        filter_plan_id,
-        filter_idemp,
-        filter_source,
-        filter_patch_source,
-        filter_action,
-        filter_outcome,
+    let filters = AuditFilters {
+        fields: [
+            ("auditId", filter_audit_id),
+            ("planId", filter_plan_id),
+            ("idempotencyKey", filter_idemp),
+            ("sourceAuditId", filter_source),
+            ("recoveryPatchSourceAuditId", filter_patch_source),
+            ("action", filter_action),
+            ("outcome", filter_outcome),
+        ],
         since_ns,
-    )
-    .map_err(|err| AuditQueryError::Read(err.kind()))
+    };
+    let cursor = parse_optional_audit_string(args, "cursor", "$.cursor")?
+        .map(AuditCursor::parse)
+        .transpose()?;
+    query_audit_records_filtered(env, limit, max_scan, include_summary, filters, cursor)
 }
 
 pub fn query_audit_records(env: &RuntimeEnv, args: &JsonObject) -> JsonObject {
@@ -251,15 +259,95 @@ pub fn query_audit_records(env: &RuntimeEnv, args: &JsonObject) -> JsonObject {
 
 const AUDIT_BLOCK_BYTES: usize = 8192;
 
-fn read_audit_tail(
-    mut reader: impl Read + Seek,
-    max_scan: usize,
-) -> io::Result<(Vec<Vec<u8>>, bool)> {
-    // Fix the end offset once so concurrent appends belong to the next query.
-    let end = reader.seek(SeekFrom::End(0))?;
+#[derive(serde::Serialize)]
+struct AuditFilters<'a> {
+    fields: [(&'static str, Option<&'a str>); 7],
+    since_ns: Option<i128>,
+}
+
+impl AuditFilters<'_> {
+    fn select(&self, line: &[u8]) -> Result<Option<JsonObject>, ()> {
+        let Ok(Value::Object(rec)) = serde_json::from_slice::<Value>(line) else {
+            return Err(());
+        };
+        if let Some(since) = self.since_ns {
+            let ms = rec.get("timestampMs").and_then(Value::as_i64).ok_or(())?;
+            if i128::from(ms) * 1_000_000 < since {
+                return Ok(None);
+            }
+        }
+        let matches = self.fields.iter().all(|(key, expected)| {
+            expected.is_none() || rec.get(*key).and_then(Value::as_str) == *expected
+        });
+        Ok(matches.then_some(rec))
+    }
+
+    // Bind the continuation to the normalized filters and a bounded sample immediately
+    // before the next page boundary. Appends never move this boundary. This detects
+    // stale cursors, not arbitrary edits to other parts of the append-only log.
+    fn cursor(&self, file: &mut fs::File, before: u64, has_gaps: bool) -> io::Result<String> {
+        let mut block = [0; AUDIT_BLOCK_BYTES];
+        let len = before.min(block.len() as u64) as usize;
+        file.seek(SeekFrom::Start(before - len as u64))?;
+        file.read_exact(&mut block[..len])?;
+        let prefix = format!("v1:{before}:{}:", u8::from(has_gaps));
+        let mut digest = Sha256::new();
+        digest.update(prefix.as_bytes());
+        serde_json::to_writer(&mut digest, self)?;
+        digest.update(&block[..len]);
+        Ok(format!("{prefix}{:x}", digest.finalize()))
+    }
+}
+
+struct AuditCursor<'a> {
+    raw: &'a str,
+    before: u64,
+    has_gaps: bool,
+}
+
+impl<'a> AuditCursor<'a> {
+    fn invalid() -> AuditQueryError {
+        AuditQueryError::InvalidInput(
+            "$.cursor",
+            "Use the last nextCursor with the same audit filters, or omit cursor to restart after a log change.".into(),
+        )
+    }
+
+    fn parse(raw: &'a str) -> Result<Self, AuditQueryError> {
+        if raw.len() > 90 {
+            return Err(Self::invalid());
+        }
+        let mut parts = raw.split(':');
+        let (Some("v1"), Some(position), Some(flag @ ("0" | "1")), Some(hash), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Err(Self::invalid());
+        };
+        let before = position.parse::<u64>().map_err(|_| Self::invalid())?;
+        if before == 0 || hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Self::invalid());
+        }
+        Ok(Self {
+            raw,
+            before,
+            has_gaps: flag == "1",
+        })
+    }
+}
+
+// Visit newest first, stopping as soon as either the match limit or scan budget
+// is reached. Return the exclusive byte boundary of the remaining older lines.
+fn scan_audit_tail(
+    reader: &mut (impl Read + Seek),
+    end: u64,
+    mut visit: impl FnMut(&[u8]) -> bool,
+) -> io::Result<u64> {
     let mut offset = end;
     let mut block = [0; AUDIT_BLOCK_BYTES];
-    let mut lines = Vec::new();
     let mut line = Vec::new();
     while offset > 0 {
         let len = offset.min(block.len() as u64) as usize;
@@ -272,109 +360,76 @@ fn read_audit_tail(
             } else if offset + i as u64 + 1 != end {
                 // A final LF terminates the last record; other empty lines count as scan slots.
                 line.reverse();
-                lines.push(std::mem::take(&mut line));
-                if lines.len() == max_scan {
-                    // The delimiter proves there is an earlier line, even if empty.
-                    return Ok((lines, true));
+                if !visit(&line) {
+                    return Ok(offset + i as u64 + 1);
                 }
+                line.clear();
             }
         }
     }
     if end > 0 {
         line.reverse();
-        lines.push(line);
+        visit(&line);
     }
-    Ok((lines, false))
+    Ok(0)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn query_audit_records_filtered(
     env: &RuntimeEnv,
     limit: usize,
     max_scan: usize,
     include_summary: bool,
-    filter_audit_id: Option<&str>,
-    filter_plan_id: Option<&str>,
-    filter_idemp: Option<&str>,
-    filter_source: Option<&str>,
-    filter_patch_source: Option<&str>,
-    filter_action: Option<&str>,
-    filter_outcome: Option<&str>,
-    since_ns: Option<i128>,
-) -> io::Result<JsonObject> {
-    let file = match fs::File::open(audit_log_path(env)) {
+    filters: AuditFilters<'_>,
+    cursor: Option<AuditCursor<'_>>,
+) -> Result<JsonObject, AuditQueryError> {
+    let mut file = match fs::File::open(audit_log_path(env)) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if cursor.is_some() {
+                return Err(AuditCursor::invalid());
+            }
             return Ok(audit_query_result(Vec::new(), 0, 0, false));
         }
-        Err(err) => return Err(err),
+        Err(err) => return Err(err.into()),
     };
-    let mut matched: Vec<Value> = Vec::new();
-    let mut scanned = 0usize;
-    let mut unreadable = 0usize;
     lock_audit(|| file.try_lock_shared())?;
-    let (lines, mut truncated) = read_audit_tail(file, max_scan)?;
-    for line in lines {
-        if matched.len() >= limit {
-            truncated = true;
-            break;
+    let mut end = file.seek(SeekFrom::End(0))?;
+    let mut has_gaps = false;
+    if let Some(cursor) = cursor {
+        if cursor.before >= end
+            || filters.cursor(&mut file, cursor.before, cursor.has_gaps)? != cursor.raw
+        {
+            return Err(AuditCursor::invalid());
         }
+        end = cursor.before;
+        has_gaps = cursor.has_gaps;
+    }
+    let mut matched = Vec::new();
+    let mut scanned = 0;
+    let mut unreadable = 0;
+    let before = scan_audit_tail(&mut file, end, |line| {
         scanned += 1;
-        let Ok(Value::Object(mut rec)) = serde_json::from_slice::<Value>(&line) else {
-            unreadable += 1;
-            continue;
-        };
-        if let Some(since) = since_ns {
-            let Some(ms) = rec.get("timestampMs").and_then(Value::as_i64) else {
-                unreadable += 1;
-                continue;
-            };
-            if i128::from(ms) * 1_000_000 < since {
-                continue;
+        match filters.select(line) {
+            Err(()) => unreadable += 1,
+            Ok(None) => (),
+            Ok(Some(mut rec)) => {
+                if !include_summary {
+                    rec.remove("summary");
+                }
+                matched.push(Value::Object(rec));
             }
         }
-        if let Some(id) = filter_audit_id
-            && rec.get("auditId").and_then(Value::as_str) != Some(id)
-        {
-            continue;
-        }
-        if let Some(pid) = filter_plan_id
-            && rec.get("planId").and_then(Value::as_str) != Some(pid)
-        {
-            continue;
-        }
-        if let Some(ik) = filter_idemp
-            && rec.get("idempotencyKey").and_then(Value::as_str) != Some(ik)
-        {
-            continue;
-        }
-        if let Some(src) = filter_source
-            && rec.get("sourceAuditId").and_then(Value::as_str) != Some(src)
-        {
-            continue;
-        }
-        if let Some(psrc) = filter_patch_source
-            && rec.get("recoveryPatchSourceAuditId").and_then(Value::as_str) != Some(psrc)
-        {
-            continue;
-        }
-        if let Some(act) = filter_action
-            && rec.get("action").and_then(Value::as_str) != Some(act)
-        {
-            continue;
-        }
-        if let Some(out) = filter_outcome
-            && rec.get("outcome").and_then(Value::as_str) != Some(out)
-        {
-            continue;
-        }
-        if !include_summary {
-            rec.remove("summary");
-        }
-        matched.push(Value::Object(rec));
+        matched.len() < limit && scanned < max_scan
+    })?;
+    let mut result = audit_query_result(matched, scanned, unreadable, before > 0);
+    if has_gaps {
+        result.insert("scanComplete".into(), json!(false));
     }
-
-    Ok(audit_query_result(matched, scanned, unreadable, truncated))
+    if before > 0 {
+        let next = filters.cursor(&mut file, before, has_gaps || unreadable > 0)?;
+        result.insert("nextCursor".into(), json!(next));
+    }
+    Ok(result)
 }
 
 fn audit_query_result(
@@ -399,6 +454,19 @@ fn audit_query_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_audit_tail(
+        mut reader: impl Read + Seek,
+        max_scan: usize,
+    ) -> io::Result<(Vec<Vec<u8>>, bool)> {
+        let end = reader.seek(SeekFrom::End(0))?;
+        let mut lines = Vec::new();
+        let before = scan_audit_tail(&mut reader, end, |line| {
+            lines.push(line.to_vec());
+            lines.len() < max_scan
+        })?;
+        Ok((lines, before > 0))
+    }
 
     struct TailOnly(io::Cursor<Vec<u8>>);
 
@@ -657,6 +725,88 @@ mod tests {
         assert_eq!(damaged["scanComplete"], false);
         assert_eq!(damaged["scanTruncated"], false);
         assert_eq!(damaged["unreadableRecords"], 1);
+    }
+
+    #[test]
+    fn audit_cursor_reaches_older_matches_without_repeating_or_skipping_rows() {
+        let dir = std::env::temp_dir().join(format!("wcm-audit-page-{}", trace_id()));
+        let mut env = RuntimeEnv::new();
+        env.insert(
+            "WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(),
+            dir.display().to_string(),
+        );
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".into(), "1".into());
+        let runtime = crate::Runtime::new(env.clone());
+        let path = audit_log_path(&env);
+        fs::create_dir(&dir).unwrap();
+        let record = |id: &str| json!({"auditId": id, "idempotencyKey": "job", "summary": {"failedStepIndex": 2}});
+        let newer = "{\"action\":\"other\"}\n".repeat(1000);
+        let log = format!("{}\r\n{}\n{newer}", record("one"), record("two"));
+        fs::write(&path, log).unwrap();
+
+        let query = |args: Value| runtime.run_tool("audit.query", &args);
+        let first = query(json!({"idempotencyKey": " job ", "maxScan": 1000}));
+        let compact = crate::result::apply_evidence_level(first.clone(), None, None);
+        let cursor = &compact["summary"]["nextCursor"];
+        write_audit_record(&env, record("new").as_object().unwrap().clone()).unwrap();
+        let second = query(json!({"idempotencyKey": "job", "limit": 1, "cursor": cursor}));
+        let last = query(json!({
+            "idempotencyKey": "job", "includeSummary": true,
+            "cursor": second["data"]["nextCursor"],
+        }));
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+
+        assert_eq!(first["data"]["count"], 0);
+        assert_eq!(first["data"]["scanned"], 1000);
+        assert_eq!(first["data"]["scanTruncated"], true);
+        assert!(cursor.is_string());
+        assert_eq!(second["data"]["scanned"], 1);
+        assert_eq!(second["data"]["records"][0]["auditId"], "two");
+        assert!(second["data"]["records"][0].get("summary").is_none());
+        assert_eq!(last["data"]["records"], json!([record("one")]));
+        assert_eq!(last["data"]["scanComplete"], true);
+        assert!(last["data"].get("nextCursor").is_none());
+    }
+
+    #[test]
+    fn audit_cursor_preserves_gaps_and_rejects_stale_or_unrelated_queries() {
+        let dir = std::env::temp_dir().join(format!("wcm-audit-gap-{}", trace_id()));
+        let mut env = RuntimeEnv::new();
+        env.insert(
+            "WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(),
+            dir.display().to_string(),
+        );
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".into(), "1".into());
+        let runtime = crate::Runtime::new(env.clone());
+        let query = |args: Value| runtime.run_tool("audit.query", &args);
+        let path = audit_log_path(&env);
+        fs::create_dir(&dir).unwrap();
+        fs::write(&path, b"{\"action\":\"old\"}\n{}\n\xff").unwrap();
+        let first = query(json!({"action": "old", "maxScan": 1}));
+        let cursor = &first["data"]["nextCursor"];
+        let args = json!({"action": "old", "cursor": cursor});
+        let next = query(args.clone());
+        let unrelated = query(json!({"cursor": cursor}));
+        let invalid = query(json!({"cursor": "invalid"}));
+        fs::write(&path, b"{\"action\":\"new\"}\n{}\n{}").unwrap();
+        let replaced = query(args.clone());
+        fs::write(&path, b"{}\n").unwrap();
+        let truncated = query(args.clone());
+        fs::remove_file(path).unwrap();
+        let missing = query(args);
+        fs::remove_dir(dir).unwrap();
+
+        assert_eq!(first["data"]["unreadableRecords"], 1);
+        assert_eq!(next["data"]["count"], 1);
+        assert_eq!(next["data"]["unreadableRecords"], 0);
+        assert_eq!(next["data"]["scanTruncated"], false);
+        assert_eq!(next["data"]["scanComplete"], false);
+        for result in [unrelated, invalid, replaced, truncated, missing] {
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["evidence"]["inputPath"], "$.cursor");
+            assert_eq!(result["evidence"]["auditScanAttempted"], false);
+        }
     }
 
     #[test]
