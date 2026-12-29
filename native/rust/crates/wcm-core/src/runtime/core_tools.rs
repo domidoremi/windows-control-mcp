@@ -1730,6 +1730,20 @@ impl Runtime {
                 );
             }
         };
+        if let Some(value) = query.get("processId") {
+            if !matches!(condition, "window_present" | "window_absent") {
+                return self.wait_validation_failure(
+                    tool, started_at, "$.query.processId", "wait_process_id_unsupported",
+                    "query.processId is supported only for window_present and window_absent.",
+                );
+            }
+            if window_process_id(value).is_none() {
+                return self.wait_validation_failure(
+                    tool, started_at, "$.query.processId", "wait_process_id_invalid",
+                    "query.processId must be an integer between 1 and 4294967295.",
+                );
+            }
+        }
         let mut selected: Option<&str> = None;
         for (source, path) in [(args, "$.windowHandleHash"), (&query, "$.query.windowHandleHash")] {
             let Some(value) = source.get("windowHandleHash") else { continue };
@@ -3055,7 +3069,7 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
     screenshot::copy_capture_evidence(source, destination);
     for key in [
         "route", "requestedIndex", "uiaSearchTiming", "searchComplete", "visitedNodes", "maxDepthReached", "truncated",
-        "truncationReason", "providerReadError", "enumerationScope", "enumerationComplete",
+        "truncationReason", "providerReadError", "enumerationScope", "enumerationComplete", "requestedProcessId",
         "beforeCapture", "afterCapture", "visualChangeObserved", "visualChangeObservedDuringWait",
         "resized", "diff", "imageMatch",
         "baselineReset", "baselineResetReason", "previousCaptureRoute", "baselineUnchanged", "discardedReason",
@@ -3130,6 +3144,12 @@ fn mark_window_wait_read(payload: &mut JsonObject) {
     payload.insert("visualChangeObserved".into(), Value::Null);
 }
 
+pub(super) fn window_process_id(value: &Value) -> Option<u32> {
+    value.as_f64()
+        .filter(|n| n.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(n))
+        .map(|n| n as u32)
+}
+
 fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::providers::ProviderError> {
     let selector_keys = ["windowHandleHash", "titleContains", "className", "processName"];
     let window_validation_err = |input_path: &str, message: &str| {
@@ -3148,7 +3168,8 @@ fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::provide
             payload,
         ))
     };
-    if !selector_keys.iter().any(|key| query.contains_key(*key)) {
+    let process_id = query.get("processId").and_then(window_process_id);
+    if process_id.is_none() && !selector_keys.iter().any(|key| query.contains_key(*key)) {
         return window_validation_err("$.query", "Window conditions require a non-empty window selector.");
     }
     for key in selector_keys {
@@ -3163,9 +3184,12 @@ fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::provide
     }
     let list = match query.get("windowHandleHash").and_then(Value::as_str) {
         Some(hash) => window::window_list_by_hash(hash),
-        None => window::window_wait_candidates(query.get("titleContains").and_then(Value::as_str)),
+        None => window::window_wait_candidates(query.get("titleContains").and_then(Value::as_str), process_id),
     }.map_err(|mut error| {
         mark_window_wait_read(&mut error.payload);
+        if let Some(pid) = process_id {
+            error.payload.insert("requestedProcessId".into(), json!(pid));
+        }
         error
     })?;
     match_window_list(query, &list)
@@ -3181,6 +3205,7 @@ fn match_window_list(query: &JsonObject, list: &JsonObject) -> Result<JsonObject
         .map(|s| s.to_ascii_lowercase());
     let class_name = query.get("className").and_then(Value::as_str);
     let process_name = query.get("processName").and_then(Value::as_str);
+    let process_id = query.get("processId").and_then(window_process_id);
 
     let enumerated = list.get("observationCompleted").and_then(Value::as_bool) == Some(true);
     let mut matched = None;
@@ -3222,6 +3247,13 @@ fn match_window_list(query: &JsonObject, list: &JsonObject) -> Result<JsonObject
                 _ => {}
             }
         }
+        if let Some(pid) = process_id {
+            match obj.get("processId").and_then(window_process_id) {
+                Some(actual) if actual != pid => continue,
+                None => { missing.get_or_insert(("window_process_id_unavailable", "process ID")); }
+                _ => {}
+            }
+        }
         if let Some(field) = missing {
             unreadable.get_or_insert(field);
         } else {
@@ -3236,6 +3268,9 @@ fn match_window_list(query: &JsonObject, list: &JsonObject) -> Result<JsonObject
     let complete = enumerated && unreadable.is_none();
     let mut payload = JsonObject::new();
     mark_window_wait_read(&mut payload);
+    if let Some(pid) = process_id {
+        payload.insert("requestedProcessId".into(), json!(pid));
+    }
     payload.insert("enumerationComplete".into(), json!(enumerated));
     for key in ["route", "windowHandleHash", "count", "truncated", "enumerationScope"] {
         if let Some(value) = list.get(key) {
@@ -6469,6 +6504,69 @@ mod tests {
         let empty = json!({"title":"", "titleReadComplete":true, "className":"", "processName":""});
         let (absent, _) = evaluate_presence_observation("window_absent", observe(json!([empty]))).unwrap();
         assert!(absent);
+    }
+
+    #[test]
+    fn window_wait_distinguishes_identical_titles_in_different_processes() {
+        let query = json!({"titleContains":"Report", "processName":"editor", "processId":42});
+        let first = json!({"title":"Report", "processName":"Editor", "processId":41});
+        let second = json!({"title":"Report", "processName":"Editor", "processId":42});
+        let observe = |windows: Value| {
+            let list = json!({"observationCompleted":true, "windows":windows});
+            match_window_list(query.as_object().unwrap(), list.as_object().unwrap())
+        };
+        let found = observe(json!([first, second])).unwrap();
+        assert_eq!(found["window"], second);
+        assert_eq!(found["requestedProcessId"], 42);
+        let (absent, evidence) = evaluate_presence_observation("window_absent", observe(json!([
+            first, {"title":"Other", "processId":0}, {"processId":41},
+        ]))).unwrap();
+        assert!(absent);
+        assert_eq!(evidence["requestedProcessId"], 42);
+        assert_eq!(evidence["searchComplete"], true);
+    }
+
+    #[test]
+    fn window_wait_unreadable_process_id_does_not_prove_absence() {
+        let query = json!({"processId":42.0});
+        let observe = |windows: Value| {
+            let list = json!({"observationCompleted":true, "windows":windows});
+            match_window_list(query.as_object().unwrap(), list.as_object().unwrap())
+        };
+        for unknown in [json!({}), json!({"processId":0}), json!({"processId":"42"})] {
+            let err = evaluate_presence_observation("window_absent", observe(json!([unknown]))).unwrap_err();
+            assert_eq!(err.code, "provider_unavailable");
+            assert_eq!(err.payload["degradedReason"], "window_process_id_unavailable");
+            assert_eq!(err.payload["observationCompleted"], false);
+            assert_eq!(err.payload["requestedProcessId"], 42);
+            let hit = observe(json!([unknown, {"processId":42}])).unwrap();
+            assert_eq!(hit["window"]["processId"], 42);
+            assert_eq!(hit["searchComplete"], false);
+        }
+    }
+
+    #[test]
+    fn window_wait_rejects_invalid_or_inapplicable_process_ids_before_observing() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let check = |condition: &str, pid: Value, reason: &str| {
+            let res = runtime.run_tool("observe.waitFor", &json!({
+                "condition":condition, "query":{"titleContains":"Report", "processId":pid},
+            }));
+            assert_eq!(res["error"]["code"], "validation_failed");
+            let ev = &res["evidence"];
+            assert_eq!(ev["inputPath"], "$.query.processId");
+            assert_eq!(ev["degradedReason"], reason);
+            assert_eq!(ev["attempts"], 0);
+            for field in ["matched", "conditionVerified", "captureAttempted", "dispatched"] {
+                assert_eq!(ev[field], false, "{field}");
+            }
+        };
+        for pid in [Value::Null, json!(0), json!(-1), json!(0x1_0000_0000u64), json!(1.5), json!("42"), json!(true)] {
+            check("window_absent", pid, "wait_process_id_invalid");
+        }
+        check("uia_present", json!(42), "wait_process_id_unsupported");
+        assert_eq!(window_process_id(&json!(1)), Some(1));
+        assert_eq!(window_process_id(&json!(u32::MAX)), Some(u32::MAX));
     }
 
     #[test]

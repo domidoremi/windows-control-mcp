@@ -510,6 +510,29 @@ mod tests {
     }
 
     #[test]
+    fn window_list_accepts_process_ids_and_rejects_invalid_filters_before_enumeration() {
+        let tool = wcm_core::tool_by_name("window.list").unwrap();
+        for id in [json!(1), json!(42.0), json!(u32::MAX)] {
+            let args = json!({"processId": id, "titleContains": "Report", "limit": 1});
+            assert!(schema_validation::validate_mcp_tool_arguments(&tool, &args).is_none(), "{args}");
+        }
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        for (id, reason) in [
+            (json!(0), "minimum"), (json!(4294967296_u64), "maximum"),
+            (json!(1.5), "type"), (json!("42"), "type"), (Value::Null, "type"),
+        ] {
+            let params = json!({"name": "window.list", "arguments": {"processId": id}});
+            let response = server.handle(json!(1), "tools/call", &params);
+            let failure = &response["result"]["structuredContent"];
+            assert_eq!(failure["error"]["code"], "validation_failed");
+            assert_eq!(failure["evidence"]["inputPath"], "$.processId");
+            assert_eq!(failure["evidence"]["validationReason"], reason, "{id}");
+            assert_eq!(failure["evidence"]["windowEnumerationAttempted"], false);
+        }
+    }
+
+    #[test]
     fn stdio_window_list_rejects_invalid_limits_before_runtime() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);

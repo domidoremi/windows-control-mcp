@@ -158,6 +158,10 @@ fn interaction_impact_schema() -> Value {
     schema
 }
 
+fn process_id_schema(description: &str) -> Value {
+    json!({ "type": "integer", "minimum": 1, "maximum": u32::MAX, "description": description })
+}
+
 fn evidence_level_schema() -> Value {
     json!({
         "type": "string",
@@ -339,11 +343,15 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             default_visible: true,
             enable_env: None,
             input_schema: {
+                let mut query = visual_query_schema();
+                query["properties"]["processId"] = process_id_schema(
+                    "Only for window_present and window_absent. Match the processId from window.list alone or together with titleContains, className, processName or windowHandleHash. Windows can reuse process IDs after exit.",
+                );
                 let mut schema = object_schema(
                     json!({
                         "condition": {
                             "type": "string",
-                            "description": "image_present and image_absent reuse the first decoded PNG for this wait. A new wait reads the template again. Template input and decoding failures return minimizedWakeAttempted=false, captureAttempted=false and conditionVerified=false. For window_present and window_absent, enumerationComplete does not guarantee searchComplete. If no definite match exists and a remaining candidate lacks a required field, return conditionVerified=false with window_title_unavailable, window_class_name_unavailable or window_process_name_unavailable. uia_toggle_state requires expectedToggleState and an explicit windowHandleHash, query.windowHandleHash or native session window. toggleState reports the observed state. toggleStateObservation retains method, readAttempted, readCompleted, rawState, hresult, error and elapsedMs. uiaStateIdentityScope, uiaStateIdentityPhase and uiaStateIdentityMatched retain identity evidence. Read failures, unknown states, missing TogglePattern or identity changes end immediately without retry or fallback. A completed query finding no element or a valid nonmatching state can keep waiting; incomplete or failed reads cannot count as nonmatches. Synchronous COM can exceed the overall deadline; late matches cannot succeed.",
+                            "description": "image_present and image_absent reuse the first decoded PNG for this wait. A new wait reads the template again. Template input and decoding failures return minimizedWakeAttempted=false, captureAttempted=false and conditionVerified=false. For window_present and window_absent, enumerationComplete does not guarantee searchComplete. If no definite match exists and a remaining candidate lacks a required field, return conditionVerified=false with window_title_unavailable, window_class_name_unavailable, window_process_name_unavailable or window_process_id_unavailable. uia_toggle_state requires expectedToggleState and an explicit windowHandleHash, query.windowHandleHash or native session window. toggleState reports the observed state. toggleStateObservation retains method, readAttempted, readCompleted, rawState, hresult, error and elapsedMs. uiaStateIdentityScope, uiaStateIdentityPhase and uiaStateIdentityMatched retain identity evidence. Read failures, unknown states, missing TogglePattern or identity changes end immediately without retry or fallback. A completed query finding no element or a valid nonmatching state can keep waiting; incomplete or failed reads cannot count as nonmatches. Synchronous COM can exceed the overall deadline; late matches cannot succeed.",
                             "enum": [
                                 "text_present", "text_absent",
                                 "image_present", "image_absent",
@@ -355,7 +363,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                         "expectedToggleState": { "type": "string", "enum": ["off", "on", "indeterminate"], "description": "Required only for condition=uia_toggle_state; other conditions reject this argument. A matching independent CurrentToggleState read establishes conditionVerified only and leaves the original click receipt unchanged." },
                         "sessionId": { "type": "string", "description": "Explicit native UIA waiting through an observe.start(includeUiaEvents=true) session. The query must use that session's window. Only uia_present/uia_absent/uia_toggle_state are supported. Signals wake independent reads with periodic rechecks; they do not prove the requested condition." },
                         "windowHandleHash": { "type": "string", "description": "Supply here or in query.windowHandleHash. Both are trimmed and must be non-empty when provided. If both are supplied, they must match ignoring ASCII case. Invalid values stop the wait before session lookup, capture or wake." },
-                        "query": visual_query_schema(),
+                        "query": query,
                         "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 30000, "default": 3000 },
                         "intervalMs": { "type": "integer", "minimum": 50, "maximum": 2000, "default": 200, "description": "Polling interval, or minimum delay between native-triggered condition reads; not the UIA scan budget." },
                         "eventFallbackMs": { "type": "integer", "minimum": 50, "maximum": 10000, "default": 2000, "description": "Periodic condition recheck when sessionId selects native waiting; must be at least intervalMs. Missing UIA signals never prove unchanged state or content absence." },
@@ -668,6 +676,9 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
                     "includeUntitled": { "type": "boolean", "default": false },
+                    "processId": process_id_schema(
+                        "Return only windows owned by this process. Combine with titleContains and includeUntitled before applying limit. An unreadable process ID on a possible match sets processIdFilterComplete=false and observationCompleted=false. Windows can reuse process IDs after exit."
+                    ),
                     "titleContains": {
                         "type": "string", "minLength": 1,
                         "description": "Match a non-blank literal substring before applying limit. ASCII letters ignore case. Spaces are significant. Only readable matching titles qualify, even with includeUntitled=true."
