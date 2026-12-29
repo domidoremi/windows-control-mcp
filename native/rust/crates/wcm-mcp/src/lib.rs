@@ -1920,10 +1920,23 @@ mod tests {
         }
     }
 
+    fn workflow_audit_summary(runtime: &Runtime, plan_id: &Value) -> Value {
+        let mut query = json!({"action": "workflow.run", "planId": plan_id});
+        let default = runtime.run_tool("audit.query", &query);
+        assert_eq!(default["data"]["count"], 1);
+        assert!(default["data"]["records"][0].get("summary").is_none());
+        query["includeSummary"] = json!(true);
+        let audit = runtime.run_tool("audit.query", &query);
+        assert_eq!(audit["data"]["count"], 1);
+        audit["data"]["records"][0]["summary"].clone()
+    }
+
     #[test]
     fn workflow_observation_ids_allow_stop_and_replay_without_reopening() {
         let audit_dir = WorkflowAuditDir::new();
-        let runtime = Runtime::new(audit_dir.runtime_env());
+        let mut env = audit_dir.runtime_env();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".into(), "1".into());
+        let runtime = Runtime::new(env);
         let server = Server::new(&runtime);
         let start = json!({"tool":"observe.start","arguments":{"includeWindowSummary":false}});
         let mut call = json!({
@@ -1939,8 +1952,10 @@ mod tests {
         let ids = &result["summary"]["observationSessionIds"];
         assert_eq!(ids.as_object().map(|map| map.len()), Some(2));
         assert_ne!(ids["0"], ids["2"]);
+        let audit = workflow_audit_summary(&runtime, &result["summary"]["planId"]);
+        assert_eq!(audit, json!({"observationSessionIds": ids}));
         for index in ["0", "2"] {
-            let stop = runtime.run_tool("observe.stop", &json!({"sessionId":ids[index]}));
+            let stop = runtime.run_tool("observe.stop", &json!({"sessionId":audit["observationSessionIds"][index]}));
             assert_eq!(stop["data"]["stopped"], true);
         }
 
@@ -1958,7 +1973,9 @@ mod tests {
     #[test]
     fn workflow_observation_ids_allow_cleanup_after_later_failure() {
         let audit_dir = WorkflowAuditDir::new();
-        let runtime = Runtime::new(audit_dir.runtime_env());
+        let mut env = audit_dir.runtime_env();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".into(), "1".into());
+        let runtime = Runtime::new(env);
         let server = Server::new(&runtime);
         let start = json!({"tool":"observe.start","arguments":{"includeWindowSummary":false}});
         let call = json!({
@@ -1977,7 +1994,12 @@ mod tests {
         assert!(evidence["stepReceipts"]["0"]["result"].get("data").is_none());
         let ids = &evidence["observationSessionIds"];
         assert_eq!(ids.as_object().map(|map| map.len()), Some(1));
-        let stop = runtime.run_tool("observe.stop", &json!({"sessionId":ids["0"]}));
+        let audit = workflow_audit_summary(&runtime, &evidence["planId"]);
+        assert_eq!(audit, json!({
+            "failedStepIndex": 1, "failedStep": "target.preview", "sideEffectObserved": true,
+            "observationSessionIds": ids,
+        }));
+        let stop = runtime.run_tool("observe.stop", &json!({"sessionId":audit["observationSessionIds"]["0"]}));
         assert_eq!(stop["data"]["stopped"], true);
     }
 

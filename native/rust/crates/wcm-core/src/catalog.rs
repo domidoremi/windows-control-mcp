@@ -972,7 +972,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "workflow.run",
             title: "Run Workflow",
-            description: "Run a gated serial workflow of allowlisted Windows Control MCP tools. Successful workflows return adminRequestIds for admin.request and observationSessionIds for observe.start, keyed by zero-based step index, including on idempotent replay. These IDs do not indicate approval or a still-active session. If a later step fails, evidence.adminRequestIds and evidence.observationSessionIds retain earlier requests and starts. For executed plans, evidence.auditRecorded reports the workflow audit write, not request creation. Do not resubmit requests after an audit failure.",
+            description: "Run a gated serial workflow of allowlisted tools. adminRequestIds and observationSessionIds map zero-based step indices to created requests and started sessions, including on replay. On failure, check evidence or priorFailure for earlier IDs. A failed start's observationCleanupSessionId is only for observe.stop. IDs do not imply approval or a live session. After a lost reply, check audit.query with includeSummary=true. evidence.auditRecorded reports the workflow audit write, not request creation. Do not resubmit requests after an audit failure.",
             capability: "workflow.run",
             provider: "workflow",
             risk: ToolRisk::Workflow,
@@ -1012,7 +1012,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "audit.query",
             title: "Query Audit",
-            description: "Query local audit records newest first. scanComplete covers only the current log. scanTruncated means limit or maxScan left older lines unchecked. unreadableRecords counts invalid lines and, with since, missing or invalid timestamps. Use standard evidence for records. Filter workflow.run by idempotencyKey with includeSummary=true. Failed runs can include summary.failedStepIndex (zero-based), failedStep and sideEffectObserved (includes uncertain dispatch). Missing or false does not prove retry safety. Check each record's summary.adminRequestIds even on failure. Missing IDs do not prove no request was created.",
+            description: "Query local audit records newest first. scanComplete covers only the current log. scanTruncated means limit or maxScan left older lines unchecked. unreadableRecords counts invalid lines and, with since, missing or invalid timestamps. Use standard evidence for records. Filter workflow.run by idempotencyKey with includeSummary=true. Check summary.adminRequestIds and observationSessionIds even on failure. For observe.stop only, check observationCleanupSessionId. IDs are historical. Failed runs can include failedStepIndex (zero-based), failedStep and sideEffectObserved (includes uncertain dispatch). Missing IDs or a false flag do not prove retry safety.",
             capability: "audit.query",
             provider: "audit",
             risk: ToolRisk::Read,

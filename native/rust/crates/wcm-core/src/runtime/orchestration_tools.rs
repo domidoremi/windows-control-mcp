@@ -1071,7 +1071,7 @@ impl Runtime {
         idempotency_key: &str,
         patch_source_audit_id: &str,
     ) -> JsonObject {
-        let record_audit = |failed: Option<(usize, &str, bool)>, request_ids: &JsonObject| {
+        let record_audit = |failed: Option<(usize, &str, bool)>, resource_ids: &JsonObject| {
             let mut record = JsonObject::new();
             record.insert("action".into(), json!(tool.name));
             record.insert("capability".into(), json!(tool.capability));
@@ -1085,14 +1085,11 @@ impl Runtime {
                 record.insert("recoveryPatchSourceAuditId".into(), json!(patch_source_audit_id));
             }
             // Persist recovery metadata, never step arguments, output or provider messages.
-            let mut summary = JsonObject::new();
+            let mut summary = resource_ids.clone();
             if let Some((index, name, effect)) = failed {
                 summary.insert("failedStepIndex".into(), json!(index));
                 summary.insert("failedStep".into(), json!(name));
                 summary.insert("sideEffectObserved".into(), json!(effect));
-            }
-            if !request_ids.is_empty() {
-                summary.insert("adminRequestIds".into(), json!(request_ids));
             }
             if !summary.is_empty() {
                 record.insert("summary".into(), Value::Object(summary));
@@ -1101,8 +1098,7 @@ impl Runtime {
         };
         let mut step_results: Vec<Value> = Vec::with_capacity(steps.len());
         let mut step_receipts = JsonObject::new();
-        let mut admin_request_ids = JsonObject::new();
-        let mut observation_session_ids = JsonObject::new();
+        let mut resource_ids = JsonObject::new();
         let mut exec_dispatched = false;
         let mut side_effect_observed = false;
         for (idx, step) in steps.into_iter().enumerate() {
@@ -1112,12 +1108,7 @@ impl Runtime {
             if step.tool == "exec.run" && step_res["evidence"]["dispatched"] == true {
                 exec_dispatched = true;
             }
-            if step.tool == "admin.request" && ok {
-                admin_request_ids.insert(idx.to_string(), step_res["data"]["requestId"].clone());
-            }
-            if step.tool == "observe.start" && ok {
-                observation_session_ids.insert(idx.to_string(), step_res["data"]["sessionId"].clone());
-            }
+            record_workflow_resource(&mut resource_ids, idx, &step.tool, &step_res);
             step_receipts.insert(
                 idx.to_string(),
                 workflow_step_receipt(idx, &step.tool, &step_res),
@@ -1139,32 +1130,24 @@ impl Runtime {
                 // it proves that no action was dispatched. Only retain the key when the
                 // receipts show an effect (or an indeterminate attempt) that a replay could duplicate.
                 let should_cache_failure = side_effect_observed;
-                let audit_id = record_audit(Some((idx, &step.tool, side_effect_observed)), &admin_request_ids);
+                let audit_id = record_audit(Some((idx, &step.tool, side_effect_observed)), &resource_ids);
                 let mut ev = workflow_run_evidence(plan_id, step_receipts);
                 ev.insert("auditRecorded".into(), json!(audit_id.is_some()));
                 if let Some(id) = audit_id {
                     ev.insert("auditId".into(), id);
                 }
-                if !admin_request_ids.is_empty() {
-                    ev.insert("adminRequestIds".into(), Value::Object(admin_request_ids));
-                }
                 ev.insert("failedStepIndex".to_string(), json!(idx));
                 ev.insert("failedStep".to_string(), json!(step.tool));
-                // A later failure does not stop sessions started by earlier steps.
-                if !observation_session_ids.is_empty() {
-                    ev.insert("observationSessionIds".to_string(), Value::Object(observation_session_ids));
-                }
                 if should_cache_failure && !idempotency_key.is_empty() {
                     // Cache only a bounded refusal, not a success replay or a copy of step output.
                     // The workflow reservation is held until after the record is installed.
-                    let mut prior_failure = JsonObject::new();
+                    let mut prior_failure = resource_ids.clone();
                     prior_failure.insert("errorCode".into(), json!(code));
                     prior_failure.insert("sideEffectObserved".into(), json!(side_effect_observed));
                     if exec_dispatched {
                         prior_failure.insert("execDispatched".into(), json!(true));
                     }
-                    for field in ["failedStep", "failedStepIndex", "auditId", "auditRecorded",
-                                  "adminRequestIds", "observationSessionIds"] {
+                    for field in ["failedStep", "failedStepIndex", "auditId", "auditRecorded"] {
                         if let Some(value) = ev.get(field) {
                             prior_failure.insert(field.into(), value.clone());
                         }
@@ -1183,6 +1166,7 @@ impl Runtime {
                         cached,
                     );
                 }
+                ev.extend(resource_ids);
                 return failure(
                     tool,
                     started_at,
@@ -1199,19 +1183,13 @@ impl Runtime {
             }
         }
 
-        let audit_id = record_audit(None, &admin_request_ids);
+        let audit_id = record_audit(None, &resource_ids);
 
-        let mut data = JsonObject::new();
+        // Replay carries historical IDs, not current approval or session state.
+        let mut data = resource_ids;
         data.insert("planId".to_string(), json!(plan_id));
         data.insert("stepsRun".to_string(), json!(step_results.len()));
         data.insert("steps".to_string(), Value::Array(step_results));
-        // Replay carries historical IDs, not current approval or session state.
-        if !admin_request_ids.is_empty() {
-            data.insert("adminRequestIds".to_string(), Value::Object(admin_request_ids));
-        }
-        if !observation_session_ids.is_empty() {
-            data.insert("observationSessionIds".to_string(), Value::Object(observation_session_ids));
-        }
         data.insert("replayed".to_string(), json!(false));
         let mut ev = workflow_run_evidence(plan_id, step_receipts);
         ev.insert("auditRecorded".into(), json!(audit_id.is_some()));
@@ -1221,6 +1199,26 @@ impl Runtime {
         ev.insert("auditId".into(), audit_id);
         success(tool, started_at, data, ev)
     }
+}
+
+// Share only runtime-issued recovery handles between replies, cached refusals and audit summaries.
+fn record_workflow_resource(ids: &mut JsonObject, index: usize, tool: &str, result: &JsonObject) {
+    let (field, id) = match (tool, result["ok"] == true) {
+        ("admin.request", true) => ("adminRequestIds", &result["data"]["requestId"]),
+        ("observe.start", true) => ("observationSessionIds", &result["data"]["sessionId"]),
+        ("observe.start", false) => {
+            // A failed start can retain a cleanup lease without ever storing a live session.
+            if let Some(ev) = result.get("evidence")
+                && ev["nativeCleanupRetryAvailable"] == true
+                && let Some(id) = ev["sessionId"].as_str()
+            {
+                ids.insert("observationCleanupSessionId".into(), json!(id));
+            }
+            return;
+        }
+        _ => return,
+    };
+    ids.entry(field).or_insert_with(|| json!({}))[index.to_string()] = id.clone();
 }
 
 fn workflow_step_receipt(index: usize, tool: &str, result: &JsonObject) -> Value {
@@ -1804,6 +1802,31 @@ mod tests {
         assert_eq!(retry["evidence"]["priorFailure"]["adminRequestIds"]["0"], first_request_id);
         assert_eq!(changed_plan_retry["error"]["code"], "validation_failed");
         assert_eq!(changed_plan_retry["evidence"]["inputPath"], "$.idempotencyKey");
+    }
+
+    #[test]
+    fn workflow_reports_a_failed_start_cleanup_handle_only_when_retry_is_available() {
+        let mut ids = JsonObject::new();
+        let mut failed = json!({
+            "ok": false,
+            "evidence": {
+                "sessionId": "obs_cleanup", "sessionStored": false,
+                "nativeCleanupRetryAvailable": false, "windowHandleHash": "not-for-audit",
+            },
+        });
+        record_workflow_resource(&mut ids, 0, "observe.start", failed.as_object().unwrap());
+        assert!(ids.is_empty());
+        failed["evidence"]["nativeCleanupRetryAvailable"] = json!(true);
+        record_workflow_resource(&mut ids, 0, "observe.stop", failed.as_object().unwrap());
+        assert!(ids.is_empty());
+
+        let started = json!({"ok": true, "data": {"sessionId": "obs_active"}});
+        record_workflow_resource(&mut ids, 0, "observe.start", started.as_object().unwrap());
+        record_workflow_resource(&mut ids, 1, "observe.start", failed.as_object().unwrap());
+        assert_eq!(Value::Object(ids), json!({
+            "observationSessionIds": {"0": "obs_active"},
+            "observationCleanupSessionId": "obs_cleanup",
+        }));
     }
 
     #[test]
