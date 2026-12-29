@@ -1236,6 +1236,20 @@ fn workflow_step_receipt(index: usize, tool: &str, result: &JsonObject) -> Value
 }
 
 fn workflow_step_may_have_side_effect(tool_name: &str, result: &JsonObject) -> bool {
+    if tool_name == "observe.waitFor" {
+        // Passive waits can report session IDs and unrelated desktop changes.
+        // A provider failure can carry the earlier wake only in lastObservation.
+        return result.get("evidence").is_some_and(|evidence| {
+            [Some(evidence), evidence.get("lastObservation")]
+                .into_iter()
+                .flatten()
+                .any(|sample| {
+                    ["minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized"]
+                        .iter()
+                        .any(|key| sample.get(*key) == Some(&Value::Bool(true)))
+                })
+        });
+    }
     if matches!(tool_name, "observe.events" | "observe.snapshot") {
         // A later drain failure does not undo an already applied refresh.
         return result.get("evidence").is_some_and(|evidence| {
@@ -1827,6 +1841,23 @@ mod tests {
             "observationSessionIds": {"0": "obs_active"},
             "observationCleanupSessionId": "obs_cleanup",
         }));
+    }
+
+    #[test]
+    fn workflow_wait_only_counts_wake_receipts_not_passive_observations() {
+        for (ok, evidence, expected) in [
+            (true, json!({"minimizedWakeAttempted":true}), true),
+            (false, json!({"lastObservation":{"minimizedWakeApplied":true}}), true),
+            (false, json!({"minimizedWakeAttempted":false,"lastObservation":{"wokeFromMinimized":true}}), true),
+            (false, json!({"sessionId":"watch","foregroundChanged":true}), false),
+            (true, json!({"minimizedWakeAttempted":false,"matched":true}), false),
+        ] {
+            let result = json!({"ok":ok,"evidence":evidence});
+            assert_eq!(
+                workflow_step_may_have_side_effect("observe.waitFor", result.as_object().unwrap()),
+                expected, "{result}",
+            );
+        }
     }
 
     #[test]
