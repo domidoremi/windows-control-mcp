@@ -257,7 +257,10 @@ pub fn summarize_data(value: Option<&Value>) -> JsonObject {
                 summary.insert("pngBase64Length".to_string(), json!(text.len()));
             }
             Value::String(text) => {
-                if text.len() <= 160 {
+                // A saved PNG must remain addressable even when inline readback fails.
+                let saved_png_path = key == "path"
+                    && source.get("captureOutputCompleted") == Some(&Value::Bool(true));
+                if text.len() <= 160 || saved_png_path {
                     summary.insert(key.clone(), Value::String(text.clone()));
                 } else {
                     summary.insert(format!("{key}Length"), json!(text.len()));
@@ -389,6 +392,44 @@ mod tests {
                     assert_eq!(output["data"], result["data"]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn summary_keeps_saved_png_paths_but_still_limits_other_strings() {
+        for path in [
+            format!(r"C:\{}\shot.png", "x".repeat(170)),
+            format!(r"C:\{}\截图.png", "目录".repeat(28)),
+        ] {
+            let capture = json!({
+                "path": path, "captureOutputCompleted": true, "pngBase64": "A".repeat(512)
+            });
+            let result = json!({
+                "data": capture,
+                "evidence": {
+                    "screenshotResult": {"data": capture},
+                    "failedRead": {"path": path, "captureOutputCompleted": true, "pngReadCompleted": false},
+                    "failedWrite": {"path": path, "captureOutputCompleted": false},
+                    "other": {"path": path}
+                }
+            });
+            let view =
+                apply_evidence_level(result.as_object().unwrap().clone(), None, Some(&json!(1)));
+            assert!(!view.contains_key("data"));
+            assert_eq!(view["summary"]["path"], path);
+            assert_eq!(view["evidence"]["screenshotResult"]["data"]["path"], path);
+            assert_eq!(view["evidence"]["failedRead"]["path"], path);
+            assert_eq!(view["summary"]["pngBase64Length"], 512);
+            assert!(view["summary"].get("pngBase64").is_none());
+            for key in ["failedWrite", "other"] {
+                assert!(view["evidence"][key].get("path").is_none());
+                assert_eq!(view["evidence"][key]["pathLength"], path.len());
+            }
+            assert_eq!(view["outputBudget"]["status"], "over-budget");
+            assert_eq!(
+                view["outputBudget"]["summaryBytes"],
+                serde_json::to_vec(&view["summary"]).unwrap().len()
+            );
         }
     }
 
