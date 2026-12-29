@@ -93,6 +93,13 @@ fn resolve_window_hash_schema() -> Value {
     })
 }
 
+fn resolve_session_id_schema() -> Value {
+    json!({
+        "type": "string", "minLength": 1, "pattern": "\\S",
+        "description": "Use a live observation session's explicit windowHandleHash as the non-DOM resolution scope. Any supplied windowHandleHash must match. This does not consume events or extend session TTL; sessionId is not supported for DOM targets."
+    })
+}
+
 fn visual_query_schema() -> Value {
     json!({
         "type": "object",
@@ -119,6 +126,13 @@ fn visual_query_schema() -> Value {
             }
         },
         "additionalProperties": true
+    })
+}
+
+fn replay_only_schema() -> Value {
+    json!({
+        "type": "boolean",
+        "description": "Require a cached receipt for this plan and idempotencyKey. Never execute on a miss. A miss does not prove the plan never ran. Cannot be combined with dryRun=true."
     })
 }
 
@@ -294,6 +308,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "sessionId": { "type": "string" },
                     "cursor": { "type": "integer", "minimum": 0, "default": 0 },
+                    "cachedOnly": { "type": "boolean", "default": false, "description": "Read retained events without draining native signals. Requires refresh=false. After a drain failure retry the original cursor, not nextCursor." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 },
                     "refresh": { "type": "boolean", "default": false }
                 }),
@@ -370,7 +385,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "automation.step",
             title: "Automation Step",
-            description: "Resolve a target, preview or act, then optionally observe. Do not repeat the step on error.recoverable=false. If observation fails after possible dispatch, inspect actionResult.evidence.dispatched and retry only the observation. Preview does not dispatch input.",
+            description: "Resolve a target, preview or act, then optionally observe. Do not repeat the step on error.recoverable=false. If observation fails after possible dispatch, inspect actionResult.evidence.dispatched and retry only the observation. Preview does not dispatch input. Replayed targetId is historical: targetCacheStatus=cached means the snapshot matched at completion and remains cached, not that the UI is unchanged. For missing, replaced or unknown use target.resolve, not another step.",
             capability: "automation.step",
             provider: "automation",
             risk: ToolRisk::LowImpact,
@@ -383,6 +398,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "dryRun": { "type": "boolean", "default": false },
                     "expectedPlanId": { "type": "string" },
                     "idempotencyKey": idempotency_key_schema(),
+                    "replayOnly": replay_only_schema(),
                     "resolve": {
                         "type": "object",
                         "properties": {
@@ -391,7 +407,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                             "bounds": bounds_schema(),
                             "guardBounds": bounds_schema(),
                             "windowHandleHash": resolve_window_hash_schema(),
-                            "sessionId": { "type": "string" },
+                            "sessionId": resolve_session_id_schema(),
                             "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800 }
                         },
                         "required": ["kind"],
@@ -451,7 +467,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "target.resolve",
             title: "Resolve Target",
-            description: "Resolve UIA, DOM, OCR, image, guarded point, or window-region targets with evidence.",
+            description: "Resolve UIA, DOM, OCR, image, guarded point, or window-region targets with evidence. Optional sessionId scopes non-DOM resolution to the explicit windowHandleHash hint of a live observation session; any supplied windowHandleHash must match. It does not consume observation events or extend the session TTL.",
             capability: "target.resolve",
             provider: "resolver",
             risk: ToolRisk::Observe,
@@ -464,7 +480,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "bounds": bounds_schema(),
                     "guardBounds": bounds_schema(),
                     "windowHandleHash": resolve_window_hash_schema(),
-                    "sessionId": { "type": "string" },
+                    "sessionId": resolve_session_id_schema(),
                     "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800, "description": "UIA search uses a shared deadline. uiaSearchTiming reports windowLookupMs and elementFromHandleMs separately, with null for skipped steps. In-flight provider calls may return after the deadline." }
                 }),
                 &["kind"],
@@ -754,13 +770,16 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "clipboard.set",
             title: "Write Clipboard",
-            description: "Write clipboard text through the Rust Win32 provider when clipboard write capability is explicitly enabled.",
+            description: "Write clipboard text through the Rust Win32 provider when clipboard write capability is explicitly enabled. The replacement is prepared before clearing existing text. If setting new text fails after the clear, evidence includes clipboardEmptied=true and the call is non-recoverable; inspect the clipboard before any manual retry.",
             capability: "clipboard.write",
             provider: "windows-rust",
             risk: ToolRisk::Optional,
             default_visible: false,
             enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_CLIPBOARD_WRITE"),
-            input_schema: object_schema(json!({ "text": { "type": "string" } }), &["text"]),
+            input_schema: object_schema(
+                json!({ "text": { "type": "string", "description": "Text without NUL (U+0000) characters." } }),
+                &["text"],
+            ),
         },
         ToolDefinition {
             name: "window.focus",
@@ -971,6 +990,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "dryRun": { "type": "boolean" },
                     "expectedPlanId": { "type": "string" },
                     "idempotencyKey": idempotency_key_schema(),
+                    "replayOnly": replay_only_schema(),
                     "recoveryPatchSourceAuditId": { "type": "string" },
                     "acknowledgeIntrusive": { "type": "boolean" },
                     "reason": { "type": "string" }
@@ -981,7 +1001,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "audit.query",
             title: "Query Audit",
-            description: "Query local audit records newest first. scanComplete covers only the current log. scanTruncated means limit or maxScan left older lines unchecked. unreadableRecords counts invalid lines and, with since, missing or invalid timestamps. Use standard evidence for records. To recover pending request IDs, filter workflow.run by idempotencyKey with includeSummary=true. Check each record's summary.adminRequestIds even on failure. Missing IDs do not prove no request was created.",
+            description: "Query local audit records newest first. scanComplete covers only the current log. scanTruncated means limit or maxScan left older lines unchecked. unreadableRecords counts invalid lines and, with since, missing or invalid timestamps. Use standard evidence for records. Filter workflow.run by idempotencyKey with includeSummary=true. Failed runs can include summary.failedStepIndex (zero-based), failedStep and sideEffectObserved (includes uncertain dispatch). Missing or false does not prove retry safety. Check each record's summary.adminRequestIds even on failure. Missing IDs do not prove no request was created.",
             capability: "audit.query",
             provider: "audit",
             risk: ToolRisk::Read,

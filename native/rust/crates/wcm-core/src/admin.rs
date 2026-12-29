@@ -310,7 +310,12 @@ mod tests {
                 assert_eq!(recovered["data"]["count"], 1);
                 let record = &recovered["data"]["records"][0];
                 assert_eq!(record["auditId"], evidence["auditId"]);
-                assert_eq!(record["summary"], json!({"adminRequestIds": ids}));
+                assert_eq!(record["summary"], json!({
+                    "adminRequestIds": ids,
+                    "failedStepIndex": 3,
+                    "failedStep": "target.preview",
+                    "sideEffectObserved": true
+                }));
             } else {
                 assert!(evidence.get("auditId").is_none());
                 assert_eq!(recovered["ok"], false);

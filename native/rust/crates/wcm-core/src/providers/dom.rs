@@ -1,8 +1,17 @@
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+
+#[cfg(windows)]
+use windows::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -1459,6 +1468,137 @@ pub fn dom_screenshot(target: &JsonObject, output_path: &Path) -> Result<JsonObj
     )
 }
 
+struct PendingDomScreenshot {
+    path: PathBuf,
+    remove_on_drop: bool,
+}
+
+impl PendingDomScreenshot {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            remove_on_drop: true,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn discard(&mut self) -> Result<(), io::Error> {
+        if !self.remove_on_drop {
+            return Ok(());
+        }
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        self.remove_on_drop = false;
+        Ok(())
+    }
+
+    fn keep(&mut self) {
+        self.remove_on_drop = false;
+    }
+}
+
+impl Drop for PendingDomScreenshot {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn create_dom_screenshot_temp(output_path: &Path) -> io::Result<(PathBuf, File)> {
+    let parent = output_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let trace = crate::result::trace_id();
+    for attempt in 0..16 {
+        let path = parent.join(format!(".wcm-dom-capture-{trace}.{attempt}.tmp"));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temporary DOM screenshot path",
+    ))
+}
+
+fn replace_dom_screenshot_file(staged_path: &Path, output_path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let source: Vec<u16> = staged_path
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let target: Vec<u16> = output_path
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        unsafe {
+            MoveFileExW(
+                windows::core::PCWSTR(source.as_ptr()),
+                windows::core::PCWSTR(target.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        }
+        .map_err(io::Error::other)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(staged_path, output_path)
+    }
+}
+
+fn write_dom_screenshot_atomically(
+    output_path: &Path,
+    bytes: &[u8],
+    progress: &mut JsonObject,
+) -> Result<(), ProviderError> {
+    let (temp_path, mut file) = create_dom_screenshot_temp(output_path).map_err(|error| {
+        ProviderError::unavailable(format!("Failed creating temporary DOM screenshot: {error}"))
+    })?;
+    let mut pending = PendingDomScreenshot::new(temp_path);
+    let write_result = file.write_all(bytes).and_then(|()| file.flush());
+    drop(file);
+    if let Err(error) = write_result {
+        let mut failure =
+            ProviderError::unavailable(format!("Failed writing temporary DOM screenshot: {error}"));
+        if let Err(cleanup_error) = pending.discard() {
+            failure.payload.insert(
+                "captureTempCleanupError".into(),
+                json!(cleanup_error.to_string()),
+            );
+        }
+        return Err(failure);
+    }
+
+    progress.insert("captureStage".into(), json!("output_commit"));
+    if let Err(error) = replace_dom_screenshot_file(pending.path(), output_path) {
+        let mut failure =
+            ProviderError::unavailable(format!("Failed replacing DOM screenshot: {error}"));
+        if let Err(cleanup_error) = pending.discard() {
+            failure.payload.insert(
+                "captureTempCleanupError".into(),
+                json!(cleanup_error.to_string()),
+            );
+        }
+        return Err(failure);
+    }
+    pending.keep();
+    progress.insert("captureOutputCompleted".into(), json!(true));
+    Ok(())
+}
+
 fn dom_screenshot_with_png_budget(
     target: &JsonObject,
     output_path: &Path,
@@ -1538,7 +1678,10 @@ fn dom_screenshot_with_png_budget(
         out.insert("width".to_string(), json!(width));
         out.insert("height".to_string(), json!(height));
         out.insert("captureStage".to_string(), json!("output_directory"));
-        if let Some(parent) = output_path.parent() {
+        if let Some(parent) = output_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             out.insert("captureOutputDirectoryAttempted".to_string(), json!(true));
             std::fs::create_dir_all(parent)
                 .map_err(|error| ProviderError::unavailable(format!("Failed creating DOM screenshot directory: {error}")))?;
@@ -1546,9 +1689,7 @@ fn dom_screenshot_with_png_budget(
         }
         out.insert("captureStage".to_string(), json!("output_write"));
         out.insert("captureOutputWriteAttempted".to_string(), json!(true));
-        std::fs::write(output_path, &bytes)
-            .map_err(|error| ProviderError::unavailable(format!("Failed writing DOM screenshot: {error}")))?;
-        out.insert("captureOutputCompleted".to_string(), json!(true));
+        write_dom_screenshot_atomically(output_path, &bytes, &mut out)?;
         out.insert("bytes".to_string(), json!(bytes.len()));
         out.insert("pngSha256".into(), json!(format!("{:x}", Sha256::digest(&bytes))));
         Ok::<(), ProviderError>(())
@@ -1569,6 +1710,7 @@ fn dom_screenshot_with_png_budget(
                 Some("png_validation") => "dom_capture_png_invalid",
                 Some("output_directory") => "dom_capture_output_directory_failed",
                 Some("output_write") => "dom_capture_output_write_failed",
+                Some("output_commit") => "dom_capture_output_commit_failed",
                 _ => "dom_capture_failed",
             };
             out.insert("ok".to_string(), json!(false));
@@ -2774,7 +2916,10 @@ mod tests {
     #[test]
     fn dom_screenshot_success_records_validated_first_frame_and_completed_file() {
         let png = screenshot_png_fixture();
-        let path = std::env::temp_dir().join(format!("wcm-dom-shot-{}.png", crate::result::trace_id()));
+        let path = PathBuf::from(format!(
+            "wcm-dom-shot-{}.png",
+            crate::result::trace_id()
+        ));
         let mock = MockCdp::start(vec![Some(json!({"data":BASE64_STANDARD.encode(&png)}))]);
         let result = dom_screenshot(&mock.target, &path);
         let requests = mock.finish();
@@ -2786,12 +2931,20 @@ mod tests {
         assert_eq!(payload["route"], json!("dom"));
         assert_eq!(payload["captureStage"], json!("complete"));
         assert_eq!(payload["captureReliable"], json!(true));
-        for key in ["captureAttempted", "cdpRequestWriteAttempted", "cdpCaptureAcknowledged",
-            "pngDataReceived", "pngBase64Decoded", "pngValidationCompleted",
-            "captureOutputDirectoryAttempted", "captureOutputDirectoryCompleted",
-            "captureOutputWriteAttempted", "captureOutputCompleted"] {
+        for key in [
+            "captureAttempted",
+            "cdpRequestWriteAttempted",
+            "cdpCaptureAcknowledged",
+            "pngDataReceived",
+            "pngBase64Decoded",
+            "pngValidationCompleted",
+            "captureOutputWriteAttempted",
+            "captureOutputCompleted",
+        ] {
             assert_eq!(payload[key], json!(true), "{key}");
         }
+        assert_eq!(payload["captureOutputDirectoryAttempted"], json!(false));
+        assert_eq!(payload["captureOutputDirectoryCompleted"], json!(false));
         assert_eq!(payload["capturePngByteCount"], json!(png.len()));
         assert_eq!(payload["bytes"], json!(png.len()));
         assert_eq!(payload["pngSha256"], format!("{:x}", Sha256::digest(&png)));
@@ -2802,7 +2955,7 @@ mod tests {
     }
 
     #[test]
-    fn dom_screenshot_directory_and_write_failures_keep_acknowledgment_and_decoded_frame() {
+    fn dom_screenshot_directory_and_replacement_failures_keep_acknowledgment_and_decoded_frame() {
         let root = std::env::temp_dir().join(format!("wcm-dom-output-{}", crate::result::trace_id()));
         std::fs::create_dir(&root).unwrap();
         let blocked_parent = root.join("blocked-parent");
@@ -2811,21 +2964,50 @@ mod tests {
         std::fs::create_dir(&directory_file).unwrap();
         let png = screenshot_png_fixture();
         let mut results = Vec::new();
-        for (path, stage, directory_completed, write_attempted) in [
-            (blocked_parent.join("shot.png"), "output_directory", false, false),
-            (directory_file.clone(), "output_write", true, true),
+        for (path, stage, directory_completed, write_attempted, degraded_reason) in [
+            (
+                blocked_parent.join("shot.png"),
+                "output_directory",
+                false,
+                false,
+                "dom_capture_output_directory_failed",
+            ),
+            (
+                directory_file.clone(),
+                "output_commit",
+                true,
+                true,
+                "dom_capture_output_commit_failed",
+            ),
         ] {
             let mock = MockCdp::start(vec![Some(json!({"data":BASE64_STANDARD.encode(&png)}))]);
             let result = dom_screenshot(&mock.target, &path);
             let requests = mock.finish();
-            results.push((result, requests, path, stage, directory_completed, write_attempted));
+            results.push((
+                result,
+                requests,
+                path,
+                stage,
+                directory_completed,
+                write_attempted,
+                degraded_reason,
+            ));
         }
         let retained_parent = std::fs::read(&blocked_parent).unwrap();
         std::fs::remove_file(&blocked_parent).unwrap();
         std::fs::remove_dir(&directory_file).unwrap();
         std::fs::remove_dir(&root).unwrap();
         assert_eq!(retained_parent, b"unchanged fixture");
-        for (result, requests, path, stage, directory_completed, write_attempted) in results {
+        for (
+            result,
+            requests,
+            path,
+            stage,
+            directory_completed,
+            write_attempted,
+            degraded_reason,
+        ) in results
+        {
             let error = result.unwrap_err();
             assert_eq!(requests.len(), 1);
             assert_eq!(error.code, "provider_unavailable");
@@ -2842,6 +3024,7 @@ mod tests {
             assert_eq!(error.payload["captureOutputWriteAttempted"], json!(write_attempted));
             assert_eq!(error.payload["captureOutputCompleted"], json!(false));
             assert_eq!(error.payload["captureReliable"], json!(false));
+            assert_eq!(error.payload["degradedReason"], json!(degraded_reason));
             assert_eq!(error.payload["captureError"], json!(error.message));
             assert_eq!(error.payload["verified"], json!(false));
             assert!(!error.payload.contains_key("bytes"));
@@ -2849,9 +3032,64 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn dom_screenshot_replacement_failure_preserves_existing_output_and_cleans_temp() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        struct FixtureRoot(std::path::PathBuf);
+        impl Drop for FixtureRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::current_dir().unwrap().join(format!(
+            ".wcm-dom-screenshot-atomic-{}",
+            crate::result::trace_id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let _fixture = FixtureRoot(root.clone());
+        let path = root.join("shot.png");
+        std::fs::write(&path, b"original screenshot").unwrap();
+        let locked = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&path)
+            .unwrap();
+        let png = screenshot_png_fixture();
+        let mock = MockCdp::start(vec![Some(json!({"data":BASE64_STANDARD.encode(&png)}))]);
+        let result = dom_screenshot(&mock.target, &path);
+        let requests = mock.finish();
+
+        let error = result.unwrap_err();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(error.code, "provider_unavailable");
+        assert_eq!(error.payload["captureStage"], json!("output_commit"));
+        assert_eq!(
+            error.payload["degradedReason"],
+            json!("dom_capture_output_commit_failed")
+        );
+        assert_eq!(error.payload["captureOutputWriteAttempted"], json!(true));
+        assert_eq!(error.payload["captureOutputCompleted"], json!(false));
+        assert_eq!(error.payload["captureReliable"], json!(false));
+        assert_eq!(error.payload["verified"], json!(false));
+        assert_eq!(error.payload["captureError"], json!(error.message));
+        assert_eq!(std::fs::read(&path).unwrap(), b"original screenshot");
+        let entries = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec!["shot.png"]);
+        drop(locked);
+    }
+
     #[test]
     fn dom_screenshot_runtime_copies_capture_stages_without_duplicating_inline_pixels() {
-        let root = std::env::temp_dir().join(format!("wcm-dom-runtime-{}", crate::result::trace_id()));
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(format!("wcm-dom-runtime-{}", crate::result::trace_id()));
         let mut env = RuntimeEnv::new();
         env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(), root.display().to_string());
         let png = screenshot_png_fixture();

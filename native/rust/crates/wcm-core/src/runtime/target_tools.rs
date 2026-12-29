@@ -127,20 +127,22 @@ impl Runtime {
                 );
             }
         };
-        if let Some(session_val) = args.get("sessionId")
-            && !session_val.is_string()
-        {
-            return self.target_resolve_validation_failure(
-                tool,
-                started_at,
-                kind,
-                "$.sessionId",
-                "target_resolve_session_id_invalid",
-                "target.resolve.sessionId must be a string.",
-            );
-        }
-        let resolved_window_hash = match crate::plan::resolve_window_hash(kind, args) {
-            Ok(hash) => hash,
+        let session_id = match args.get("sessionId") {
+            None => None,
+            Some(Value::String(raw)) if !raw.trim().is_empty() => Some(raw.trim().to_string()),
+            Some(_) => {
+                return self.target_resolve_validation_failure(
+                    tool,
+                    started_at,
+                    kind,
+                    "$.sessionId",
+                    "target_resolve_session_id_invalid",
+                    "target.resolve.sessionId must be a non-empty string.",
+                );
+            }
+        };
+        let mut resolved_window_hash = match crate::plan::resolve_window_hash(kind, args) {
+            Ok(hash) => hash.map(str::to_string),
             Err(err) => {
                 return self.target_resolve_validation_failure(
                     tool,
@@ -152,7 +154,53 @@ impl Runtime {
                 );
             }
         };
-        if let Some(hash) = resolved_window_hash {
+        if let Some(session_id) = session_id {
+            if kind == "dom" {
+                return self.target_resolve_validation_failure(
+                    tool,
+                    started_at,
+                    kind,
+                    "$.sessionId",
+                    "target_resolve_session_kind_unsupported",
+                    "target.resolve.sessionId cannot scope DOM targets; use pageId, pageUrl, or pageTitle.",
+                );
+            }
+            let Some(hint) = self.with_live_session(&session_id, |session| {
+                session.hints.get("windowHandleHash").and_then(Value::as_str)
+                    .map(str::trim).filter(|hash| !hash.is_empty()).map(str::to_owned)
+            }) else {
+                return self.target_resolve_missing_session_failure(tool, started_at, kind);
+            };
+            let Some(session_hash) = hint else {
+                return self.target_resolve_validation_failure(
+                    tool,
+                    started_at,
+                    kind,
+                    "$.sessionId",
+                    "target_resolve_session_window_hint_missing",
+                    "target.resolve.sessionId requires an observation session with an explicit windowHandleHash hint.",
+                );
+            };
+            if resolved_window_hash
+                .as_deref()
+                .is_some_and(|hash| !hash.eq_ignore_ascii_case(&session_hash))
+            {
+                return self.target_resolve_validation_failure(
+                    tool,
+                    started_at,
+                    kind,
+                    if args.contains_key("windowHandleHash") {
+                        "$.windowHandleHash"
+                    } else {
+                        "$.query.windowHandleHash"
+                    },
+                    "target_resolve_session_window_mismatch",
+                    "The target.resolve windowHandleHash must match the observation session's window hint.",
+                );
+            }
+            resolved_window_hash = Some(session_hash);
+        }
+        if let Some(hash) = &resolved_window_hash {
             query.insert("windowHandleHash".to_string(), json!(hash));
         }
         let parsed_bounds = match args.get("bounds") {
@@ -360,6 +408,36 @@ impl Runtime {
             }
         }
         result
+    }
+
+    fn target_resolve_missing_session_failure(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        kind: &str,
+    ) -> JsonObject {
+        let mut evidence = JsonObject::new();
+        let raw_args = json!({ "kind": kind });
+        super::populate_pre_dispatch_validation_evidence(
+            tool,
+            &raw_args,
+            "$.sessionId",
+            &mut evidence,
+        );
+        evidence.insert("inputPath".to_string(), json!("$.sessionId"));
+        evidence.insert(
+            "degradedReason".to_string(),
+            json!("observation_session_unavailable"),
+        );
+        failure(
+            tool,
+            started_at,
+            "target_not_found",
+            "Observation session was not found or expired.",
+            "Call observe.start to create a fresh session with a windowHandleHash hint.",
+            evidence,
+            true,
+        )
     }
 
     fn visual_resolve_success(
@@ -4993,6 +5071,7 @@ mod tests {
             (json!({ "kind": "unknown" }), "$.kind"),
             (json!({ "kind": "point", "extraField": true }), "$.extraField"),
             (json!({ "kind": "uia", "query": "not-an-object" }), "$.query"),
+            (json!({ "kind": "point", "sessionId": "   ", "bounds": { "left": 0, "top": 0, "width": 1, "height": 1 } }), "$.sessionId"),
             (json!({ "kind": "dom", "windowHandleHash": "abc", "query": { "selector": "button" } }), "$.windowHandleHash"),
             (json!({ "kind": "dom", "query": { "windowHandleHash": "abc", "selector": "button" } }), "$.query.windowHandleHash"),
             (json!({ "kind": "point", "sessionId": 42, "bounds": { "left": 0, "top": 0, "width": 1, "height": 1 } }), "$.sessionId"),
@@ -5064,6 +5143,136 @@ mod tests {
             assert!(!res.contains_key("data"), "{bad_args}");
         }
         assert_eq!(runtime.state.read().unwrap().targets.len(), before_count);
+    }
+
+    #[test]
+    fn target_resolve_scopes_to_a_live_observation_session_window_hint() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let started = runtime.run_tool(
+            "observe.start",
+            &json!({
+                "windowHandleHash": " controlled-window ",
+                "includeWindowSummary": false
+            }),
+        );
+        assert_eq!(started["ok"], json!(true), "{started:?}");
+        let session_id = started["data"]["sessionId"].as_str().unwrap();
+
+        let resolved = runtime.run_tool(
+            "target.resolve",
+            &json!({
+                "kind": "point",
+                "sessionId": session_id,
+                "bounds": { "left": 1, "top": 2, "width": 1, "height": 1 }
+            }),
+        );
+        assert_eq!(resolved["ok"], json!(true), "{resolved:?}");
+        assert_eq!(resolved["data"]["target"]["windowHandleHash"], json!("controlled-window"));
+        assert_eq!(resolved["evidence"]["targetStored"], json!(true));
+        assert_eq!(resolved["evidence"]["dispatched"], json!(false));
+
+        let matching_explicit_hash = runtime.run_tool(
+            "target.resolve",
+            &json!({
+                "kind": "point",
+                "sessionId": session_id,
+                "query": { "windowHandleHash": "CONTROLLED-WINDOW" },
+                "bounds": { "left": 1, "top": 2, "width": 1, "height": 1 }
+            }),
+        );
+        assert_eq!(matching_explicit_hash["ok"], json!(true), "{matching_explicit_hash:?}");
+        assert_eq!(
+            matching_explicit_hash["data"]["target"]["windowHandleHash"],
+            json!("controlled-window")
+        );
+    }
+
+    #[test]
+    fn target_resolve_rejects_session_window_mismatch_and_dom_scope_before_storage() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let started = runtime.run_tool(
+            "observe.start",
+            &json!({
+                "windowHandleHash": "controlled-window",
+                "includeWindowSummary": false
+            }),
+        );
+        assert_eq!(started["ok"], json!(true), "{started:?}");
+        let session_id = started["data"]["sessionId"].as_str().unwrap();
+        let before_count = runtime.state.read().unwrap().targets.len();
+
+        for (args, expected_path) in [
+            (
+                json!({
+                    "kind": "point", "sessionId": session_id,
+                    "windowHandleHash": "other-window",
+                    "bounds": { "left": 1, "top": 2, "width": 1, "height": 1 }
+                }),
+                "$.windowHandleHash",
+            ),
+            (
+                json!({
+                    "kind": "point", "sessionId": session_id,
+                    "query": { "windowHandleHash": "other-window" },
+                    "bounds": { "left": 1, "top": 2, "width": 1, "height": 1 }
+                }),
+                "$.query.windowHandleHash",
+            ),
+            (json!({ "kind": "dom", "sessionId": session_id }), "$.sessionId"),
+        ] {
+            let result = runtime.run_tool("target.resolve", &args);
+            assert_eq!(result["ok"], json!(false), "{args}: {result:?}");
+            assert_eq!(result["error"]["code"], json!("validation_failed"), "{args}: {result:?}");
+            assert_eq!(result["evidence"]["inputPath"], json!(expected_path), "{args}: {result:?}");
+            assert_eq!(result["evidence"]["route"], json!("none"), "{args}: {result:?}");
+            assert_eq!(result["evidence"]["targetStored"], json!(false), "{args}: {result:?}");
+        }
+        assert_eq!(runtime.state.read().unwrap().targets.len(), before_count);
+    }
+
+    #[test]
+    fn target_resolve_requires_a_live_session_with_an_explicit_window_hint() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let unscoped = runtime.run_tool(
+            "observe.start",
+            &json!({ "includeWindowSummary": false }),
+        );
+        assert_eq!(unscoped["ok"], json!(true), "{unscoped:?}");
+        let unscoped_id = unscoped["data"]["sessionId"].as_str().unwrap();
+        let missing_hint = runtime.run_tool(
+            "target.resolve",
+            &json!({
+                "kind": "point", "sessionId": unscoped_id,
+                "bounds": { "left": 1, "top": 2, "width": 1, "height": 1 }
+            }),
+        );
+        assert_eq!(missing_hint["ok"], json!(false), "{missing_hint:?}");
+        assert_eq!(missing_hint["error"]["code"], json!("validation_failed"));
+        assert_eq!(missing_hint["evidence"]["inputPath"], json!("$.sessionId"));
+        assert_eq!(missing_hint["evidence"]["targetStored"], json!(false));
+
+        let expired = runtime.run_tool(
+            "observe.start",
+            &json!({
+                "windowHandleHash": "controlled-window",
+                "includeWindowSummary": false
+            }),
+        );
+        assert_eq!(expired["ok"], json!(true), "{expired:?}");
+        let expired_id = expired["data"]["sessionId"].as_str().unwrap().to_string();
+        runtime.state.write().unwrap().sessions.get_mut(&expired_id).unwrap().expires_at =
+            crate::result::now_ms().saturating_sub(1);
+        let stale = runtime.run_tool(
+            "target.resolve",
+            &json!({
+                "kind": "point", "sessionId": expired_id,
+                "bounds": { "left": 1, "top": 2, "width": 1, "height": 1 }
+            }),
+        );
+        assert_eq!(stale["ok"], json!(false), "{stale:?}");
+        assert_eq!(stale["error"]["code"], json!("target_not_found"));
+        assert_eq!(stale["evidence"]["degradedReason"], json!("observation_session_unavailable"));
+        assert_eq!(stale["evidence"]["targetStored"], json!(false));
     }
 
     #[test]

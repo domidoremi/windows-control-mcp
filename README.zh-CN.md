@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.10.339](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.11.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -10,7 +10,10 @@ Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows �
 
 - 原生执行需要 Windows 10 或 11；虚拟桌面归属管理使用 Windows 11 API。
 - `maa.run` 默认只检查流水线。请求原生执行会返回 `provider_unavailable`，模拟执行会标记 `simulated=true`。检查和模拟都不会派发动作（`pipelineExecuted=false`）。
+- 响应丢失时，使用原计划和原 `idempotencyKey` 再次调用 `automation.step` 或 `workflow.run`，设置 `replayOnly: true` 并省略 `dryRun`。此时只查缓存，不执行步骤。重启或缓存淘汰后，`idempotency_receipt_unavailable` 不代表计划从未执行。
+- 工作流失败后，如已启用 audit.query，可用原 idempotencyKey、action=workflow.run、includeSummary=true 和 evidenceLevel=standard 查询失败步骤序号（failedStepIndex，从 0 开始）、工具名（failedStep）和副作用标记（sideEffectObserved）。记录缺失或标记为 false 均不能证明重试安全。
 - `exec.run` 仅在未超时且退出码为 0 时成功。非零退出（`process_failed`）或超时（`timeout`）会中止工作流。进程启动后，即使工作流在后续步骤失败，同一运行时仍会在缓存期内阻止同一 `idempotencyKey` 重跑。重启或缓存淘汰后此保护失效；重试前须检查已产生的影响。
+- 已应用的窗口刷新、原生事件队列读取和帧采样都计入工作流副作用。仅查看缓存事件不会在工作流失败时消耗幂等键。
 - `workflow.run` 在前序步骤已产生副作用或出现无法确认是否派发的尝试后，会记录有界拒绝回执。该回执仍在缓存时不会重放同一 `idempotencyKey`；开始恢复前须检查 `evidence.priorFailure` 并使用新的键。
 - 遮挡窗口捕获、语义操作和兼容后台消息均须按应用、版本和动作验证。不支持的语义操作会在分发前停止，不会回退到窗口消息或系统输入。
 - 不保证任意应用兼容，也不保证窗口仍最小化时具备前台等价交互。
@@ -79,9 +82,12 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 ## 运行时控制
 
 - 未提供 requestKey 时，observe.start 回执丢失后不要自动重试：每次成功调用都会新建会话，达到容量上限时可能淘汰其他会话。提供 requestKey 后，只能使用相同 key 和等价参数重试；key 在当前运行时内有效，并在会话或已跟踪的原生清理租约仍存在时保持绑定。若清理未确认且没有可用重试租约，key 将保持绑定至原 TTL 到期；运行时重启后不保留。tools/list 将 observe.start、observe.snapshot、observe.events 和 observe.stop 标记为 destructiveHint=true，涵盖会话及其有界缓冲区的变更，包括取走原生信号。
+- observe.events 的 missedEvents 表示从请求游标（默认 0）起已被淘汰的事件数，droppedEvents 表示会话缓冲区累计淘汰数。missedEvents 大于 0 时，先刷新快照再依赖增量变化，使用 nextCursor 续读。
+- 原生事件读取失败时，使用原游标和 cachedOnly=true、refresh=false 重试 observe.events。该模式只读已缓存事件，不取走待处理的原生信号。使用 standard 证据级别读取原始事件，读完该页后再推进游标。
 - WINDOWS_CONTROL_MCP_PROFILE 默认 manual；capabilities.list 传入 includeHidden=true 可查看其他开关。
 - 浏览器 DOM 目标使用 WINDOWS_CONTROL_MCP_DOM_CDP_URL。系统输入需要明确授权的 intrusive 路径，失败后不会重放。
 - dom.find 和 DOM 类型的 target.resolve 在定位时同时检查全部非空页面条件。pageId 精确匹配，pageUrl 和 pageTitle 区分大小写、按子串匹配。直连页面 WebSocket 只检查当前连接的页面，不切换标签页。条件不符返回 dom_page_not_found；无法通过 Target.getTargetInfo 确认页面时返回 dom_page_info_unavailable，可改用本机 HTTP 端点的 /json/list。两者均不查询元素。直连时若未指定页面条件，返回的 direct 是占位符，不是可用于筛选的页面 ID。
+- target.resolve 和 automation.step.resolve 可选用来自有效 observe.start 会话的 sessionId。会话必须带有明确的 windowHandleHash 提示；非 DOM 解析使用该提示，在路由或存储前拒绝冲突的显式哈希，且不会读取事件或延长会话 TTL。DOM 目标不支持 sessionId。会话缺失或过期返回 target_not_found；会话没有窗口提示返回 validation_failed。
 - DOM 的 targetId 只在当前运行实例中有效。页面端点、页面 ID、选择器、文本和角色分别参与定位，CSS 和文本中的冒号不会混淆字段。DOM 脚本操作会重新查找当前匹配项，不绑定固定节点。重启或页面跳转后请重新定位。
 - 选择 UIA 容器内的选项时，action.select 的 value 或 isolation.session select 的 text 必须是非空白的完整名称。若多个可选项同名，返回 ambiguous_target；搜索未完成也不会执行选择。可直接定位要选的列表项，此时不再按名称搜索。若容器已展开，请先核对当前状态。
 - 对 DOM 目标，action.setValue 只写入可编辑的原生输入框和文本区。单选下拉框使用 action.select。禁用控件也会拒绝 action.click。上述拦截返回 unsupported_target 和 dispatched=false，domActionBlockedReason 标明 disabled、read_only 或 unsupported_control。

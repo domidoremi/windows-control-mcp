@@ -778,7 +778,7 @@ fn find_template_in_frame_with_budget(
     let mut best_floor = clamp_min_score;
 
     work.phase = TemplateSearchPhase::Refinement;
-    for (cx, cy, _) in top_candidates {
+    for (index, &(cx, cy, _)) in top_candidates.iter().enumerate() {
         let x0 = cx.saturating_sub(search_step).max(rx);
         let y0 = cy.saturating_sub(search_step).max(ry);
         let x1 = cx.saturating_add(search_step).min(max_x);
@@ -786,6 +786,13 @@ fn find_template_in_frame_with_budget(
 
         for fy in y0..=y1 {
             for fx in x0..=x1 {
+                // Earlier refinement squares used the same samples and a no-higher floor.
+                // Keep the final row-major pass intact for deterministic score ties.
+                if top_candidates[..index].iter().any(|&(x, y, _)| {
+                    x.abs_diff(fx) <= search_step && y.abs_diff(fy) <= search_step
+                }) {
+                    continue;
+                }
                 let max_err = ((1.0 - best_floor) * exact_max_possible as f64).ceil() as u64;
                 if let Some(score) = work.evaluate(fx, fy, &exact_samples, max_err)?
                     && score >= best_floor
@@ -2204,6 +2211,24 @@ mod tests {
         assert_eq!(search.sample_comparisons, 2);
         assert_eq!(search.evidence()["completed"], json!(true));
         assert_eq!(search.evidence()["budgetExceeded"], json!(false));
+    }
+
+    #[test]
+    fn template_matching_counts_overlapping_refinement_origins_once() {
+        let frame = [250, 250, 250, 255].repeat(14 * 12);
+        let template = [255u8; 12 * 12 * 4];
+        // Two coarse origins, three distinct refinement origins and three exact checks.
+        let budget = (2 + 3 + 3) * 12 * 12;
+        let search = find_template_in_frame_with_budget(
+            &frame, 14, 12, &template, 12, 12, 0.9, None, budget,
+        ).unwrap();
+        assert_eq!(search.sample_comparisons, budget);
+        assert_eq!(search.matched.unwrap().left, 2);
+        let error = find_template_in_frame_with_budget(
+            &frame, 14, 12, &template, 12, 12, 0.9, None, budget - 1,
+        ).unwrap_err();
+        assert_eq!(error.phase, TemplateSearchPhase::Exact);
+        assert_eq!(error.sample_comparisons, budget - 1);
     }
 
     #[test]

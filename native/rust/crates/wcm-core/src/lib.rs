@@ -98,6 +98,17 @@ mod tests {
             isolation.input_schema["properties"]["minimizedStrategy"]["default"],
             json!("report_only"),
         );
+        let target_resolve = catalog.iter().find(|tool| tool.name == "target.resolve").unwrap();
+        assert_eq!(target_resolve.input_schema["properties"]["sessionId"]["type"], json!("string"));
+        assert!(target_resolve.input_schema["properties"]["sessionId"]["description"]
+            .as_str().unwrap().contains("explicit windowHandleHash"));
+        let automation = catalog.iter().find(|tool| tool.name == "automation.step").unwrap();
+        assert_eq!(
+            automation.input_schema["properties"]["resolve"]["properties"]["sessionId"]["minLength"],
+            json!(1),
+        );
+        assert!(automation.input_schema["properties"]["resolve"]["properties"]["sessionId"]["description"]
+            .as_str().unwrap().contains("non-DOM resolution scope"));
 
         let manual = RuntimeEnv::new();
         assert_eq!(list_visible_tool_definitions(&manual).len(), 19);
@@ -470,7 +481,7 @@ mod tests {
                 "acknowledgeIntrusive": true
             }),
         );
-        assert_eq!(adm.get("ok"), Some(&json!(true)));
+        assert_eq!(adm.get("ok"), Some(&json!(true)), "admin result: {adm:?}");
         assert_eq!(adm["data"]["elevated"], json!(false));
 
     }

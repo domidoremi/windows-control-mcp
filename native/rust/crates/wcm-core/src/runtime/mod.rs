@@ -6,7 +6,7 @@ mod target_tools;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock, Weak};
 
 use serde_json::{Value, json};
 
@@ -104,24 +104,29 @@ pub struct CompletedIdempotencyRecord {
 }
 
 enum CachedPlan {
-    Completed(CompletedIdempotencyRecord),
+    Completed {
+        record: CompletedIdempotencyRecord,
+        // A receipt must not keep evicted UIA or DOM payloads alive.
+        target: Option<Weak<JsonObject>>,
+    },
     FailedAfterExec { plan_id: String, prior_failure: JsonObject },
+    FailedStep { plan_id: String, prior_failure: JsonObject },
     FailedWorkflow { plan_id: String, prior_failure: JsonObject },
 }
 
 impl CachedPlan {
     fn plan_id(&self) -> &str {
         match self {
-            Self::Completed(record) => &record.plan_id,
+            Self::Completed { record, .. } => &record.plan_id,
             Self::FailedAfterExec { plan_id, .. } => plan_id,
-            Self::FailedWorkflow { plan_id, .. } => plan_id,
+            Self::FailedWorkflow { plan_id, .. } | Self::FailedStep { plan_id, .. } => plan_id,
         }
     }
 }
 
 #[derive(Default)]
 struct RuntimeState {
-    targets: HashMap<String, JsonObject>,
+    targets: HashMap<String, Arc<JsonObject>>,
     target_order: VecDeque<String>,
     sessions: HashMap<String, ObservationSession>,
     pending_native_cleanup: HashMap<String, PendingNativeCleanup>,
@@ -442,7 +447,7 @@ impl Runtime {
 
     pub fn get_target(&self, target_id: &str) -> Option<JsonObject> {
         let guard = self.state.read().ok()?;
-        guard.targets.get(target_id).cloned()
+        guard.targets.get(target_id).map(|target| target.as_ref().clone())
     }
 
     pub fn set_target(&self, target_id: impl Into<String>, target: JsonObject) {
@@ -454,7 +459,7 @@ impl Runtime {
                 guard.target_order.remove(pos);
             }
             guard.target_order.push_back(target_id.clone());
-            guard.targets.insert(target_id, target);
+            guard.targets.insert(target_id, Arc::new(target));
             while guard.targets.len() > MAX_TARGETS {
                 let Some(oldest) = guard.target_order.pop_front() else {
                     break;
@@ -482,8 +487,9 @@ impl Runtime {
     ) -> Option<CompletedIdempotencyRecord> {
         let guard = self.state.read().ok()?;
         match guard.cached_plans.get(replay_key)? {
-            CachedPlan::Completed(record) => Some(record.clone()),
-            CachedPlan::FailedAfterExec { .. } | CachedPlan::FailedWorkflow { .. } => None,
+            CachedPlan::Completed { record, .. } => Some(record.clone()),
+            CachedPlan::FailedAfterExec { .. } | CachedPlan::FailedWorkflow { .. }
+            | CachedPlan::FailedStep { .. } => None,
         }
     }
 
@@ -492,7 +498,7 @@ impl Runtime {
         replay_key: impl Into<String>,
         record: CompletedIdempotencyRecord,
     ) {
-        self.remember_plan(replay_key.into(), CachedPlan::Completed(record));
+        self.remember_plan(replay_key.into(), CachedPlan::Completed { record, target: None });
     }
 
     fn remember_plan(&self, replay_key: String, record: CachedPlan) {
@@ -886,6 +892,10 @@ impl Runtime {
             isolation_tools::replay_warning(&ev)
         } else if ev.get("dispatched") == Some(&Value::Bool(false)) {
             None
+        } else if matches!(tool.name, "window.focus" | "window.restore")
+            && ev.get("dispatched") == Some(&Value::Bool(true))
+        {
+            Some("Do not repeat the window action. Use window.list to inspect the target and foreground state first.")
         } else {
             match ev.get("route").and_then(Value::as_str) {
                 Some("windows-virtual-desktop") if ev.contains_key("desktopId") =>
@@ -1636,6 +1646,9 @@ mod tests {
     fn input_receipts_keep_progress_and_do_not_recommend_repeating_effects() {
         let rt = Runtime::new(RuntimeEnv::new());
         for (name, route, dispatched, recoverable) in [
+            ("window.focus", "rust-win32", json!(true), false),
+            ("window.restore", "rust-win32", json!(true), false),
+            ("window.restore", "rust-win32", json!(false), true),
             ("input.key", "win32-intrusive-sendinput", Value::Null, false),
             ("input.type", "win32-intrusive-sendinput", json!(false), true),
             ("pointer.click", "win32-intrusive-sendinput", json!(true), false),

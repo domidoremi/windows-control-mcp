@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.10.339](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.11.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -10,7 +10,10 @@ Windows Control MCP is a local stdio MCP server for inspecting Windows applicati
 
 - Native execution requires Windows 10 or 11; virtual desktop placement uses Windows 11 APIs.
 - `maa.run` scans pipelines by default. Native pipeline execution returns `provider_unavailable`; mock execution reports `simulated=true`. Neither a scan nor a simulation dispatches actions (`pipelineExecuted=false`).
+- If a response is lost, resend the same `automation.step` or `workflow.run` plan and `idempotencyKey` with `replayOnly: true` (omit `dryRun`). This checks the cache without executing steps. After restart or eviction, `idempotency_receipt_unavailable` does not mean the plan never ran.
+- For a failed workflow, use audit.query (if enabled) with the same idempotencyKey, action=workflow.run, includeSummary=true and evidenceLevel=standard. Check failedStepIndex (zero-based), failedStep and sideEffectObserved. Missing records or a false flag do not establish that retrying is safe.
 - `exec.run` succeeds only on exit code 0 without a timeout. Nonzero exit (`process_failed`) and timeout (`timeout`) stop the workflow. Once a process starts, a failure in that or any later step blocks reruns with the same `idempotencyKey` while cached in this runtime. Restart or eviction removes this protection. Check prior effects before retrying.
+- Applied window refreshes, native event drains and frame observations count as workflow side effects. Reading cached events alone does not consume the key on failure.
 - `workflow.run` records a bounded refusal after a prior step has produced a side effect or an indeterminate dispatch attempt. The same `idempotencyKey` is not replayed while that record remains cached; inspect `evidence.priorFailure` before starting recovery with a new key.
 - Covered-window capture, semantic actions and compatible background messages require validation for each application, version and action. Unsupported semantic actions stop before dispatch and do not fall back to window messages or system input.
 - Arbitrary applications and foreground-equivalent interaction while a window remains minimized are not guaranteed.
@@ -79,10 +82,13 @@ The active window or a screen region is never substituted for a requested target
 ## Runtime controls
 
 - Without requestKey, do not automatically retry observe.start after a lost reply: each successful call creates a separate session and can evict another at capacity. When requestKey is supplied, retry only with the same key and equivalent parameters; the key is scoped to this runtime and remains bound while its session or tracked native cleanup exists. If cleanup is unconfirmed and no retry lease is available, it remains bound until the original TTL expires. It does not survive restart. In tools/list, destructiveHint=true for observe.start, observe.snapshot, observe.events and observe.stop covers changes to sessions and their bounded buffers, including draining native signals.
+- observe.events reports missedEvents relative to the requested cursor (default 0), while droppedEvents counts all events evicted from the session buffer. If missedEvents is positive, refresh the snapshot before relying on incremental changes. Resume with nextCursor.
+- If a native drain fails, retry observe.events with the original cursor, cachedOnly=true and refresh=false. This reads retained events without draining pending signals. Use standard evidence for raw events and advance only after reading the page.
 - WINDOWS_CONTROL_MCP_PROFILE defaults to manual; capabilities.list with includeHidden=true shows additional gates.
 - Set WINDOWS_CONTROL_MCP_DOM_CDP_URL for browser DOM targets. System input requires explicit authorization for the intrusive route and is never replayed after failure.
 - Treat a DOM targetId as an opaque, runtime-local locator. The page endpoint, page ID, selector, text and role are separate fields, including colons in CSS or labels. DOM script actions look up the current match, not a fixed node. Resolve again after a restart or navigation.
 - At resolution, dom.find and DOM target.resolve require all non-empty page filters to match. pageId is exact; pageUrl and pageTitle are case-sensitive substrings. A direct page WebSocket checks only the attached page and never switches tabs. A mismatch returns dom_page_not_found. If Target.getTargetInfo cannot confirm the page, dom_page_info_unavailable indicates that a loopback HTTP endpoint with /json/list may be needed. Neither failure runs the element query. Without filters, the direct connection's placeholder ID (direct) is not a CDP page ID for filtering.
+- target.resolve and automation.step.resolve accept an optional sessionId from a live observe.start session. The session must carry an explicit windowHandleHash hint; non-DOM resolution uses it, rejects a conflicting supplied hash before routing or storage, and does not consume events or extend the session TTL. DOM targets reject sessionId. A missing or expired session returns target_not_found, while a session without the window hint returns validation_failed.
 - For UIA containers, action.select (value) and isolation.session select (text) require a non-blank, exact name. Two selectable descendants with that name return ambiguous_target. An incomplete search also blocks selection. Resolve the item directly to disambiguate. Direct mode selects that item without searching by name. If the container already expanded, inspect it before proceeding.
 - For DOM targets, action.setValue writes only to editable native inputs and textareas. Use action.select for a single-select. Disabled controls also reject action.click. These control restrictions return unsupported_target and dispatched=false. Check domActionBlockedReason for disabled, read_only or unsupported_control.
 - For a native input, supply the exact string the browser can retain (e.g. 1234 instead of 1,234 for a number). If the browser would clear or normalize it, action.setValue returns validation_failed, domActionBlockedReason=value_would_change and dispatched=false without changing the field or firing input/change events. This check does not run application validation or verify saving.
