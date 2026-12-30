@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.12.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.13.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -79,6 +79,24 @@ For action.interact with executionMode=background and verifyVisualChange=true, a
 The opt-in Character Map smoke test waits up to 5 s for 500 ms of quiet before launch. It checks foreground, physical cursor and last-input samples during startup, operations and cleanup. A changed or incomplete sample can fail the test even when the checkbox and layout match. The app may take focus. Samples cannot prove continuous preservation or identify the cause of a change; results apply only to the selected scenario.
 
 The active window or a screen region is never substituted for a requested target. Dispatch, observed changes and verified outcomes are separate evidence; read application state back after an action, because a visual change alone is not proof of success. Tool arguments, provider gates and failure behavior are defined in the catalog at native/rust/crates/wcm-core/src/catalog.rs. Window titles, screenshots and recognized text may contain private data.
+
+## Check a window after an action
+
+Set `verify.expected` on `automation.step` to wait for a visible top-level window to match (`window_present`) or for no matching window to remain (`window_absent`). Supply at least one of `titleContains`, `className`, `processName`, `processId`, `windowHandleHash` inside `query`. All supplied fields must match.
+
+```json
+{
+  "verify": {
+    "expected": {
+      "condition": "window_present",
+      "query": { "titleContains": "Save As", "className": "#32770" },
+      "timeoutMs": 3000
+    }
+  }
+}
+```
+
+The wait uses one of the four steps, after the action and optional preview, before an optional screenshot. A timeout stops the screenshot. Check `evidence.conditionResult` and `actionResult` separately. `conditionVerified: true` confirms what was observed, not which action caused it. Replay returns the historical result. If the action may have run, retry only `observe.waitFor` with the same condition arguments.
 
 ## Runtime controls
 

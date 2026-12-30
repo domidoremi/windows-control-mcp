@@ -2231,6 +2231,106 @@ mod tests {
         );
     }
 
+    fn stdio_point_preview(server: &Server<'_>, mut args: Value) -> Value {
+        args["resolve"] = json!({"kind":"point", "bounds":{"left":1,"top":1,"width":0,"height":0}});
+        args["action"] = json!({"type":"preview"});
+        let request = json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"automation.step", "arguments":args},
+        });
+        let mut output = Vec::new();
+        server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+        let mut reply: Value = serde_json::from_slice(&output).unwrap();
+        let content = reply["result"]["structuredContent"].take();
+        assert_eq!(reply["result"]["isError"], !content["ok"].as_bool().unwrap());
+        content
+    }
+
+    #[test]
+    fn stdio_automation_window_condition_plans_and_rejects_invalid_selectors_before_resolution() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        let mut args = json!({"dryRun":true, "evidenceLevel":"standard", "verify":{"expected":{}}});
+        let empty = stdio_point_preview(&server, args.clone());
+        assert_eq!(empty["data"]["plannedTools"], json!(["target.resolve", "target.preview"]));
+        args["verify"]["expected"] = json!({
+            "condition":"window_present", "query":{"processId":42, "titleContains":"test"}
+        });
+        let plan = stdio_point_preview(&server, args);
+        assert_eq!(plan["ok"], true, "{plan}");
+        assert_eq!(plan["data"]["plannedTools"], json!(["target.resolve", "target.preview", "observe.waitFor"]));
+        assert_eq!(plan["evidence"]["stepsRun"], 0);
+        assert!(plan["evidence"].get("conditionResult").is_none());
+
+        for (expected, path) in [
+            (json!(true), "$.verify.expected"),
+            (json!({"condition":"window_present", "query":{}}), "$.verify.expected.query"),
+            (json!({"condition":"window_absent", "query":{"processId":0}}), "$.verify.expected.query.processId"),
+            (json!({"condition":"window_present", "query":{"titleContains":"  "}}), "$.verify.expected.query.titleContains"),
+        ] {
+            let result = stdio_point_preview(&server, json!({"verify":{"expected":expected}}));
+            assert_eq!(result["error"]["code"], "validation_failed", "{expected}");
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["inputPath"], path, "{expected}");
+            assert_eq!(evidence["stepsRun"], 0);
+            assert_eq!(evidence["dispatched"], false);
+            assert_eq!(evidence["verified"], false);
+            assert!(evidence.get("resolveResult").is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stdio_automation_window_condition_separates_observation_from_action_and_replay() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        // A non-hash cannot identify a live window. No test window, focus change or input is needed.
+        let mut args = json!({
+            "evidenceLevel":"standard", "idempotencyKey":"preview-absence",
+            "verify":{"expected":{
+                "condition":"window_absent", "query":{"windowHandleHash":"not-a-window-hash"},
+                "timeoutMs":3000, "intervalMs":50
+            }}
+        });
+        let fresh = stdio_point_preview(&server, args.clone());
+        assert_eq!(fresh["ok"], true, "{}", fresh["error"]);
+        assert_eq!(fresh["data"]["condition"], "window_absent");
+        assert_eq!(fresh["data"]["conditionVerified"], true);
+
+        let mut lookup = args.clone();
+        lookup["replayOnly"] = json!(true);
+        let replay = stdio_point_preview(&server, lookup);
+        assert_eq!(replay["data"]["replayed"], true);
+        assert_eq!(replay["data"]["condition"], "window_absent");
+        assert_eq!(replay["data"]["conditionVerified"], true);
+        assert_eq!(replay["data"]["stepsRun"], 3);
+        assert_eq!(replay["evidence"]["stepsRun"], 0);
+        assert_eq!(replay["evidence"]["verified"], false);
+        assert!(replay["evidence"].get("conditionResult").is_none());
+        assert_ne!(replay["evidence"]["conditionVerified"], true);
+
+        args["evidenceLevel"] = json!("summary");
+        args["idempotencyKey"] = json!("preview-presence");
+        args["verify"]["expected"]["condition"] = json!("window_present");
+        args["verify"]["expected"]["timeoutMs"] = json!(100);
+        let timeout = stdio_point_preview(&server, args);
+        assert_eq!(timeout["error"]["code"], "timeout");
+        assert_eq!(timeout["evidence"]["failedStep"], "observe.waitFor");
+        assert_eq!(timeout["evidence"]["conditionResult"]["error"]["code"], "timeout");
+        for (result, condition, matched) in [(&fresh, "window_absent", true), (&timeout, "window_present", false)] {
+            let ev = &result["evidence"];
+            assert_eq!(ev["stepsRun"], 3);
+            assert_eq!(ev["actionResult"]["evidence"]["dispatched"], false);
+            assert_eq!(ev["conditionVerified"], matched);
+            assert_eq!(ev["verified"], false);
+            let wait = &ev["conditionResult"];
+            assert_eq!(wait["ok"], matched);
+            assert_eq!(wait["evidence"]["condition"], condition);
+            assert_eq!(wait["evidence"]["conditionVerified"], matched);
+            assert_eq!(wait["evidence"]["verified"], false);
+        }
+    }
+
     #[test]
     fn stdio_invalid_idempotency_keys_never_start_a_plan() {
         let audit_dir = WorkflowAuditDir::new();

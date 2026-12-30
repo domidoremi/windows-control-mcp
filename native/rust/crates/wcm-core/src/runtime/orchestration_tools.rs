@@ -865,6 +865,7 @@ impl Runtime {
                     Some(&action_res),
                     Some(&res),
                     None,
+                    None,
                 );
                 ev.insert("failedStep".to_string(), json!("target.preview"));
                 return failure(
@@ -878,6 +879,30 @@ impl Runtime {
                 );
             }
             preview_res = Some(res);
+        }
+
+        // Wait before capturing: a rejected condition must not create a verification file.
+        let mut condition_res = None;
+        if let Some(expected) = &plan.expected_window {
+            let res = self.run_tool("observe.waitFor", expected);
+            if res.get("ok") != Some(&Value::Bool(true)) {
+                let error = res.get("error");
+                let recoverable = action_not_dispatched
+                    && error.and_then(|e| e.get("recoverable")) == Some(&Value::Bool(true));
+                let code = error.and_then(|e| e.get("code")).and_then(Value::as_str)
+                    .unwrap_or("internal_error");
+                let mut ev = automation_step_stage_evidence_with_verify(
+                    &plan.current_plan_id, &resolve_res, Some(&action_res),
+                    preview_res.as_ref(), Some(&res), None,
+                );
+                ev.insert("failedStep".into(), json!("observe.waitFor"));
+                return failure(
+                    tool, started_at, code, "automation.step window condition was not confirmed.",
+                    "Do not repeat the action. Inspect conditionResult and retry only observe.waitFor if needed.",
+                    ev, recoverable,
+                );
+            }
+            condition_res = Some(res);
         }
 
         let mut screenshot_res: Option<JsonObject> = None;
@@ -901,6 +926,7 @@ impl Runtime {
                     &resolve_res,
                     Some(&action_res),
                     preview_res.as_ref(),
+                    condition_res.as_ref(),
                     Some(&res),
                 );
                 ev.insert("failedStep".to_string(), json!("screenshot.capture"));
@@ -930,8 +956,13 @@ impl Runtime {
             &resolve_res,
             Some(&action_res),
             preview_res.as_ref(),
+            condition_res.as_ref(),
             screenshot_res.as_ref(),
         );
+        if let Some(expected) = &plan.expected_window {
+            data.insert("condition".into(), expected["condition"].clone());
+            data.insert("conditionVerified".into(), ev["conditionVerified"].clone());
+        }
         data.insert("stepsRun".to_string(), ev["stepsRun"].clone());
         success(tool, started_at, data, ev)
     }
@@ -1517,7 +1548,7 @@ fn automation_step_stage_evidence(
     resolve_result: &JsonObject,
     action_result: Option<&JsonObject>,
 ) -> JsonObject {
-    automation_step_stage_evidence_with_verify(plan_id, resolve_result, action_result, None, None)
+    automation_step_stage_evidence_with_verify(plan_id, resolve_result, action_result, None, None, None)
 }
 
 fn automation_step_stage_evidence_with_verify(
@@ -1525,13 +1556,15 @@ fn automation_step_stage_evidence_with_verify(
     resolve_result: &JsonObject,
     action_result: Option<&JsonObject>,
     preview_result: Option<&JsonObject>,
+    condition_result: Option<&JsonObject>,
     screenshot_result: Option<&JsonObject>,
 ) -> JsonObject {
     let mut evidence = JsonObject::new();
     evidence.insert("planId".to_string(), json!(plan_id));
     evidence.insert("nativeRuntime".to_string(), json!("rust"));
     // Keep stage endpoints separate; later action safety must not replace resolve observations.
-    let steps_run = 1 + [action_result, preview_result, screenshot_result].into_iter().flatten().count();
+    let steps_run = 1 + [action_result, preview_result, condition_result, screenshot_result]
+        .into_iter().flatten().count();
     evidence.insert("stepsRun".to_string(), json!(steps_run));
     evidence.insert("resolveResult".to_string(), Value::Object(resolve_result.clone()));
     evidence.insert("actionAttempted".to_string(), json!(action_result.is_some()));
@@ -1543,6 +1576,13 @@ fn automation_step_stage_evidence_with_verify(
     }
     if let Some(preview) = preview_result {
         evidence.insert("previewResult".to_string(), Value::Object(preview.clone()));
+    }
+    if let Some(condition) = condition_result {
+        let confirmed = condition.get("ok") == Some(&Value::Bool(true))
+            && condition["evidence"]["conditionVerified"] == true;
+        evidence.insert("conditionVerified".into(), json!(confirmed));
+        evidence.insert("verified".into(), json!(false));
+        evidence.insert("conditionResult".into(), Value::Object(condition.clone()));
     }
     if let Some(screenshot) = screenshot_result {
         evidence.insert(
@@ -3367,7 +3407,7 @@ mod tests {
             assert_eq!(res["evidence"]["stepsRun"], json!(0));
         }
 
-        // automation.step rejects unimplemented verify.expected before resolving.
+        // Unsupported selectors must still be rejected before resolving.
         let bad_verify = runtime.run_tool(
             "automation.step",
             &json!({
@@ -3444,6 +3484,7 @@ mod tests {
             ev["resolveResult"].as_object().unwrap(),
             ev["actionResult"].as_object(),
             Some(&preview_stage),
+            None,
             Some(&screenshot_stage),
         );
         for field in [
