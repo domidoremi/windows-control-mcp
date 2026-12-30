@@ -1871,7 +1871,7 @@ impl Runtime {
         {
             return self.wait_validation_failure(
                 tool, started_at, &issue.path, "uia_query_selector_invalid",
-                "Use non-blank UIA selectors. For substring matches use name, not nameContains.",
+                "Use non-blank UIA selectors. Specify name for a substring or nameExact for the full name, never both.",
             );
         }
         let mut pacer = match self.wait_pacer(tool, started_at, args, condition, &mut query, interval_ms) {

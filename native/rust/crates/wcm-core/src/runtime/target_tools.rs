@@ -170,7 +170,7 @@ impl Runtime {
         {
             return self.target_resolve_validation_failure(
                 tool, started_at, kind, &issue.path, "uia_query_selector_invalid",
-                "Use non-blank UIA selectors. For substring matches use name, not nameContains.",
+                "Use non-blank UIA selectors. Specify name for a substring or nameExact for the full name, never both.",
             );
         }
         if let Some(session_id) = session_id {
@@ -313,12 +313,20 @@ impl Runtime {
                         }
                         self.finish_dynamic_resolution(tool, started_at, guard, data, ev)
                     }
-                    Err(err) => self.windows_provider_failure(
-                        tool,
-                        started_at,
-                        &err,
-                        "Verify the UIA selector or target windowHandleHash and retry.",
-                    ),
+                    Err(err) => {
+                        let next = if err.code == "timeout" && err.payload.get("uiaSearchTiming")
+                            .and_then(|timing| timing.get("budgetExpiredBeforeTraversal")) == Some(&Value::Bool(true))
+                        {
+                            if timeout_ms < 5000 {
+                                "No controls were searched. Check window responsiveness and uiaSearchTiming, then retry target.resolve with a larger timeoutMs (up to 5000)."
+                            } else {
+                                "No controls were searched. Check window responsiveness and uiaSearchTiming. timeoutMs is already at its maximum (5000)."
+                            }
+                        } else {
+                            "Verify the UIA selector or target windowHandleHash and retry."
+                        };
+                        self.windows_provider_failure(tool, started_at, &err, next)
+                    }
                 }
             }
             "dom" => {
@@ -2838,7 +2846,7 @@ mod tests {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let tool = crate::catalog::tool_by_name("target.resolve").unwrap();
         for (key, value) in [
-            ("nameContains", "Save"), ("automationID", "42"), ("name", "  "),
+            ("nameContains", "Save"), ("automationID", "42"), ("name", "  "), ("nameExact", "　"),
             ("automationId", ""), ("controlType", "　"), ("className", " "), ("runtimeIdHash", " "),
         ] {
             let args = json!({"kind":"uia", "windowHandleHash":"fixture", "query":{(key):value}});
@@ -2853,7 +2861,7 @@ mod tests {
             assert_eq!(preview["evidence"]["inputPath"], format!("$.resolve.query.{key}"));
         }
         assert!(runtime.state.read().unwrap().targets.is_empty());
-        for mut query in [json!({}), json!({"name":"Save", "automationId":"42", "controlType":"Button",
+        for mut query in [json!({}), json!({"nameExact":" Save "}), json!({"name":"Save", "automationId":"42", "controlType":"Button",
             "className":"Button", "runtimeIdHash":"item", "index":0.0})] {
             let args = json!({"kind":"uia", "windowHandleHash":"fixture", "query":query});
             query["windowHandleHash"] = json!("fixture");
@@ -2930,6 +2938,30 @@ mod tests {
             assert_eq!(result["evidence"]["targetStored"], false);
             assert_eq!(result["evidence"]["timeoutScope"], "uia_search");
             assert!(runtime.state.read().unwrap().targets.is_empty());
+        }
+    }
+
+    #[test]
+    fn target_resolve_timeout_distinguishes_expired_setup_from_a_selector_miss() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("target.resolve").unwrap();
+        for (budget, setup, expected) in [
+            (1000, true, "larger timeoutMs"), (5000, true, "already at its maximum"),
+            (1000, false, "Verify the UIA selector"),
+        ] {
+            let args = json!({"kind":"uia", "timeoutMs":budget, "query":{"nameExact":"Save"}});
+            let code = if setup { "timeout" } else { "target_not_found" };
+            let result = runtime.target_resolve_with_uia_provider(
+                &tool, crate::result::now_ms(), args.as_object().unwrap(), |_, _| {
+                    Err(ProviderError::new(code, "UIA search failed.", json!({
+                        "uiaSearchTiming":{"budgetExpiredBeforeTraversal":setup, "budgetMs":budget},
+                        "dispatched":false,
+                    }).as_object().unwrap().clone()))
+                },
+            );
+            assert_eq!(result["error"]["code"], code);
+            assert!(result["error"]["nextAction"].as_str().unwrap().contains(expected));
+            assert_eq!(result["evidence"]["uiaSearchTiming"]["budgetMs"], budget);
         }
     }
 

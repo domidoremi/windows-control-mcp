@@ -155,13 +155,15 @@ pub(crate) static UIA_QUERY_SCHEMA: LazyLock<JsonObject> = LazyLock::new(|| {
     let mut schema = object_schema(json!({
         "windowHandleHash": selector,
         "name": selector,
+        "nameExact": selector,
         "automationId": selector,
         "controlType": selector,
         "className": selector,
         "runtimeIdHash": selector,
         "index": {"description":"Zero-based non-negative integer match index, default 0."}
     }), &[]);
-    schema.insert("description".into(), json!("All supplied UIA selectors must match. Name is a substring; automationId, controlType, className and runtimeIdHash are exact. Comparisons ignore ASCII case. Use name, not nameContains. A window scope alone can match the window itself."));
+    schema.insert("not".into(), json!({"required":["nameExact", "name"]}));
+    schema.insert("description".into(), json!("All supplied UIA selectors must match. Use name for a substring or nameExact for the full name including case and surrounding spaces, never both. Other comparisons ignore ASCII case; automationId, controlType, className and runtimeIdHash are exact. A window scope alone can match the window itself."));
     schema
 });
 

@@ -229,6 +229,7 @@ mod imp {
         el: &IUIAutomationElement,
         window_handle_hash: Option<&str>,
         root_scope: &str,
+        query: &UiaQuery<'_>,
     ) -> Result<JsonObject, ProviderError> {
         let name = unsafe { el.CurrentName() }
             .map(|b| b.to_string())
@@ -249,15 +250,10 @@ mod imp {
         let patterns = supported_patterns(el);
 
         let mut target = JsonObject::new();
-        target.insert(
-            "targetId".to_string(),
-            json!(format!("uia:{runtime_id_hash}")),
-        );
-        target.insert("name".to_string(), json!(name));
+        query.bind_identity(&mut target, &runtime_id_hash, &name)?;
         target.insert("automationId".to_string(), json!(automation_id));
         target.insert("controlType".to_string(), json!(ctrl_type));
         target.insert("className".to_string(), json!(class_name));
-        target.insert("runtimeIdHash".to_string(), json!(runtime_id_hash));
         target.insert(
             "windowHandleHash".to_string(),
             match window_handle_hash {
@@ -348,10 +344,23 @@ mod imp {
                     }
                     return Ok(None);
                 }
-                Ok(Some(trimmed))
+                Ok(Some(if key == "nameExact" { raw } else { trimmed }))
             };
             let window_handle_hash = selector_str("windowHandleHash", true)?;
-            let name = selector_str("name", false)?;
+            let exact_name = query.contains_key("nameExact");
+            if exact_name && query.contains_key("name") {
+                let mut error = uia_error(
+                    "validation_failed", "UIA query.name and query.nameExact are mutually exclusive.", "find",
+                );
+                error.payload.insert("inputPath".into(), json!("$.query.nameExact"));
+                error.payload.insert("degradedReason".into(), json!("uia_query_selector_invalid"));
+                return Err(error);
+            }
+            let name = if exact_name {
+                selector_str("nameExact", true)?
+            } else {
+                selector_str("name", false)?
+            };
             let automation_id = selector_str("automationId", false)?;
             let control_type = selector_str("controlType", false)?;
             let class_name = selector_str("className", false)?;
@@ -387,7 +396,7 @@ mod imp {
             };
             Ok(Self {
                 name,
-                exact_name: false,
+                exact_name,
                 automation_id,
                 control_type,
                 class_name,
@@ -405,6 +414,28 @@ mod imp {
                 || self.runtime_id_hash.is_some()
         }
 
+        fn bind_identity(
+            &self, target: &mut JsonObject, runtime_id_hash: &str, name: &str,
+        ) -> Result<(), ProviderError> {
+            let mut id = format!("uia:{runtime_id_hash}");
+            if self.exact_name {
+                // CurrentName is read again after traversal. Never bind a renamed element.
+                if !self.matches_name(name) {
+                    return Err(uia_error(
+                        "stale_target", "UIA name changed or became unavailable during lookup.", "find",
+                    ));
+                }
+                // A later lookup on the same runtime ID must not replace this name constraint.
+                id.push_str(":exact:");
+                id.push_str(&hash_text_16(name));
+                target.insert("nameMatch".into(), json!("exact"));
+            }
+            target.insert("targetId".into(), json!(id));
+            target.insert("runtimeIdHash".into(), json!(runtime_id_hash));
+            target.insert("name".into(), json!(name));
+            Ok(())
+        }
+
         fn matches_name(&self, actual: &str) -> bool {
             self.name.is_none_or(|expected| {
                 if self.exact_name {
@@ -420,6 +451,18 @@ mod imp {
         fn matches(
             &self, el: &IUIAutomationElement, budget: &mut TraversalBudget<impl Fn() -> Instant>,
         ) -> Result<bool, ProviderError> {
+            let name_matches = |budget: &mut TraversalBudget<_>| {
+                budget.read("CurrentName", || unsafe { el.CurrentName() }
+                    .map(|b| self.matches_name(&b.to_string()))
+                    .map_err(|err| ProviderError::unavailable(format!("UIA Name read failed: {err}"))))
+                    .map(|matched| matched == Some(true))
+            };
+            // Unrelated controls can lack a usable runtime ID. Exclude other names
+            // before reading identity when revalidating an exact target.
+            let check_name_first = self.exact_name && self.runtime_id_hash.is_some();
+            if check_name_first && !name_matches(budget)? {
+                return Ok(false);
+            }
             if let Some(expected_rid) = self.runtime_id_hash
                 && budget.read("GetRuntimeId", || element_runtime_id_hash(el))?
                     .is_none_or(|actual| !actual.eq_ignore_ascii_case(expected_rid))
@@ -450,13 +493,8 @@ mod imp {
                     return Ok(false);
                 }
             }
-            if self.name.is_some() {
-                let actual = budget.read("CurrentName", || unsafe { el.CurrentName() }
-                    .map(|b| b.to_string())
-                    .map_err(|err| ProviderError::unavailable(format!("UIA Name read failed: {err}"))))?;
-                if actual.is_none_or(|value| !self.matches_name(&value)) {
-                    return Ok(false);
-                }
+            if !check_name_first && self.name.is_some() {
+                return name_matches(budget);
             }
             Ok(true)
         }
@@ -830,7 +868,7 @@ mod imp {
         if !query.has_filter() && query.window_handle_hash.is_none() {
             return Err(uia_error(
                 "validation_failed",
-                "UIA target.resolve requires at least one selector (name, automationId, controlType, className, runtimeIdHash, or windowHandleHash).",
+                "UIA target.resolve requires at least one selector (name, nameExact, automationId, controlType, className, runtimeIdHash, or windowHandleHash).",
                 "find",
             ));
         }
@@ -896,11 +934,12 @@ mod imp {
             ));
             return Err(err);
         };
-        let target = element_to_target(&found, resolved_hash.as_deref(), root_scope).map_err(|mut err| {
-            outcome.insert_evidence(&mut err.payload);
-            err.payload.insert("uiaFailureStage".to_string(), json!("target_readback"));
-            err
-        })?;
+        let target = element_to_target(&found, resolved_hash.as_deref(), root_scope, query)
+            .map_err(|mut err| {
+                outcome.insert_evidence(&mut err.payload);
+                err.payload.insert("uiaFailureStage".to_string(), json!("target_readback"));
+                err
+            })?;
         let latency_ms = started.elapsed().as_millis() as u64;
         let resolved = ResolvedElement {
             element: found,
@@ -918,13 +957,20 @@ mod imp {
             "automationId",
             "controlType",
             "className",
-            "name",
         ] {
             if let Some(val) = target.get(key)
                 && !val.is_null()
             {
                 q.insert(key.to_string(), val.clone());
             }
+        }
+        if let Some(name) = target.get("name").filter(|value| !value.is_null()) {
+            let key = if target.get("nameMatch").and_then(Value::as_str) == Some("exact") {
+                "nameExact"
+            } else {
+                "name"
+            };
+            q.insert(key.into(), name.clone());
         }
         q
     }
@@ -2451,6 +2497,54 @@ mod imp {
             let query = UiaQuery::selection_item("選択 中文").unwrap();
             assert!(query.matches_name("選択 中文"));
             assert!(!query.matches_name("選択 中文 suffix"));
+        }
+
+        #[test]
+        fn uia_query_exact_name_survives_target_cache_and_action_refind() {
+            let input = json!({"nameExact":" Save 保存 ", "controlType":"Button"});
+            let query = UiaQuery::from_object(input.as_object().unwrap()).unwrap();
+            assert!(query.has_filter());
+            let mut target = JsonObject::new();
+            query.bind_identity(&mut target, "rid", " Save 保存 ").unwrap();
+            assert_eq!(target["nameMatch"], "exact");
+            assert_eq!(target["runtimeIdHash"], "rid");
+            assert_ne!(target["targetId"], "uia:rid");
+            let action = target_to_action_query(&target);
+            let refind = UiaQuery::from_object(&action).unwrap();
+            assert_eq!(refind.runtime_id_hash, Some("rid"));
+            assert!(refind.matches_name(" Save 保存 "));
+            for changed in ["", "Save 保存", " save 保存 ", " Save 保存 As"] {
+                assert!(!refind.matches_name(changed));
+                let mut stale = JsonObject::new();
+                let err = query.bind_identity(&mut stale, "rid", changed).unwrap_err();
+                assert_eq!(err.code, "stale_target");
+                assert!(stale.is_empty());
+            }
+            let renamed = json!({"nameExact":"Save 保存"});
+            let mut other = JsonObject::new();
+            UiaQuery::from_object(renamed.as_object().unwrap()).unwrap()
+                .bind_identity(&mut other, "rid", "Save 保存").unwrap();
+            assert_ne!(other["targetId"], target["targetId"]);
+
+            let substring = json!({"name":" save "});
+            let mut original = JsonObject::new();
+            UiaQuery::from_object(substring.as_object().unwrap()).unwrap()
+                .bind_identity(&mut original, "rid", " Save 保存 ").unwrap();
+            assert_eq!(original["targetId"], "uia:rid");
+            let action = target_to_action_query(&original);
+            assert!(UiaQuery::from_object(&action).unwrap().matches_name("SAVE 保存 As"));
+        }
+
+        #[test]
+        fn uia_query_invalid_exact_names_stop_before_com() {
+            for input in [json!({"nameExact":42}), json!({"nameExact":"　"}),
+                json!({"name":"Save", "nameExact":"Save"})] {
+                let err = uia_find(input.as_object().unwrap(), 50).unwrap_err();
+                assert_eq!(err.code, "validation_failed");
+                assert_eq!(err.payload["inputPath"], "$.query.nameExact");
+                assert_eq!(err.payload["uiaInitializationAttempted"], false);
+                assert_eq!(err.payload["visitedNodes"], 0);
+            }
         }
 
         #[test]
