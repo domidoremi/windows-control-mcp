@@ -782,7 +782,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                         "description": "Exact, case-sensitive Win32 class name, as in window_present and window_absent. Spaces are significant. A complete search with exactly one match returns summary.windowHandleHash. An unreadable class on a possible match sets classNameFilterComplete=false and observationCompleted=false."
                     },
                     "titleContains": {
-                        "type": "string", "minLength": 1,
+                        "type": "string", "minLength": 1, "pattern": "\\S",
                         "description": "Match a non-blank literal substring before applying limit. ASCII letters ignore case. Spaces are significant. Only readable matching titles qualify, even with includeUntitled=true. A complete search with exactly one match returns summary.windowHandleHash. Use standard evidence for the full rows."
                     }
                 }),
@@ -1093,6 +1093,10 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                             "properties": {
                                 "tool": { "type": "string" },
                                 "arguments": { "type": "object" },
+                                "windowFromStep": {
+                                    "type": "integer", "minimum": 0, "maximum": 18,
+                                    "description": "For observe.start: use an earlier window.list filtered by processId, titleContains or className (zero-based index). Execution stops at that list unless the search is complete with exactly one match. Omit requestKey and window hashes on the start and window hashes on its sessionFromStep consumers. Preview shows windowBindings without selecting a window."
+                                },
                                 "sessionFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,
                                     "description": "For observe.snapshot, observe.events, observe.waitFor, observe.stop or target.resolve: use the session from an earlier observe.start without requestKey (zero-based index). Omit arguments.sessionId. A bound target.resolve requires a non-DOM kind and the start's explicit window scope. A bound observe.waitFor requires includeUiaEvents=true and uia_present, uia_absent or uia_toggle_state on the same window. Plan retries use the workflow idempotencyKey. Preview shows sessionBindings. Stop explicitly; a failure skips subsequent steps. Inspect observationSessionIds for cleanup."

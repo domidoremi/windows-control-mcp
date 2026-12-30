@@ -2125,6 +2125,57 @@ mod tests {
     }
 
     #[test]
+    fn workflow_previews_filtered_window_bindings_and_rejects_conflicting_scopes() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let tools = server.handle(json!(1), "tools/list", &json!({}));
+        let workflow = tools["result"]["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["name"] == "workflow.run").unwrap();
+        let binding = &workflow["inputSchema"]["properties"]["steps"]["items"]["properties"]["windowFromStep"];
+        assert_eq!(binding["type"], "integer");
+        assert_eq!(binding["minimum"], 0);
+        assert_eq!(binding["maximum"], 18);
+
+        let preview = |args: &Value| {
+            let params = json!({"name":"workflow.run", "arguments":args});
+            let mut response = server.handle(json!(2), "tools/call", &params);
+            let result = response["result"]["structuredContent"].take();
+            assert_eq!(result["evidence"]["stepsRun"], 0, "{result}");
+            assert_eq!(result["evidence"]["dispatched"], false);
+            result
+        };
+        let mut args = json!({"dryRun":true, "evidenceLevel":"standard", "steps":[
+            {"tool":"window.list"},
+            {"tool":"observe.start", "windowFromStep":0, "arguments":{"includeUiaEvents":true}},
+            {"tool":"observe.waitFor", "sessionFromStep":1, "arguments":{
+                "condition":"uia_present", "query":{"name":"Save"}
+            }},
+            {"tool":"observe.stop", "sessionFromStep":1}
+        ]});
+        assert_eq!(preview(&args)["error"]["code"], "validation_failed");
+        for filter in [json!({"processId":42}), json!({"titleContains":"Report"}), json!({"className":"#32770"})] {
+            args["steps"][0]["arguments"] = filter;
+            let plan = preview(&args);
+            assert_eq!(plan["ok"], true, "{plan}");
+            assert_eq!(plan["data"]["windowBindings"], json!({"1":0}));
+            assert_eq!(plan["data"]["sessionBindings"], json!({"2":1, "3":1}));
+        }
+        for field in ["requestKey", "windowHandleHash"] {
+            let mut conflict = args.clone();
+            conflict["steps"][1]["arguments"][field] = json!("fixture");
+            assert_eq!(preview(&conflict)["error"]["code"], "validation_failed", "{field}");
+        }
+        args["recoveryPatches"] = json!([{
+            "stepIndex":2, "arguments":{"query":{"windowHandleHash":"fixture", "name":"Save"}}
+        }]);
+        let rejected = preview(&args);
+        assert_eq!(rejected["error"]["code"], "validation_failed");
+        assert_eq!(rejected["evidence"]["inputPath"], "$.steps[2].arguments.query.windowHandleHash");
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
     fn stdio_workflow_previews_native_wait_binding_and_rejects_a_patched_window_mismatch() {
         let audit_dir = WorkflowAuditDir::new();
         let runtime = Runtime::new(audit_dir.runtime_env());

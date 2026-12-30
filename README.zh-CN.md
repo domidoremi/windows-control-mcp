@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.19.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.20.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -103,7 +103,24 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 `dryRun: true` 在 `data.sessionBindings` 中预览引用关系。执行后，`evidence.stepReceipts` 提供读取游标（`eventCursor` 或 `nextCursor`），不包含完整事件列表。须显式安排 `observe.stop`。中途失败会跳过后续步骤（包括停止），可用 `evidence.observationSessionIds`（重试被拒时为 `evidence.priorFailure.observationSessionIds`）停止剩余会话。ID 只记录历史，重放不会重新创建会话。
 
-工作流会在应用恢复补丁后、执行第一步前检查参数。`cachedOnly: true` 不能与 `refresh: true` 或 `includeFrameDiff: true` 同用。用 `sessionFromStep` 比较帧时，须在快照步骤或引用的启动步骤中指定 `windowHandleHash`（启动时也可用 `hints.windowHandleHash`）。只有比较帧时才能使用 `background_wake`。
+工作流会在应用恢复补丁后、执行第一步前检查参数。`cachedOnly: true` 不能与 `refresh: true` 或 `includeFrameDiff: true` 同用。用 `sessionFromStep` 比较帧时，须在快照步骤或引用的启动步骤中指定 `windowHandleHash`（启动时也可用 `hints.windowHandleHash`），或在启动步骤中使用 `windowFromStep`。只有比较帧时才能使用 `background_wake`。
+
+### 先选定一个窗口再启动观察
+
+用 `windowFromStep` 代替固定窗口哈希，为帧比较、UIA 等待和目标定位指定窗口。把示例中的 `42` 和 `Report` 换成实际进程 ID 和窗口标题片段。可单独或组合使用 `processId`、`titleContains`、`className`。
+
+```json
+{
+  "steps": [
+    {"tool":"window.list","arguments":{"processId":42,"titleContains":"Report"}},
+    {"tool":"observe.start","windowFromStep":0,"arguments":{"includeWindowSummary":false}},
+    {"tool":"target.resolve","sessionFromStep":1,"arguments":{"kind":"uia","query":{"name":"Save","controlType":"Button"}}},
+    {"tool":"observe.stop","sessionFromStep":1}
+  ]
+}
+```
+
+设置 `dryRun: true` 和 `evidenceLevel: "standard"` 后，`data.windowBindings` 显示 `{"1":0}`，不查询窗口。执行时必须确认恰好一个匹配。没有匹配、匹配多个或搜索不完整都会在 `window.list` 处停止，即使设置 `limit: 1` 也不会取第一项。可查看该步骤回执中的 `windowsCount`、`windowBindingSatisfied` 和 `result.evidence`。启动时省略 `requestKey`，启动步骤及引用该会话的步骤均不传窗口哈希。匹配结果仅反映查询时的状态。
 
 ### 等待会话窗口中的控件
 
