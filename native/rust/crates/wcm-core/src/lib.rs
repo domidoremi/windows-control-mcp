@@ -9,6 +9,7 @@ pub mod plan;
 pub mod providers;
 pub mod result;
 pub mod runtime;
+pub mod schema_validation;
 pub mod types;
 
 pub use catalog::{

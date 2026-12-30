@@ -11,6 +11,7 @@ use crate::plan::{
 };
 use crate::providers::{dom, maa, screenshot};
 use crate::result::{failure, success};
+use crate::schema_validation::validate_against_schema;
 use crate::types::{JsonObject, ToolDefinition};
 
 use super::{CachedPlan, CompletedIdempotencyRecord, Runtime};
@@ -676,7 +677,7 @@ impl Runtime {
                 return result;
             }
         };
-        if plan.planned_steps > plan.max_steps || plan.planned_screenshots > plan.max_screenshots {
+        if plan.exceeded_budget_field().is_some() {
             return failure(
                 tool,
                 started_at,
@@ -700,7 +701,7 @@ impl Runtime {
             .unwrap_or("")
             .trim();
 
-        if !expected_plan_id.is_empty() && expected_plan_id != plan.current_plan_id {
+        if !plan.matches_expected_id(expected_plan_id) {
             let diff = plan_diff(
                 "changed",
                 tool.name,
@@ -1049,13 +1050,44 @@ impl Runtime {
         // performs the normal tool-specific checks.
         for (index, step) in plan.steps.iter().enumerate() {
             let definition = TOOL_CATALOG.iter().find(|candidate| candidate.name == step.tool);
-            if definition.is_some_and(|candidate| is_tool_enabled(candidate, &self.env)) {
+            let step_evidence = |path: &str| {
+                let mut ev = skipped_plan_evidence(&plan.current_plan_id);
+                ev.insert("inputPath".into(), json!(path));
+                ev.insert("failedStepIndex".into(), json!(index));
+                ev.insert("failedStep".into(), json!(step.tool));
+                ev
+            };
+            if let Some(enabled) = definition.filter(|candidate| is_tool_enabled(candidate, &self.env)) {
+                // Validate the effective arguments, after recovery patches and response controls.
+                let path = format!("$.steps[{index}].arguments");
+                if let Some(issue) = validate_against_schema(
+                    &Value::Object(step.arguments.clone()), &enabled.input_schema, &path,
+                ) {
+                    let mut ev = step_evidence(&issue.path);
+                    ev.insert("validationReason".into(), json!(issue.reason));
+                    ev.insert("expected".into(), issue.expected);
+                    ev.insert("actual".into(), json!(issue.actual));
+                    return failure(
+                        tool, started_at, "validation_failed",
+                        format!("Workflow step {index} ({}) does not match its input schema. No steps ran.", step.tool),
+                        "Check inputPath against the step arguments after recoveryPatches, then preview the corrected workflow.",
+                        ev, false,
+                    );
+                }
+                if step.tool == "automation.step"
+                    && let Err((code, field, message)) = check_nested_automation(&step.arguments)
+                {
+                    let ev = step_evidence(&format!("{path}{}", field.trim_start_matches('$')));
+                    return failure(
+                        tool, started_at, code,
+                        format!("Workflow step {index} (automation.step): {message} No steps ran."),
+                        "Correct the nested automation plan at inputPath and preview the workflow again.",
+                        ev, false,
+                    );
+                }
                 continue;
             }
-            let mut ev = skipped_plan_evidence(&plan.current_plan_id);
-            ev.insert("inputPath".to_string(), json!(format!("$.steps[{index}].tool")));
-            ev.insert("failedStepIndex".to_string(), json!(index));
-            ev.insert("failedStep".to_string(), json!(step.tool));
+            let mut ev = step_evidence(&format!("$.steps[{index}].tool"));
             if let Some(key) = definition.and_then(|candidate| candidate.enable_env) {
                 ev.insert("enableEnv".to_string(), json!(key));
             }
@@ -1234,6 +1266,20 @@ impl Runtime {
         ev.insert("auditId".into(), audit_id);
         success(tool, started_at, data, ev)
     }
+}
+
+// Only static plan checks belong here. A preceding step may still create a replay receipt.
+fn check_nested_automation(args: &JsonObject) -> Result<(), (&'static str, String, String)> {
+    let plan = build_automation_plan_checked(args)
+        .map_err(|err| ("validation_failed", err.input_path, err.message))?;
+    if let Some(field) = plan.exceeded_budget_field() {
+        return Err(("budget_exceeded", field.into(), "Plan exceeds its step or screenshot budget.".into()));
+    }
+    let expected = args.get("expectedPlanId").and_then(Value::as_str).unwrap_or("").trim();
+    if !plan.matches_expected_id(expected) {
+        return Err(("validation_failed", "$.expectedPlanId".into(), "Expected plan ID does not match.".into()));
+    }
+    Ok(())
 }
 
 // Share only runtime-issued recovery handles between replies, cached refusals and audit summaries.
@@ -1587,6 +1633,109 @@ mod tests {
         assert_eq!(result["ok"], true);
         assert_eq!(result["evidence"]["stepsRun"], 2);
         assert_eq!(enabled.state.read().unwrap().targets.len(), 1);
+    }
+
+    #[test]
+    fn workflow_validates_patched_arguments_before_reserving_or_running_any_step() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-argument-preflight");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let runtime = Runtime::new(env);
+        let mut plan = json!({
+            "idempotencyKey":"preflight-args",
+            "steps":[
+                {"tool":"observe.start", "arguments":{"includeWindowSummary":false}},
+                {"tool":"observe.events", "arguments":{"sessionId":"test", "limit":0}}
+            ]
+        });
+        for preview in [true, false] {
+            plan["dryRun"] = json!(preview);
+            let blocked = runtime.run_tool("workflow.run", &plan);
+            assert_eq!(blocked["error"]["code"], "validation_failed");
+            let ev = &blocked["evidence"];
+            assert_eq!(ev["inputPath"], "$.steps[1].arguments.limit");
+            assert_eq!(ev["validationReason"], "minimum");
+            assert_eq!(ev["failedStepIndex"], 1);
+            assert_eq!(ev["failedStep"], "observe.events");
+            assert_eq!(ev["stepsRun"], 0);
+            assert_eq!(ev["dispatched"], false);
+            assert!(ev.get("stepReceipts").is_none());
+            assert!(!dir.path().exists());
+            let state = runtime.state.read().unwrap();
+            assert!(state.sessions.is_empty());
+            assert!(state.in_flight_plans.is_empty());
+            assert!(state.cached_plans.is_empty());
+        }
+
+        plan["dryRun"] = json!(true);
+        plan["recoveryPatches"] = json!([{"stepIndex":1, "arguments":{"limit":1.0}}]);
+        assert_eq!(runtime.run_tool("workflow.run", &plan)["ok"], true);
+        plan["steps"][1]["arguments"]["limit"] = json!(1);
+        plan["recoveryPatches"][0]["arguments"]["limit"] = json!(101);
+        let invalid_patch = runtime.run_tool("workflow.run", &plan);
+        assert_eq!(invalid_patch["evidence"]["validationReason"], "maximum");
+        assert_eq!(invalid_patch["evidence"]["inputPath"], "$.steps[1].arguments.limit");
+
+        let mut corrected = json!({
+            "steps":[{"tool":"health", "arguments":{"evidenceLevel":"standard"}}],
+            "recoveryPatches":[{"stepIndex":0, "arguments":{"maxOutputTokens":500}}],
+            "idempotencyKey":"preflight-args"
+        });
+        let executed = runtime.run_tool("workflow.run", &corrected);
+        assert_eq!(executed["ok"], true);
+        assert_eq!(executed["evidence"]["stepsRun"], 1);
+        corrected["steps"][0]["arguments"]["evidenceLevel"] = json!("summary");
+        corrected["recoveryPatches"][0]["arguments"]["maxOutputTokens"] = json!(1000);
+        corrected["replayOnly"] = json!(true);
+        let replay = runtime.run_tool("workflow.run", &corrected);
+        assert_eq!(replay["evidence"]["replayed"], true);
+        assert_eq!(replay["evidence"]["stepsRun"], 0);
+        assert_eq!(std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn workflow_preflights_nested_automation_without_looking_up_receipts() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-automation-preflight");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let runtime = Runtime::new(env);
+        for (updates, field, code) in [
+            (json!({"replayOnly":true}), "idempotencyKey", "validation_failed"),
+            (json!({"dryRun":true,"replayOnly":true}), "replayOnly", "validation_failed"),
+            (json!({"expectedPlanId":"stale"}), "expectedPlanId", "validation_failed"),
+            (json!({"budget":{"maxSteps":1}}), "budget.maxSteps", "budget_exceeded"),
+            (json!({"verify":{"screenshot":true},"budget":{"maxScreenshots":0}}),
+                "budget.maxScreenshots", "budget_exceeded"),
+        ] {
+            let mut step = point_plan();
+            step.as_object_mut().unwrap().remove("idempotencyKey");
+            let mut args = json!({
+                "steps":[
+                    {"tool":"observe.start", "arguments":{"includeWindowSummary":false}},
+                    {"tool":"automation.step", "arguments":step}
+                ],
+                "recoveryPatches":[{"stepIndex":1, "arguments":updates}]
+            });
+            for preview in [true, false] {
+                args["dryRun"] = json!(preview);
+                let blocked = runtime.run_tool("workflow.run", &args);
+                assert_eq!(blocked["error"]["code"], code);
+                assert_eq!(blocked["evidence"]["inputPath"], format!("$.steps[1].arguments.{field}"));
+                assert_eq!(blocked["evidence"]["stepsRun"], 0);
+                assert!(runtime.state.read().unwrap().sessions.is_empty());
+                assert!(!dir.path().exists());
+            }
+        }
+        let mut nested = point_plan();
+        nested["replayOnly"] = json!(true);
+        let preview = runtime.run_tool("workflow.run", &json!({
+            "steps":[{"tool":"automation.step", "arguments":nested}], "dryRun":true
+        }));
+        assert_eq!(preview["ok"], true);
+        assert_eq!(preview["evidence"]["stepsRun"], 0);
+        assert!(!dir.path().exists());
     }
 
     #[test]

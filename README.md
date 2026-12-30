@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.12.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.12.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -10,6 +10,7 @@ Windows Control MCP is a local stdio MCP server for inspecting Windows applicati
 
 - Native execution requires Windows 10 or 11; virtual desktop placement uses Windows 11 APIs.
 - `maa.run` scans pipelines by default. Native pipeline execution returns `provider_unavailable`; mock execution reports `simulated=true`. Neither a scan nor a simulation dispatches actions (`pipelineExecuted=false`).
+- Before preview or execution, `workflow.run` checks each step against its tool input schema after applying `recoveryPatches`. Nested `automation.step` plans also check replay options, expected plan IDs and budgets. A schema mismatch returns `validation_failed` with `evidence.inputPath` and `stepsRun: 0`. Passing this check does not guarantee that a window or session will still be available at execution time.
 - If a response is lost, resend the same `automation.step` or `workflow.run` plan and `idempotencyKey` with `replayOnly: true` (omit `dryRun`). This checks the cache without executing steps. After restart or eviction, `idempotency_receipt_unavailable` does not mean the plan never ran.
 - For a failed workflow, use audit.query (if enabled) with the same idempotencyKey, action=workflow.run, includeSummary=true and evidenceLevel=standard. Check failedStepIndex (zero-based), failedStep and sideEffectObserved. Missing records or a false flag do not establish that retrying is safe.
 - `exec.run` succeeds only on exit code 0 without a timeout. Nonzero exit (`process_failed`) and timeout (`timeout`) stop the workflow. Once a process starts, a failure in that or any later step blocks reruns with the same `idempotencyKey` while cached in this runtime. Restart or eviction removes this protection. Check prior effects before retrying.
