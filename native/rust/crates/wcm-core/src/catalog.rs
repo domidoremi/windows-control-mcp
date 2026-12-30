@@ -168,15 +168,19 @@ fn process_id_schema(description: &str) -> Value {
     json!({ "type": "integer", "minimum": 1, "maximum": u32::MAX, "description": description })
 }
 
-pub(crate) static EXPECTED_WINDOW_SCHEMA: LazyLock<JsonObject> = LazyLock::new(|| {
+pub(crate) static WINDOW_QUERY_SCHEMA: LazyLock<JsonObject> = LazyLock::new(|| {
     let selector = json!({"type":"string", "minLength":1, "pattern":"\\S"});
-    let mut query = object_schema(json!({
+    object_schema(json!({
         "windowHandleHash": selector,
         "titleContains": selector,
         "className": selector,
         "processName": selector,
         "processId": process_id_schema("Windows can reuse process IDs after exit.")
-    }), &[]);
+    }), &[])
+});
+
+pub(crate) static EXPECTED_WINDOW_SCHEMA: LazyLock<JsonObject> = LazyLock::new(|| {
+    let mut query = WINDOW_QUERY_SCHEMA.clone();
     query.insert("not".into(), json!({"const":{}}));
     let mut schema = object_schema(json!({
         "condition": {"type":"string", "enum":["window_present", "window_absent"]},
@@ -416,7 +420,22 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 );
                 schema.insert(
                     "else".to_string(),
-                    json!({ "not": { "required": ["expectedToggleState"] } }),
+                    json!({
+                        "not": { "required": ["expectedToggleState"] },
+                        "if": {
+                            "required": ["condition"],
+                            "properties": {"condition":{"enum":["window_present", "window_absent"]}}
+                        },
+                        "then": {
+                            "description": "Window conditions match all supplied selectors. Unknown query fields are rejected. Without a top-level windowHandleHash, supply at least one query field.",
+                            "properties": {
+                                "query": &*WINDOW_QUERY_SCHEMA,
+                                "windowHandleHash": WINDOW_QUERY_SCHEMA["properties"]["windowHandleHash"]
+                            },
+                            "if": {"not":{"required":["windowHandleHash"]}},
+                            "then": {"required":["query"], "properties":{"query":{"not":{"const":{}}}}}
+                        }
+                    }),
                 );
                 schema
             },
@@ -704,7 +723,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
                     "includeUntitled": { "type": "boolean", "default": false },
                     "processId": process_id_schema(
-                        "Return only windows owned by this process. Combine with titleContains and includeUntitled before applying limit. An unreadable process ID on a possible match sets processIdFilterComplete=false and observationCompleted=false. Windows can reuse process IDs after exit."
+                        "Return only windows owned by this process. Combine with titleContains and includeUntitled before applying limit. A complete search with exactly one match returns summary.windowHandleHash. An unreadable process ID on a possible match sets processIdFilterComplete=false and observationCompleted=false. Windows can reuse process IDs after exit."
                     ),
                     "titleContains": {
                         "type": "string", "minLength": 1,
@@ -1467,8 +1486,8 @@ mod tests {
             json!({ "required": ["expectedToggleState"] }),
         );
         assert_eq!(
-            schema["else"],
-            json!({ "not": { "required": ["expectedToggleState"] } }),
+            schema["else"]["not"],
+            json!({ "required": ["expectedToggleState"] }),
         );
     }
 

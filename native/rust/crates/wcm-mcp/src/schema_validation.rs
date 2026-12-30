@@ -173,6 +173,30 @@ mod tests {
     }
 
     #[test]
+    fn window_wait_schema_scopes_selector_checks_to_window_conditions() {
+        let tool = wcm_core::tool_by_name("observe.waitFor").unwrap();
+        for args in [
+            json!({"condition":"window_present", "windowHandleHash":"h"}),
+            json!({"condition":"window_absent", "windowHandleHash":"h", "query":{}}),
+            json!({"condition":"window_present", "query":{"processId":42.0, "className":"Dialog"}}),
+            json!({"condition":"uia_present", "query":{"name":"Save"}}),
+            json!({"condition":"text_absent", "query":{"text":"Save", "occurrence":1}}),
+        ] {
+            assert!(validate_mcp_tool_arguments(&tool, &args).is_none(), "{args}");
+        }
+        for (args, path) in [
+            (json!({"condition":"window_absent"}), "$.query"),
+            (json!({"condition":"window_present", "query":{}}), "$.query"),
+            (json!({"condition":"window_present", "query":{"processId":42, "titleContain":"Save"}}), "$.query.titleContain"),
+            (json!({"condition":"window_absent", "windowHandleHash":"h", "query":{"name":"Save"}}), "$.query.name"),
+            (json!({"condition":"window_present", "windowHandleHash":" "}), "$.windowHandleHash"),
+        ] {
+            let issue = validate_mcp_tool_arguments(&tool, &args).unwrap();
+            assert_eq!(issue.path, path, "{args}");
+        }
+    }
+
+    #[test]
     fn observe_wait_for_conditional_schema_rejects_toggle_state_mismatch() {
         let tool = wcm_core::tool_by_name("observe.waitFor").expect("catalog tool");
         assert!(
