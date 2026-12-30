@@ -589,6 +589,46 @@ mod tests {
     }
 
     #[test]
+    fn uia_name_exact_is_exported_and_preserves_selector_identity_in_dry_runs() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        let list = server.handle(json!(1), "tools/list", &json!({}));
+        let tools = list["result"]["tools"].as_array().unwrap();
+        for (name, path) in [
+            ("target.resolve", "/then/properties/query"),
+            ("automation.step", "/properties/resolve/then/properties/query"),
+            ("observe.waitFor", "/then/properties/query"),
+            ("observe.waitFor", "/else/else/then/properties/query"),
+        ] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            let query = tool["inputSchema"].pointer(path).unwrap();
+            let exact = &query["properties"]["nameExact"];
+            assert_eq!(exact["type"], "string", "{name}/{path}");
+            assert_eq!(exact["pattern"], r"\S", "{name}/{path}");
+        }
+
+        let plan_id = |query: Value| {
+            let response = server.handle(json!(2), "tools/call", &json!({
+                "name":"automation.step", "arguments":{
+                    "dryRun":true, "evidenceLevel":"standard", "action":{"type":"preview"},
+                    "resolve":{"kind":"uia", "windowHandleHash":"fixture-window", "query":query}
+                }
+            }));
+            let plan = &response["result"]["structuredContent"];
+            assert_eq!(plan["ok"], true, "{plan}");
+            assert_eq!(plan["evidence"]["stepsRun"], 0);
+            plan["data"]["planId"].as_str().unwrap().to_owned()
+        };
+        let exact = plan_id(json!({"nameExact":"Save"}));
+        for other in [
+            json!({"name":"Save"}), json!({"nameExact":"save"}),
+            json!({"nameExact":" Save"}), json!({"nameExact":"Save "}),
+        ] {
+            assert_ne!(exact, plan_id(other.clone()), "{other}");
+        }
+    }
+
+    #[test]
     fn stdio_uia_rejects_unknown_and_blank_selectors_before_workflow_dispatch() {
         let audit_dir = WorkflowAuditDir::new();
         let mut env = audit_dir.runtime_env();
@@ -613,9 +653,15 @@ mod tests {
                 assert_eq!(evidence["stepsRun"], 0);
             }
         };
-        for (field, value) in [("nameContains", "Save"), ("name", " \t ")] {
-            let mut query = json!({"windowHandleHash":"unresolved-uia-selector-fixture"});
-            query[field] = json!(value);
+        for (field, mut query) in [
+            ("nameContains", json!({"nameContains":"Save"})),
+            ("name", json!({"name":" \t "})),
+            ("nameExact", json!({"nameExact":""})),
+            ("nameExact", json!({"nameExact":" \t "})),
+            ("nameExact", json!({"nameExact":42})),
+            ("nameExact", json!({"name":"Save", "nameExact":"Save"})),
+        ] {
+            query["windowHandleHash"] = json!("unresolved-uia-selector-fixture");
             let resolve = json!({"kind":"uia", "query":query});
             for (tool, args, prefix) in [
                 ("target.resolve", resolve.clone(), ""),

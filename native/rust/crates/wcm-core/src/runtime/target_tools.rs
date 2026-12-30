@@ -170,7 +170,7 @@ impl Runtime {
         {
             return self.target_resolve_validation_failure(
                 tool, started_at, kind, &issue.path, "uia_query_selector_invalid",
-                "Use non-blank UIA selectors. For substring matches use name, not nameContains.",
+                "Use non-blank UIA selectors. Specify name for a substring or nameExact for the full name, never both.",
             );
         }
         if let Some(session_id) = session_id {
@@ -2838,7 +2838,7 @@ mod tests {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let tool = crate::catalog::tool_by_name("target.resolve").unwrap();
         for (key, value) in [
-            ("nameContains", "Save"), ("automationID", "42"), ("name", "  "),
+            ("nameContains", "Save"), ("automationID", "42"), ("name", "  "), ("nameExact", "　"),
             ("automationId", ""), ("controlType", "　"), ("className", " "), ("runtimeIdHash", " "),
         ] {
             let args = json!({"kind":"uia", "windowHandleHash":"fixture", "query":{(key):value}});
@@ -2853,7 +2853,7 @@ mod tests {
             assert_eq!(preview["evidence"]["inputPath"], format!("$.resolve.query.{key}"));
         }
         assert!(runtime.state.read().unwrap().targets.is_empty());
-        for mut query in [json!({}), json!({"name":"Save", "automationId":"42", "controlType":"Button",
+        for mut query in [json!({}), json!({"nameExact":" Save "}), json!({"name":"Save", "automationId":"42", "controlType":"Button",
             "className":"Button", "runtimeIdHash":"item", "index":0.0})] {
             let args = json!({"kind":"uia", "windowHandleHash":"fixture", "query":query});
             query["windowHandleHash"] = json!("fixture");
