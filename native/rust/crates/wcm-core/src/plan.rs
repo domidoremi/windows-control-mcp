@@ -916,6 +916,7 @@ pub struct WorkflowStep {
     pub tool: String,
     pub arguments: JsonObject,
     pub session_from_step: Option<usize>,
+    pub window_from_step: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -1000,7 +1001,7 @@ pub fn build_workflow_plan_checked(
             ));
         };
         for key in obj.keys() {
-            if !matches!(key.as_str(), "tool" | "arguments" | "sessionFromStep") {
+            if !matches!(key.as_str(), "tool" | "arguments" | "sessionFromStep" | "windowFromStep") {
                 return Err(WorkflowPlanError::new(
                     format!("$.steps[{step_idx}].{key}"),
                     format!("Unsupported workflow step field '{key}'."),
@@ -1047,7 +1048,22 @@ pub fn build_workflow_plan_checked(
                 Some(index as usize)
             }
         };
-        steps.push(WorkflowStep { tool, arguments, session_from_step });
+        let window_from_step = match obj.get("windowFromStep") {
+            None => None,
+            Some(value) => {
+                let path = format!("$.steps[{step_idx}].windowFromStep");
+                if tool != "observe.start" {
+                    return Err(WorkflowPlanError::new(path, "Only observe.start accepts windowFromStep."));
+                }
+                let Some(index) = integral_json_i64(value, 0..=(step_idx as i64 - 1)) else {
+                    return Err(WorkflowPlanError::new(
+                        path, "windowFromStep must be the zero-based index of an earlier step.",
+                    ));
+                };
+                Some(index as usize)
+            }
+        };
+        steps.push(WorkflowStep { tool, arguments, session_from_step, window_from_step });
     }
 
     let mut applied_patch_count = 0usize;
@@ -1123,6 +1139,39 @@ pub fn build_workflow_plan_checked(
     // Check the final arguments: patches must not redirect a bound step.
     let mut stopped = HashSet::new();
     for (index, step) in steps.iter().enumerate() {
+        if let Some(source) = step.window_from_step {
+            let list = &steps[source];
+            if list.tool != "window.list" || !["processId", "titleContains", "className"]
+                .iter().any(|key| list.arguments.contains_key(*key))
+            {
+                return Err(WorkflowPlanError::new(
+                    format!("$.steps[{index}].windowFromStep"),
+                    "Reference an earlier window.list filtered by processId, titleContains or className.",
+                ));
+            }
+            if step.arguments.contains_key("requestKey") {
+                return Err(WorkflowPlanError::new(
+                    format!("$.steps[{index}].arguments.requestKey"),
+                    "Omit requestKey with windowFromStep. Use workflow idempotencyKey for retries.",
+                ));
+            }
+        }
+        if step.window_from_step.is_some()
+            || step.session_from_step.is_some_and(|source| steps[source].window_from_step.is_some())
+        {
+            for (field, value) in [
+                ("windowHandleHash", step.arguments.get("windowHandleHash")),
+                ("hints.windowHandleHash", step.arguments.get("hints").and_then(|v| v.get("windowHandleHash"))),
+                ("query.windowHandleHash", step.arguments.get("query").and_then(|v| v.get("windowHandleHash"))),
+            ] {
+                if value.is_some() {
+                    return Err(WorkflowPlanError::new(
+                        format!("$.steps[{index}].arguments.{field}"),
+                        "Omit window hashes when the observation window comes from windowFromStep.",
+                    ));
+                }
+            }
+        }
         let Some(source) = step.session_from_step else { continue };
         let start = &steps[source];
         if start.tool != "observe.start" || start.arguments.contains_key("requestKey") {
@@ -1155,6 +1204,9 @@ pub fn build_workflow_plan_checked(
             let mut item = json!({ "tool": s.tool, "arguments": s.arguments });
             if let Some(source) = s.session_from_step {
                 item["sessionFromStep"] = json!(source);
+            }
+            if let Some(source) = s.window_from_step {
+                item["windowFromStep"] = json!(source);
             }
             item
         })
@@ -1373,6 +1425,33 @@ mod tests {
             let err = build_automation_plan_checked(args.as_object().unwrap()).unwrap_err();
             assert_eq!(err.input_path, expected_path, "{args}");
         }
+    }
+
+    #[test]
+    fn workflow_window_bindings_require_a_filtered_source_and_identify_the_plan() {
+        let plan = |args: Value| build_workflow_plan_checked(args.as_object().unwrap());
+        let list = json!({"tool":"window.list","arguments":{"processId":42}});
+        let from = |index: Value| plan(json!({"steps":[
+            list, list, {"tool":"observe.start","windowFromStep":index}
+        ]}));
+        let original = from(json!(0)).unwrap().current_plan_id;
+        assert_eq!(from(json!(0.0)).unwrap().current_plan_id, original);
+        assert_ne!(from(json!(1)).unwrap().current_plan_id, original);
+        for index in [json!(-1), json!(0.5), json!("1"), json!(null), json!(2), json!(3)] {
+            assert_eq!(from(index).unwrap_err().input_path, "$.steps[2].windowFromStep");
+        }
+        let start = json!({"tool":"observe.start","windowFromStep":0});
+        let unfiltered = json!({"tool":"window.list","arguments":{"limit":1}});
+        for steps in [
+            json!([list,{"tool":"target.resolve","windowFromStep":0}]),
+            json!([{"tool":"health"},start]), json!([unfiltered,start]),
+        ] {
+            let err = plan(json!({"steps":steps})).unwrap_err();
+            assert_eq!(err.input_path, "$.steps[1].windowFromStep");
+        }
+        assert!(plan(json!({"steps":[unfiltered,start],
+            "recoveryPatches":[{"stepIndex":0,"arguments":{"className":"Static"}}]
+        })).is_ok());
     }
 
     #[test]

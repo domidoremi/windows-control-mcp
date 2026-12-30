@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.19.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.20.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -103,7 +103,24 @@ With `workflow.run` enabled (off by default), set `sessionFromStep` to the zero-
 
 `dryRun: true` previews `data.sessionBindings`. On execution, `evidence.stepReceipts` includes read cursors (`eventCursor` or `nextCursor`), not the full event list. Schedule `observe.stop` explicitly. A failure skips later steps, including stop. Use `evidence.observationSessionIds` (or `evidence.priorFailure.observationSessionIds` on a refused retry) to stop any remaining sessions. IDs are historical; replay does not reopen sessions.
 
-Preflight checks the steps after recovery patches, before any step runs. Do not combine `cachedOnly: true` with `refresh: true` or `includeFrameDiff: true`. A frame comparison using `sessionFromStep` requires a `windowHandleHash` on the snapshot or its referenced start (including `hints.windowHandleHash`). Only frame comparisons allow `background_wake`.
+Preflight checks the steps after recovery patches, before any step runs. Do not combine `cachedOnly: true` with `refresh: true` or `includeFrameDiff: true`. A frame comparison using `sessionFromStep` requires a `windowHandleHash` on the snapshot or its referenced start (including `hints.windowHandleHash`), or `windowFromStep` on the start. Only frame comparisons allow `background_wake`.
+
+### Select one window before starting
+
+Use `windowFromStep` instead of a literal window hash to scope frames, UIA waits and target resolution. Replace `42` and `Report` with the process ID and title fragment of your window. Filter by `processId`, `titleContains`, `className` or a combination.
+
+```json
+{
+  "steps": [
+    {"tool":"window.list","arguments":{"processId":42,"titleContains":"Report"}},
+    {"tool":"observe.start","windowFromStep":0,"arguments":{"includeWindowSummary":false}},
+    {"tool":"target.resolve","sessionFromStep":1,"arguments":{"kind":"uia","query":{"name":"Save","controlType":"Button"}}},
+    {"tool":"observe.stop","sessionFromStep":1}
+  ]
+}
+```
+
+With `dryRun: true` and `evidenceLevel: "standard"`, `data.windowBindings` shows `{"1":0}` without looking up windows. Execution requires exactly one confirmed match. Zero matches, multiple matches or an incomplete search stop the workflow at `window.list`, even with `limit: 1`. Check `windowsCount`, `windowBindingSatisfied` and `result.evidence` in the list step receipt. Omit `requestKey` and all explicit window hashes on the start and its bound consumers. The match describes the window at lookup time only.
 
 ### Wait for a control in the session window
 

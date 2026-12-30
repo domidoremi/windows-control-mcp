@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.19.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.20.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -103,7 +103,24 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 
 `dryRun: true` で `data.sessionBindings` に参照関係が表示されます。実行時の `evidence.stepReceipts` には読み取りカーソル（`eventCursor` または `nextCursor`）が含まれ、イベント一覧は含まれません。`observe.stop` は明示的に指定します。途中で失敗すると停止を含む後続のステップは実行されません。`evidence.observationSessionIds`（再試行が拒否された場合は `evidence.priorFailure.observationSessionIds`）を使って残りのセッションを停止してください。ID は履歴であり、リプレイでセッションは再作成されません。
 
-復旧パッチ適用後、最初のステップを実行する前に引数を検証します。`cachedOnly: true` は `refresh: true` または `includeFrameDiff: true` と併用できません。`sessionFromStep` でフレームを比較する場合、スナップショットまたは参照先の開始ステップに `windowHandleHash` を指定します（開始時は `hints.windowHandleHash` も使用可能）。`background_wake` はフレーム比較時のみ使用できます。
+復旧パッチ適用後、最初のステップを実行する前に引数を検証します。`cachedOnly: true` は `refresh: true` または `includeFrameDiff: true` と併用できません。`sessionFromStep` でフレームを比較する場合、スナップショットまたは参照先の開始ステップに `windowHandleHash` を指定します（開始時は `hints.windowHandleHash` も使用可能）。開始ステップで `windowFromStep` を使うこともできます。`background_wake` はフレーム比較時のみ使用できます。
+
+### ウィンドウを 1 件選択してから観測を開始する
+
+固定のウィンドウハッシュの代わりに `windowFromStep` を使い、フレーム比較、UIA 待機、ターゲット解決の対象を指定します。`42` と `Report` を対象のプロセス ID とタイトルの一部に置き換えます。`processId`、`titleContains`、`className` は単独でも組み合わせても使えます。
+
+```json
+{
+  "steps": [
+    {"tool":"window.list","arguments":{"processId":42,"titleContains":"Report"}},
+    {"tool":"observe.start","windowFromStep":0,"arguments":{"includeWindowSummary":false}},
+    {"tool":"target.resolve","sessionFromStep":1,"arguments":{"kind":"uia","query":{"name":"Save","controlType":"Button"}}},
+    {"tool":"observe.stop","sessionFromStep":1}
+  ]
+}
+```
+
+`dryRun: true` と `evidenceLevel: "standard"` を指定すると、ウィンドウを検索せずに `data.windowBindings` に `{"1":0}` が表示されます。実行時は完全な検索で 1 件だけ一致する必要があります。該当なし、複数一致、検索未完了の場合は `limit: 1` でも `window.list` で停止します。該当ステップのレシートで `windowsCount`、`windowBindingSatisfied`、`result.evidence` を確認します。開始時の `requestKey` と、開始ステップおよびセッションを参照するステップのウィンドウハッシュは省略します。検索結果は検索時点の状態のみを示します。
 
 ### セッションのウィンドウでコントロールを待つ
 
