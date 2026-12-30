@@ -5802,6 +5802,10 @@ mod tests {
         assert_eq!(result["evidence"]["failedStep"], "screenshot.capture");
         assert_eq!(result["evidence"]["actionResult"]["evidence"]["dispatched"], true);
         assert_eq!(result["evidence"]["previewResult"]["evidence"]["dispatched"], false);
+        let preview = &result["evidence"]["previewResult"]["evidence"];
+        assert_eq!(preview["cacheOnly"], true);
+        assert_eq!(preview["liveReadAttempted"], false);
+        assert!(preview["cacheAgeMs"].is_u64());
         assert_eq!(result["error"]["recoverable"], false);
         assert!(result["error"]["nextAction"].as_str().unwrap().contains("Do not repeat"));
     }

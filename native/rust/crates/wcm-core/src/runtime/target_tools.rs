@@ -7,6 +7,14 @@ use crate::types::{JsonObject, ToolDefinition};
 
 use super::Runtime;
 
+pub(super) fn mark_cached_preview(fields: &mut JsonObject) {
+    fields.insert("previewOnly".into(), json!(true));
+    fields.insert("cacheOnly".into(), json!(true));
+    for key in ["liveReadAttempted", "captureAttempted", "captureProduced", "dispatched", "verified"] {
+        fields.insert(key.into(), json!(false));
+    }
+}
+
 enum IntrusiveAction<'a> {
     Click(i32, i32, Option<&'a str>),
     Keyboard(input::KeyboardAction<'a>, Option<&'a str>),
@@ -616,14 +624,10 @@ impl Runtime {
                 );
             }
         }
-        let Some(target) = self.get_target(target_id) else {
-            let mut ev = JsonObject::new();
+        let mut ev = JsonObject::new();
+        mark_cached_preview(&mut ev);
+        let Some(target) = self.cached_target(target_id) else {
             ev.insert("targetId".to_string(), json!(target_id));
-            ev.insert("previewOnly".to_string(), json!(true));
-            ev.insert("captureAttempted".to_string(), json!(false));
-            ev.insert("captureProduced".to_string(), json!(false));
-            ev.insert("dispatched".to_string(), json!(false));
-            ev.insert("verified".to_string(), json!(false));
             ev.insert("nativeRuntime".to_string(), json!("rust"));
             return failure(
                 tool,
@@ -635,21 +639,12 @@ impl Runtime {
                 true,
             );
         };
-        let mut data = JsonObject::new();
+        // Cache residence is not a measurement of when the UI was last observed.
+        ev.insert("cacheAgeMs".into(), json!(target.stored_at.elapsed().as_millis()));
+        let mut data = ev.clone();
         data.insert("targetId".to_string(), json!(target_id));
-        data.insert("target".to_string(), Value::Object(target));
-        data.insert("previewOnly".to_string(), json!(true));
-        data.insert("captureAttempted".to_string(), json!(false));
-        data.insert("captureProduced".to_string(), json!(false));
-        data.insert("dispatched".to_string(), json!(false));
-        data.insert("verified".to_string(), json!(false));
-        let mut ev = JsonObject::new();
+        data.insert("target".to_string(), Value::Object(target.value.as_ref().clone()));
         ev.insert("provider".to_string(), json!("resolver"));
-        ev.insert("previewOnly".to_string(), json!(true));
-        ev.insert("captureAttempted".to_string(), json!(false));
-        ev.insert("captureProduced".to_string(), json!(false));
-        ev.insert("dispatched".to_string(), json!(false));
-        ev.insert("verified".to_string(), json!(false));
         ev.insert("nativeRuntime".to_string(), json!("rust"));
         success(tool, started_at, data, ev)
     }
@@ -664,11 +659,7 @@ impl Runtime {
         let mut res = self.validation_failure(tool, started_at, message);
         if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
             ev.insert("inputPath".to_string(), json!(input_path));
-            ev.insert("previewOnly".to_string(), json!(true));
-            ev.insert("captureAttempted".to_string(), json!(false));
-            ev.insert("captureProduced".to_string(), json!(false));
-            ev.insert("dispatched".to_string(), json!(false));
-            ev.insert("verified".to_string(), json!(false));
+            mark_cached_preview(ev);
         }
         res
     }
@@ -5137,6 +5128,37 @@ mod tests {
     }
 
     #[test]
+    fn target_preview_reports_time_in_cache_without_refreshing_or_promoting_the_entry() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let id = "uia:cached";
+        let preview = || runtime.run_tool("target.preview", &json!({"targetId":id}));
+        runtime.set_target(id, JsonObject::from_iter([("name".into(), json!("before"))]));
+        let original = {
+            let mut state = runtime.state.write().unwrap();
+            let entry = state.targets.get_mut(id).unwrap();
+            entry.stored_at -= std::time::Duration::from_secs(2);
+            entry.stored_at
+        };
+        let first = preview();
+        assert_eq!(first["data"]["target"]["name"], "before");
+        assert!(first["data"]["cacheAgeMs"].as_u64().unwrap() >= 2_000);
+        assert_eq!(first["evidence"]["cacheAgeMs"], first["data"]["cacheAgeMs"]);
+        assert_eq!(first["stalenessMs"], Value::Null);
+        assert_eq!(runtime.cached_target(id).unwrap().stored_at, original);
+
+        runtime.set_target(id, JsonObject::from_iter([("name".into(), json!("after"))]));
+        assert!(runtime.cached_target(id).unwrap().stored_at > original);
+        for i in 1..crate::runtime::MAX_TARGETS {
+            runtime.set_target(format!("other:{i}"), JsonObject::new());
+        }
+        assert_eq!(preview()["data"]["target"], json!({"name":"after"}));
+        runtime.set_target("last", JsonObject::new());
+        let missing = preview();
+        assert_eq!(missing["error"]["code"], "target_not_found");
+        assert!(missing["evidence"].get("cacheAgeMs").is_none());
+    }
+
+    #[test]
     fn target_preview_rejects_include_screenshot_and_reports_read_only_non_capture_evidence() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let mut stored = JsonObject::new();
@@ -5153,6 +5175,8 @@ mod tests {
             assert_eq!(ok_res["ok"], json!(true), "{ok_args}");
             for section in [&ok_res["data"], &ok_res["evidence"]] {
                 assert_eq!(section["previewOnly"], json!(true));
+                assert_eq!(section["cacheOnly"], true);
+                assert_eq!(section["liveReadAttempted"], false);
                 assert_eq!(section["captureAttempted"], json!(false));
                 assert_eq!(section["captureProduced"], json!(false));
                 assert_eq!(section["dispatched"], json!(false));
@@ -5163,6 +5187,8 @@ mod tests {
         let missing = runtime.run_tool("target.preview", &json!({ "targetId": "point:missing" }));
         assert_eq!(missing["error"]["code"], json!("target_not_found"));
         assert_eq!(missing["evidence"]["previewOnly"], json!(true));
+        assert_eq!(missing["evidence"]["cacheOnly"], true);
+        assert_eq!(missing["evidence"]["liveReadAttempted"], false);
         assert_eq!(missing["evidence"]["captureAttempted"], json!(false));
         assert_eq!(missing["evidence"]["dispatched"], json!(false));
         assert_eq!(missing["evidence"]["verified"], json!(false));
@@ -5185,6 +5211,8 @@ mod tests {
             assert_eq!(res["error"]["code"], json!("validation_failed"), "{bad_args}");
             assert_eq!(res["evidence"]["inputPath"], json!(expected_path), "{bad_args}");
             assert_eq!(res["evidence"]["previewOnly"], json!(true));
+            assert_eq!(res["evidence"]["liveReadAttempted"], false);
+            assert!(res["evidence"].get("cacheAgeMs").is_none());
             assert_eq!(res["evidence"]["captureAttempted"], json!(false));
             assert_eq!(res["evidence"]["captureProduced"], json!(false));
             assert_eq!(res["evidence"]["dispatched"], json!(false));

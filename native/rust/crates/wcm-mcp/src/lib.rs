@@ -2273,11 +2273,28 @@ mod tests {
         let preview = server.handle(json!(3), "tools/call", &json!({
             "name":"target.preview", "arguments":{"targetId":target_id}
         }));
-        let target = &preview["result"]["structuredContent"]["summary"]["target"];
+        let content = &preview["result"]["structuredContent"];
+        assert_eq!(content["evidenceLevel"], "summary");
+        let target = &content["summary"]["target"];
         assert_eq!(target["windowHandleHash"], "fixture-window");
         assert_eq!(target["bounds"]["left"], 12);
         let audit = workflow_audit_summary(&runtime, &fresh["data"]["planId"]);
         assert_eq!(audit, json!({"observationSessionIds":fresh["data"]["observationSessionIds"]}));
+
+        let workflow = server.handle(json!(4), "tools/call", &json!({
+            "name":"workflow.run", "arguments":{"steps":[
+                {"tool":"target.preview", "arguments":{"targetId":target_id}}
+            ]}
+        }));
+        let receipt = &workflow["result"]["structuredContent"]["evidence"]["stepReceipts"]["0"]["result"];
+        assert_eq!(receipt["ok"], true);
+        assert!(receipt.get("data").is_none());
+        assert!(receipt["evidence"].get("target").is_none());
+        for fields in [&content["summary"], &content["evidence"], &receipt["evidence"]] {
+            assert_eq!(fields["cacheOnly"], true);
+            assert_eq!(fields["liveReadAttempted"], false);
+            assert!(fields["cacheAgeMs"].is_u64());
+        }
     }
 
     #[test]
@@ -2341,6 +2358,9 @@ mod tests {
         let evidence = &result["evidence"];
         assert_eq!(evidence["failedStepIndex"], 1);
         assert!(evidence["stepReceipts"]["0"]["result"].get("data").is_none());
+        let missing = &evidence["stepReceipts"]["1"]["result"];
+        assert_eq!(missing["error"]["code"], "target_not_found");
+        assert!(missing["evidence"].get("cacheAgeMs").is_none());
         let ids = &evidence["observationSessionIds"];
         assert_eq!(ids.as_object().map(|map| map.len()), Some(1));
         let audit = workflow_audit_summary(&runtime, &evidence["planId"]);
