@@ -2570,6 +2570,60 @@ mod tests {
     }
 
     #[test]
+    fn stdio_automation_step_audit_is_opt_in_queryable_and_not_repeated_on_replay() {
+        let audit_dir = WorkflowAuditDir::new();
+        let mut env = audit_dir.runtime_env();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".into(), "1".into());
+        let runtime = Runtime::new(env);
+        let server = Server::new(&runtime);
+        let tools = server.handle(json!(1), "tools/list", &json!({}));
+        let step = tools["result"]["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["name"] == "automation.step").unwrap();
+        let option = &step["inputSchema"]["properties"]["recordAudit"];
+        assert_eq!(option["type"], "boolean");
+        assert_eq!(option["default"], false);
+
+        let path = audit_dir.path.join("audit.jsonl");
+        let default = stdio_point_preview(&server, json!({"idempotencyKey":"preview-default"}));
+        assert_eq!(default["ok"], true, "{default}");
+        assert!(!path.exists());
+
+        let mut args = json!({
+            "recordAudit":true, "evidenceLevel":"standard", "idempotencyKey":"audited-preview",
+            "goal":"private-goal-fixture", "reason":"private-reason-fixture"
+        });
+        let fresh = stdio_point_preview(&server, args.clone());
+        assert_eq!(fresh["ok"], true, "{fresh}");
+        assert_eq!(fresh["evidence"]["auditRecorded"], true);
+        let audit_id = fresh["evidence"]["auditId"].as_str().unwrap();
+        assert!(!audit_id.is_empty());
+        assert_eq!(fresh["data"]["auditId"], audit_id);
+        let log = std::fs::read_to_string(&path).unwrap();
+        for field in ["goal", "reason"] {
+            assert!(!log.contains(args[field].as_str().unwrap()));
+        }
+
+        args["replayOnly"] = json!(true);
+        let replay = stdio_point_preview(&server, args.clone());
+        assert_eq!(replay["data"]["replayed"], true);
+        assert_eq!(replay["evidence"]["stepsRun"], 0);
+        assert_eq!(replay["evidence"]["sourceAuditId"], audit_id);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), log);
+
+        let query = server.handle(json!(2), "tools/call", &json!({
+            "name":"audit.query", "arguments":{
+                "action":"automation.step", "idempotencyKey":args["idempotencyKey"],
+                "includeSummary":true, "evidenceLevel":"standard"
+            }
+        }));
+        let result = &query["result"]["structuredContent"];
+        assert_eq!(result["data"]["count"], 1, "{result}");
+        let record = &result["data"]["records"][0];
+        assert_eq!(record["auditId"], audit_id);
+        assert_eq!(record["summary"]["actionDispatched"], false);
+    }
+
+    #[test]
     fn stdio_automation_window_condition_plans_and_rejects_invalid_selectors_before_resolution() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);

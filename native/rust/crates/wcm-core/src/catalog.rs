@@ -533,6 +533,10 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "expectedPlanId": { "type": "string" },
                     "idempotencyKey": idempotency_key_schema(),
                     "replayOnly": replay_only_schema(),
+                    "recordAudit": {
+                        "type": "boolean", "default": false,
+                        "description": "Append local recovery metadata after execution, including preview and failures. Use a non-sensitive idempotencyKey (up to 256 trimmed characters). Check evidence.auditRecorded and auditId. No write on dry run, rejection or replay. Missing records do not imply safe retry."
+                    },
                     "resolve": resolve_schema(),
                     "action": {
                         "type": "object",
@@ -1133,7 +1137,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "audit.query",
             title: "Query Audit",
-            description: "Query local audit records newest first. Use standard evidence for records. When scanTruncated=true, pass nextCursor as cursor even if count=0. unreadableRecords counts invalid lines on this page and, with since, missing or invalid timestamps. scanComplete requires reaching the start of the log without unreadable records on any page. Filter workflow.run by idempotencyKey with includeSummary=true. Check summary.adminRequestIds and observationSessionIds even on failure. For observe.stop only, check observationCleanupSessionId. IDs are historical. Failed runs can include summary.failedStepIndex (zero-based), failedStep and sideEffectObserved (includes uncertain dispatch). Missing IDs or a false flag do not prove retry safety.",
+            description: "Query local audit records newest first. Use standard evidence for records. When scanTruncated=true, pass nextCursor as cursor even if count=0. unreadableRecords counts invalid lines on this page and, with since, missing or invalid timestamps. scanComplete requires reaching the start of the log without unreadable records on any page. Filter by action and idempotencyKey with includeSummary=true. For automation.step (recordAudit=true), check summary.actionDispatched (null if unknown), windowEffectPossible and failedStep. For workflow.run: Check summary.adminRequestIds and observationSessionIds even on failure. For observe.stop only, check observationCleanupSessionId. IDs are historical. Failed runs can include summary.failedStepIndex (zero-based), failedStep and sideEffectObserved (includes uncertain dispatch). Missing IDs or a false flag do not prove retry safety.",
             capability: "audit.query",
             provider: "audit",
             risk: ToolRisk::Read,

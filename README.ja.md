@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.20.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.21.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -169,6 +169,18 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 ```
 
 待機は最大 4 ステップのうち 1 ステップを使い、操作と任意のプレビューの後、任意の画面取得の前に実行されます。タイムアウトすると画面取得は行いません。`evidence.conditionResult` と `actionResult` は別々に確認してください。`conditionVerified: true` は観測時の状態を示し、操作との因果関係は証明しません。再生時は過去の結果を返します。操作が送信された可能性がある場合、同じ条件で `observe.waitFor` のみを再試行します。
+
+## automation.step の応答を受け取れなかった場合
+
+初回の呼び出しで `recordAudit: true` と機密情報を含まない一意の `idempotencyKey`（前後の空白を除いて最大 256 文字）を指定します。既定では監査記録を作成しません。プレビュー操作やターゲットの解決失敗を含め、実行後にローカルに 1 件記録できます。ドライラン、事前検証での拒否、リプレイでは記録しません。`evidence.auditRecorded` と `auditId` を確認します。リプレイでは `evidence.sourceAuditId` から元の記録を参照できます。
+
+`WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY=1` を設定し、同じランタイムディレクトリで `audit.query` を呼び出します。再起動後も照会できます。
+
+```json
+{"action":"automation.step","idempotencyKey":"preview-42","includeSummary":true,"evidenceLevel":"standard"}
+```
+
+`summary.failedStep`、`actionDispatched`（null は不明）、`windowEffectPossible`（ウィンドウの復帰や状態変更の可能性）を確認します。ターゲットや操作の引数は保存されません。メモリ上のリプレイキャッシュも復元されません。記録が見つからない場合や書き込みに失敗した場合も、再実行が安全とは限りません。
 
 ## クリップボードのテキストを読む
 
