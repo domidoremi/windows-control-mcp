@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.24.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.25.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -72,6 +72,10 @@ Claude Desktop などの mcpServers クライアントは JSON で同じ実行�
 画像対応の MCP クライアントでは、選択した `windowHandleHash` または `targetId` と `includeImage: true` を指定して `screenshot.capture` を直接呼び出します。既定の要約レベルでも成功時はテキストのメタデータに続いて `image/png` ブロックを 1 件返します。使用前に `summary.captureReliable` と `summary.pngPlaceholder` を確認してください。JSON の出力予算に画像は含まれません。PNG はローカルにも保存されます。
 
 インライン形式は 1 つだけ指定できます。JSON 内の Base64 が必要な場合は、代わりに `includePixels: true` と `evidenceLevel: "standard"` を指定します。いずれもエンコード前の PNG は最大 16 MiB です。両方を省略するとメタデータのみを返します。画像ブロックは MCP の直接呼び出し専用で、ワークフロー内では使用できません。
+
+ネイティブウィンドウの一部を切り抜くには、`screenshot.capture` に `region` を指定します。例：`{"windowHandleHash":"<windowHandleHash>","region":{"left":20,"top":40,"width":320,"height":180}}`。実際に取得したフレームの左上を原点とし、物理ピクセル単位で指定します。オフセットは 0 以上の整数、幅と高さは正の整数です。DOM 対象には指定できません。実フレームを取得できない場合や矩形の一部でもフレーム外に出る場合は、呼び出しが失敗し、代替画像も全体画像も出力しません。
+
+取得時の予算はフレーム全体に適用されます。保存またはインライン出力する PNG は切り抜いた領域のみです。`captureRegion` は相対オフセットとサイズ、結果の `left` と `top` は切り抜き領域の左上の画面座標を示します。`pngDimensions` は出力サイズ、`captureFrameDimensions` はフレーム全体のサイズです。切り抜いた画像が真っ黒な場合は信頼性なしと判定されます。切り抜きによって機密情報がすべて除外される保証はありません。
 
 | タスク | 経路と既定の動作 |
 | --- | --- |

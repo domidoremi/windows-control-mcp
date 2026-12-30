@@ -128,6 +128,7 @@ fn window_capture_evidence(payload: &JsonObject) -> JsonObject {
         "windowState",
         "pngPlaceholder",
         "pngDimensions",
+        "captureRegion",
         "providerObservation",
         "dispatched",
         "verified",
@@ -175,7 +176,7 @@ fn screenshot_validation_failure(
     runtime: &Runtime,
     tool: &ToolDefinition,
     started_at: i64,
-    input_path: &'static str,
+    input_path: &str,
     message: &str,
     degraded_reason: Option<&'static str>,
 ) -> JsonObject {
@@ -888,6 +889,23 @@ impl Runtime {
                 );
             }
         };
+        let region = if let Some(value) = args.get("region") {
+            let schema = tool.input_schema["properties"]["region"].as_object().unwrap();
+            if let Some(issue) = crate::schema_validation::validate_against_schema(value, schema, "$.region") {
+                return screenshot_validation_failure(
+                    self, tool, started_at, &issue.path,
+                    "screenshot.capture.region requires nonnegative integer offsets and positive integer dimensions in pixels.",
+                    None,
+                );
+            }
+            // JSON Schema also accepts integral floating-point values such as 1.0.
+            let pixel = |name: &str| value[name].as_f64().unwrap() as u32;
+            Some(screenshot::CaptureRegion {
+                left: pixel("left"), top: pixel("top"), width: pixel("width"), height: pixel("height"),
+            })
+        } else {
+            None
+        };
         let mut window_hash = explicit_window_hash.clone().unwrap_or_default();
         let mut dom_target: Option<JsonObject> = None;
         if let Some((raw_target_id, trimmed_target_id)) = target_id_opt {
@@ -907,6 +925,13 @@ impl Runtime {
                         "$.windowHandleHash",
                         "screenshot.capture cannot combine an explicit windowHandleHash with a DOM targetId.",
                         Some("screenshot_target_window_conflict"),
+                    );
+                }
+                if region.is_some() {
+                    return screenshot_validation_failure(
+                        self, tool, started_at, "$.region",
+                        "screenshot.capture.region requires a native window, not a DOM target.",
+                        Some("screenshot_region_unsupported"),
                     );
                 }
                 dom_target = Some(target);
@@ -1025,13 +1050,14 @@ impl Runtime {
             .join(format!("shot_{}.png", trace_id()));
 
         let before_inline_capture = include_pixels.then(window::SessionSnapshot::capture);
-        match screenshot::screenshot_capture_with_options(
+        match screenshot::screenshot_capture_with_region(
             &window_hash,
             &out_path,
             screenshot::CaptureOptions {
                 minimized_strategy,
                 capture_cursor,
             },
+            region,
         ) {
             Ok(payload) => {
                 self.set_screenshot_time(now_ms(), Some(Instant::now()));
@@ -1046,12 +1072,20 @@ impl Runtime {
                 let evidence = window_capture_evidence(&payload);
                 success(tool, started_at, payload, evidence)
             }
-            Err(err) => self.windows_provider_failure(
-                tool,
-                started_at,
-                &err,
-                "Verify the target window handle with window.list and retry.",
-            ),
+            Err(err) => {
+                // Region bounds can only be validated after paying for a full native frame.
+                if region.is_some() && err.payload.get("captureFrameReadbackCompleted") == Some(&Value::Bool(true)) {
+                    self.set_screenshot_time(now_ms(), Some(Instant::now()));
+                }
+                let next_action = match err.payload.get("degradedReason").and_then(Value::as_str) {
+                    Some("capture_region_out_of_bounds") =>
+                        "Use a region entirely inside captureFrameDimensions; offsets start at the frame's top-left.",
+                    Some("capture_region_no_frame") =>
+                        "Retry when the window is visible, not minimized, and has nonempty bounds.",
+                    _ => "Verify the target window handle with window.list and retry.",
+                };
+                self.windows_provider_failure(tool, started_at, &err, next_action)
+            }
         }
     }
 }
@@ -1933,6 +1967,10 @@ mod tests {
             ),
             (json!({ "targetId": 123 }), "$.targetId", None),
             (json!({ "targetId": "   " }), "$.targetId", None),
+            (json!({ "targetId": "missing", "region": null }), "$.region", None),
+            (json!({ "windowHandleHash": "hash-a", "region": {
+                "left": 1, "top": 0, "width": 0, "height": 5,
+            }}), "$.region.width", None),
             (json!({}), "$.windowHandleHash", None),
         ] {
             let res = runtime.run_tool("screenshot.capture", &args);
@@ -2016,6 +2054,15 @@ mod tests {
             assert_eq!(conflict["evidence"]["minimizedWakeAttempted"], json!(false));
             assert_eq!(runtime.last_screenshot_timestamp(), initial_ts);
         }
+
+        let dom_region = runtime.run_tool("screenshot.capture", &json!({
+            "targetId": "dom-node", "region": {"left":0.0, "top":0, "width":1.0, "height":2},
+        }));
+        assert_eq!(dom_region["error"]["code"], "validation_failed");
+        assert_eq!(dom_region["evidence"]["inputPath"], "$.region");
+        assert_eq!(dom_region["evidence"]["degradedReason"], "screenshot_region_unsupported");
+        assert_eq!(dom_region["evidence"]["captureAttempted"], false);
+        assert_eq!(runtime.last_screenshot_timestamp(), initial_ts);
 
         // Consistent dual selector reaches the throttle check instead of failing conflict validation.
         let consistent_throttled = runtime.run_tool(

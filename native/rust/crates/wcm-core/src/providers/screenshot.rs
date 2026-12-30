@@ -32,6 +32,14 @@ pub struct CaptureOptions {
     pub capture_cursor: bool,
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub(crate) struct CaptureRegion {
+    pub left: u32,
+    pub top: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[cfg(windows)]
 impl CaptureOptions {
     pub(crate) fn for_visual_query(
@@ -143,7 +151,7 @@ mod imp {
     use windows::Win32::UI::HiDpi::PhysicalToLogicalPointForPerMonitorDPI;
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindowVisible};
 
-    use super::{CaptureOptions, MinimizedStrategy, mark_capture_not_attempted};
+    use super::{CaptureOptions, CaptureRegion, MinimizedStrategy, mark_capture_not_attempted};
     use crate::providers::ProviderError;
     use crate::providers::capture_budget::FrameByteBudget;
     use crate::providers::dpi;
@@ -1199,12 +1207,73 @@ mod imp {
 
     struct FileCaptureOutput<'a> {
         path: &'a Path,
+        region: Option<CaptureRegion>,
         target_matches: &'a dyn Fn() -> Option<bool>,
         defer_commit: bool,
         pending_path: RefCell<Option<PathBuf>>,
     }
 
+    struct PngFrame {
+        bounds: NormalizedBounds,
+        all_black: bool,
+        sha256: String,
+    }
+
+    impl CaptureRegion {
+        fn crop(self, frame: NormalizedBounds, rgba: &mut Vec<u8>) -> Result<NormalizedBounds, ProviderError> {
+            let outside = || {
+                let mut payload = JsonObject::new();
+                payload.insert("inputPath".into(), json!("$.region"));
+                payload.insert("degradedReason".into(), json!("capture_region_out_of_bounds"));
+                ProviderError::new("validation_failed", "Region must fit inside the captured window frame.", payload)
+            };
+            if self.width == 0 || self.height == 0
+                || self.left.checked_add(self.width).is_none_or(|end| end > frame.width)
+                || self.top.checked_add(self.height).is_none_or(|end| end > frame.height)
+            {
+                return Err(outside());
+            }
+            let left = frame.left.checked_add_unsigned(self.left).ok_or_else(outside)?;
+            let top = frame.top.checked_add_unsigned(self.top).ok_or_else(outside)?;
+            let pixels = (frame.width as usize).checked_mul(frame.height as usize);
+            if pixels.and_then(|n| n.checked_mul(4)) != Some(rgba.len()) {
+                return Err(ProviderError::unavailable("Window RGBA length does not match frame dimensions."));
+            }
+            // Destination rows never start after their source; compact without a second frame allocation.
+            let stride = frame.width as usize * 4;
+            let row_bytes = self.width as usize * 4;
+            for row in 0..self.height as usize {
+                let start = (self.top as usize + row) * stride + self.left as usize * 4;
+                rgba.copy_within(start..start + row_bytes, row * row_bytes);
+            }
+            rgba.truncate(row_bytes * self.height as usize);
+            Ok(NormalizedBounds {
+                left, top, width: self.width, height: self.height,
+                negative_origin: left < 0 || top < 0, empty: false,
+            })
+        }
+    }
+
     impl FileCaptureOutput<'_> {
+        fn write_frame(
+            &self, mut bounds: NormalizedBounds, mut all_black: bool,
+            rgba: &mut Vec<u8>, progress: &mut JsonObject,
+        ) -> Result<PngFrame, ProviderError> {
+            if let Some(region) = self.region {
+                progress.insert("captureRegion".into(), json!(region));
+                bounds = region.crop(bounds, rgba).map_err(|mut err| {
+                    err.payload.insert("captureStage".into(), json!("output_region"));
+                    err.payload.insert("captureOutputCompleted".into(), json!(false));
+                    err
+                })?;
+                all_black = is_black_frame(rgba, bounds.width, bounds.height);
+                progress.insert("allBlackFrame".into(), json!(all_black));
+            }
+            let sha256 = self.write(bounds.width, bounds.height, rgba)?;
+            progress.insert("captureOutputDelivered".into(), json!(true));
+            Ok(PngFrame { bounds, all_black, sha256 })
+        }
+
         fn check(&self, phase: &str) -> Result<(), ProviderError> {
             match (self.target_matches)() {
                 Some(true) => Ok(()),
@@ -1358,12 +1427,12 @@ mod imp {
         let (wgc_result, wgc_cleanup) = validate_wgc_cleanup(wgc_result, wgc_cleanup, frame_budget)?;
         // 1. Primary path: Windows 11 WGC + D3D11 hardware-accelerated background capture.
         let (wgc_error, wgc_returned_black) = match wgc_result {
-            Ok(frame) => {
+            Ok(mut frame) => {
                 let all_black = is_black_frame(&frame.rgba, frame.width, frame.height);
                 if !all_black || (frame.width <= 1 && frame.height <= 1) {
-                    let frame_evidence = |delivered| {
+                    let mut progress = {
                         let mut progress = completed_frame_evidence(
-                            frame.width, frame.height, frame.rgba.len(), false, delivered,
+                            frame.width, frame.height, frame.rgba.len(), false, false,
                             Some(frame_budget),
                         );
                         progress.insert("allBlackFrame".to_string(), json!(all_black));
@@ -1374,27 +1443,30 @@ mod imp {
                         progress.insert("wgcCleanup".into(), json!(wgc_cleanup));
                         progress
                     };
-                    let png_sha256 = output.write(frame.width, frame.height, &frame.rgba)
+                    let captured = NormalizedBounds { width: frame.width, height: frame.height, ..bounds };
+                    let png = output.write_frame(captured, all_black, &mut frame.rgba, &mut progress)
                         .map_err(|mut err| {
-                            err.payload.extend(frame_evidence(false));
+                            err.payload.extend(std::mem::take(&mut progress));
                             err.payload.insert("route".to_string(), json!("wgc-d3d11"));
                             err.payload.insert("captureRoute".to_string(), json!("wgc-d3d11"));
                             err
                         })?;
                     return Ok(CaptureOutcome {
-                        png_sha256,
+                        png_sha256: png.sha256,
                         route: "wgc-d3d11",
                         method: "wgc-d3d11-capture",
-                        reliable: !all_black,
+                        reliable: !png.all_black,
                         background_safe: true,
-                        width: frame.width,
-                        height: frame.height,
-                        left: bounds.left,
-                        top: bounds.top,
-                        warning: all_black.then_some("blank_or_black_frame_detected"),
-                        degraded_reason: all_black.then_some("wgc_black_frame"),
+                        width: png.bounds.width,
+                        height: png.bounds.height,
+                        left: png.bounds.left,
+                        top: png.bounds.top,
+                        warning: png.all_black.then_some("blank_or_black_frame_detected"),
+                        degraded_reason: png.all_black.then_some(if output.region.is_some() {
+                            "capture_region_black"
+                        } else { "wgc_black_frame" }),
                         intrusive_fallback_required: false,
-                        capture_progress: frame_evidence(true),
+                        capture_progress: progress,
                     });
                 }
                 (Some("WGC returned an all-black frame.".to_string()), true)
@@ -1428,12 +1500,16 @@ mod imp {
     }
 
     fn write_print_window_frame(
-        output: &FileCaptureOutput<'_>, frame: PrintWindowFrame, wgc_returned_black: bool,
+        output: &FileCaptureOutput<'_>, mut frame: PrintWindowFrame, wgc_returned_black: bool,
         wgc_error: Option<String>, wgc_cleanup: JsonObject, frame_budget: FrameByteBudget,
     ) -> Result<CaptureOutcome, ProviderError> {
-        let png_sha256 = output.write(frame.bounds.width, frame.bounds.height, &frame.rgba)
+        let mut capture_progress = print_window_frame_evidence(&frame, false, frame_budget);
+        attach_print_window_source_dimensions(
+            &mut capture_progress, frame.source_dimensions, (frame.bounds.width, frame.bounds.height),
+        );
+        let png = output.write_frame(frame.bounds, frame.all_black, &mut frame.rgba, &mut capture_progress)
             .map_err(|mut error| {
-                error.payload.extend(print_window_frame_evidence(&frame, false, frame_budget));
+                error.payload.extend(std::mem::take(&mut capture_progress));
                 error.payload.insert("route".to_string(), json!("print-window"));
                 error.payload.insert("captureRoute".to_string(), json!("print-window"));
                 error.payload.insert("wgcError".to_string(), json!(wgc_error));
@@ -1443,37 +1519,32 @@ mod imp {
                     "width": frame.bounds.width, "height": frame.bounds.height,
                 }));
                 error.payload.insert("printWindowFrameProduced".to_string(), json!(true));
-                attach_print_window_source_dimensions(
-                    &mut error.payload, frame.source_dimensions, (frame.bounds.width, frame.bounds.height),
-                );
                 error
             })?;
-        let degraded = if frame.all_black {
+        let degraded = if png.all_black && !frame.all_black {
+            "capture_region_black"
+        } else if frame.all_black {
             "background_capture_unavailable_or_black"
         } else if wgc_returned_black {
             "wgc_black_frame_used_print_window"
         } else {
             "wgc_unavailable_used_print_window"
         };
-        let mut capture_progress = print_window_frame_evidence(&frame, true, frame_budget);
-        attach_print_window_source_dimensions(
-            &mut capture_progress, frame.source_dimensions, (frame.bounds.width, frame.bounds.height),
-        );
         capture_progress.insert("wgcCleanup".into(), serde_json::Value::Object(wgc_cleanup));
         if let Some(message) = wgc_error {
             capture_progress.insert("wgcError".into(), serde_json::Value::String(message));
         }
         Ok(CaptureOutcome {
-            png_sha256,
+            png_sha256: png.sha256,
             route: "print-window",
             method: "print-window-render-full-content",
-            reliable: !frame.all_black,
+            reliable: !png.all_black,
             background_safe: true,
-            width: frame.bounds.width,
-            height: frame.bounds.height,
-            left: frame.bounds.left,
-            top: frame.bounds.top,
-            warning: Some(if frame.all_black { "blank_or_black_frame_detected" } else { degraded }),
+            width: png.bounds.width,
+            height: png.bounds.height,
+            left: png.bounds.left,
+            top: png.bounds.top,
+            warning: Some(if png.all_black { "blank_or_black_frame_detected" } else { degraded }),
             degraded_reason: Some(degraded),
             intrusive_fallback_required: frame.all_black,
             capture_progress,
@@ -1492,6 +1563,13 @@ mod imp {
         output_path: &Path,
         options: CaptureOptions,
     ) -> Result<JsonObject, ProviderError> {
+        screenshot_capture_with_region(window_handle_hash, output_path, options, None)
+    }
+
+    pub(crate) fn screenshot_capture_with_region(
+        window_handle_hash: &str, output_path: &Path, options: CaptureOptions,
+        region: Option<CaptureRegion>,
+    ) -> Result<JsonObject, ProviderError> {
         let before = SessionSnapshot::capture();
         let target = visual_target_by_hash(window_handle_hash);
         let minimized = || target.map(|(hwnd, _)| unsafe { IsIconic(hwnd) }.as_bool());
@@ -1499,6 +1577,7 @@ mod imp {
         let mut wake = None;
         let output = FileCaptureOutput {
             path: output_path,
+            region,
             target_matches: &|| visual_target_by_hash(window_handle_hash).map(|current| Some(current) == target),
             defer_commit: true,
             pending_path: RefCell::new(None),
@@ -1679,7 +1758,14 @@ mod imp {
         output: &FileCaptureOutput<'_>, progress: &mut JsonObject, reason: &'static str,
     ) -> Result<String, ProviderError> {
         progress.insert("allBlackFrame".to_string(), serde_json::Value::Null);
-        output.write(1, 1, &[0; 4]).map_err(|mut error| {
+        let result = if let Some(region) = output.region {
+            progress.insert("captureRegion".into(), json!(region));
+            progress.insert("degradedReason".into(), json!("capture_region_no_frame"));
+            Err(ProviderError::unavailable("A region requires a real window frame, not a placeholder."))
+        } else {
+            output.write(1, 1, &[0; 4])
+        };
+        result.map_err(|mut error| {
             error.payload.extend(progress.clone());
             error.payload.insert("route".to_string(), json!("none"));
             error.payload.insert("captureOutputCompleted".to_string(), json!(false));
@@ -1893,7 +1979,7 @@ mod imp {
         include!("screenshot_win32_tests.rs");
 
         fn stable_output(path: &Path) -> FileCaptureOutput<'_> {
-            FileCaptureOutput { path, target_matches: &|| Some(true), defer_commit: false, pending_path: RefCell::new(None) }
+            FileCaptureOutput { path, region: None, target_matches: &|| Some(true), defer_commit: false, pending_path: RefCell::new(None) }
         }
 
         // The observer runs only after real capture and its metadata have completed.
@@ -2383,7 +2469,15 @@ pub use imp::{
 #[cfg(windows)]
 pub(crate) use imp::{VisualCapture, VisualWait, capture_bound_frame, capture_checked_frame, capture_interaction_frame, fallback_identity_error, worker_identity_error};
 #[cfg(windows)]
-pub(crate) use imp::{attach_print_window_source_dimensions, serve_print_window_worker};
+pub(crate) use imp::{attach_print_window_source_dimensions, screenshot_capture_with_region, serve_print_window_worker};
+
+#[cfg(not(windows))]
+pub(crate) fn screenshot_capture_with_region(
+    window_handle_hash: &str, output_path: &std::path::Path, options: CaptureOptions,
+    _region: Option<CaptureRegion>,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    screenshot_capture_with_options(window_handle_hash, output_path, options)
+}
 
 #[cfg(not(windows))]
 pub fn screenshot_capture(

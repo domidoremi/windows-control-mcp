@@ -1950,6 +1950,67 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_region_schema_accepts_integral_pixels_with_each_inline_format() {
+        let tool = wcm_core::tool_by_name("screenshot.capture").unwrap();
+        for option in ["includeImage", "includePixels"] {
+            let args = json!({
+                "targetId":"fixture", (option):true,
+                "region":{"left":0.0, "top":0, "width":1.0, "height":1}
+            });
+            assert!(schema_validation::validate_mcp_tool_arguments(&tool, &args).is_none(), "{option}");
+        }
+    }
+
+    #[test]
+    fn screenshot_region_rejected_before_capture_in_direct_calls_and_workflow_dry_runs() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let reject = |region: Value, suffix: &str| {
+            let args = json!({"targetId":"missing-fixture", "region":region});
+            let mut direct = args.clone();
+            direct["includeImage"] = json!(true);
+            let workflow = json!({"dryRun":true, "steps":[{"tool":"screenshot.capture", "arguments":args}]});
+            for (name, arguments, prefix) in [
+                ("screenshot.capture", direct, "$.region"),
+                ("workflow.run", workflow, "$.steps[0].arguments.region"),
+            ] {
+                let params = json!({"name":name, "arguments":arguments});
+                let response = server.handle(json!(1), "tools/call", &params);
+                let reply = &response["result"];
+                assert_eq!(reply["isError"], true, "{params}");
+                assert!(reply["content"].as_array().unwrap().iter().all(|block| block["type"] != "image"));
+                let failure = &reply["structuredContent"];
+                assert_eq!(failure["error"]["code"], "validation_failed", "{params}");
+                let evidence = &failure["evidence"];
+                assert_eq!(evidence["inputPath"], format!("{prefix}{suffix}"), "{params}");
+                assert_eq!(evidence["captureAttempted"], false);
+                if name == "workflow.run" {
+                    assert_eq!(evidence["stepsRun"], 0);
+                } else {
+                    assert_eq!(evidence["captureProduced"], false);
+                }
+            }
+        };
+        reject(Value::Null, "");
+        let valid = json!({"left":0, "top":0, "width":1, "height":1});
+        for (key, below_min) in [("left", -1), ("top", -1), ("width", 0), ("height", 0)] {
+            let path = format!(".{key}");
+            let mut missing = valid.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            reject(missing, &path);
+            for value in [json!(below_min), json!(1.5), json!(u64::from(u32::MAX) + 1)] {
+                let mut invalid = valid.clone();
+                invalid[key] = value;
+                reject(invalid, &path);
+            }
+        }
+        let mut extra = valid;
+        extra["right"] = json!(1);
+        reject(extra, ".right");
+    }
+
+    #[test]
     fn screenshot_image_is_capture_only_and_invalid_options_fail_before_capture() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);

@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.24.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.25.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -72,6 +72,10 @@ Restart the client after configuration changes.
 To display the PNG directly in an image-capable MCP client, call `screenshot.capture` with `includeImage: true` and the selected `windowHandleHash` or `targetId`. Even at summary level, success returns text metadata followed by one `image/png` block. Check `summary.captureReliable` and `summary.pngPlaceholder` before relying on it. The JSON output budget excludes the image. The PNG file is still saved locally.
 
 Use only one inline format. For Base64 in JSON, use `includePixels: true` with `evidenceLevel: "standard"` instead. Both formats have a 16 MiB PNG limit before encoding. Omit both options for metadata only. Image blocks are available on direct MCP calls only, not inside workflows.
+
+To crop a native window, pass `region` to `screenshot.capture`, e.g. `{"windowHandleHash":"<windowHandleHash>","region":{"left":20,"top":40,"width":320,"height":180}}`. Use physical pixels from the top-left of the actual captured frame. Offsets must be nonnegative integers and dimensions must be positive integers. DOM targets do not support `region`. If no real frame is available or any part of the rectangle falls outside it, the call fails without returning a placeholder or the full image.
+
+The full-frame capture budget still applies. Only the cropped PNG is saved or sent inline. `captureRegion` reports the relative offsets and size; the result’s `left` and `top` give the crop’s top-left corner in screen coordinates. `pngDimensions` describes the output and `captureFrameDimensions` the full frame. An all-black crop is marked unreliable. Cropping does not guarantee that sensitive information is excluded.
 
 | Task | Route and default behavior |
 | --- | --- |

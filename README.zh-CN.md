@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.24.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.25.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -72,6 +72,10 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 支持图片的 MCP 客户端可直接调用 `screenshot.capture`，传入选定的 `windowHandleHash` 或 `targetId` 和 `includeImage: true`。即使使用默认摘要，成功时也会先返回文本元数据，再返回一个 `image/png` 图片块。使用前检查 `summary.captureReliable` 和 `summary.pngPlaceholder`。JSON 输出预算不含图片，PNG 仍会保存到本地。
 
 两种内联格式只能选一种。需要 JSON 中的 Base64 时，改用 `includePixels: true` 和 `evidenceLevel: "standard"`。两种格式的 PNG 编码前均不得超过 16 MiB。省略两项则只返回元数据。图片块仅支持 MCP 直接调用，工作流步骤不支持。
+
+要截取原生窗口的局部区域，可向 `screenshot.capture` 传入 `region`，例如 `{"windowHandleHash":"<windowHandleHash>","region":{"left":20,"top":40,"width":320,"height":180}}`。以实际捕获帧的左上角为原点，单位为物理像素。偏移量必须是非负整数，宽高必须是正整数。DOM 目标不支持 `region`。未取得真实帧或矩形任何部分越界时，调用失败，不输出占位图或整图。
+
+捕获仍按整帧计算预算，保存和内联输出的 PNG 仅含裁剪区域。`captureRegion` 记录相对偏移和尺寸，结果中的 `left` 和 `top` 是裁剪区域左上角的屏幕坐标。`pngDimensions` 表示输出尺寸，`captureFrameDimensions` 表示整帧尺寸。裁剪后全黑的图像会标记为不可靠。裁剪不能保证排除敏感信息。
 
 | 任务 | 路径与默认行为 |
 | --- | --- |

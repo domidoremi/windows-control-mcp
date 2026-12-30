@@ -780,6 +780,18 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "windowHandleHash": { "type": "string", "description": "When combined with targetId, the target must identify the same window after trimming and ignoring ASCII case. Omit for DOM targets. Conflicts stop before wake or capture." },
                     "targetId": { "type": "string" },
+                    "region": {
+                        "type": "object",
+                        "description": "Optional rectangle in pixels from the top-left of the actual captured window frame. The entire rectangle must fit; out-of-bounds regions are rejected, not clipped. Capture still uses the full-frame budget. Only the selected pixels appear in the saved and inline PNG. Not supported for DOM targets.",
+                        "properties": {
+                            "left": { "type": "integer", "minimum": 0, "maximum": u32::MAX },
+                            "top": { "type": "integer", "minimum": 0, "maximum": u32::MAX },
+                            "width": { "type": "integer", "minimum": 1, "maximum": u32::MAX },
+                            "height": { "type": "integer", "minimum": 1, "maximum": u32::MAX }
+                        },
+                        "required": ["left", "top", "width", "height"],
+                        "additionalProperties": false
+                    },
                     "includePixels": { "type": "boolean", "default": false, "description": "Read the completed PNG into data.pngBase64. Use evidenceLevel=standard or debug for pixels. The summary reports only pngBase64Length for the encoded image. The PNG limit is 16 MiB before Base64 encoding. For window captures, check pngDimensions and skip transparent 1x1 placeholders (pngPlaceholder=true, allBlackFrame=null). Read, size, content or budget failure returns an error with capture evidence and captureOutputDelivered=false. Compare bytes and pngBytesRead for inline_png_size_mismatch. inline_png_content_mismatch means the SHA-256 check could not confirm the saved content. pngInlinePrepared reports local preparation only." },
                     "captureCursor": { "type": "boolean", "default": false, "description": "Request cursor inclusion on WGC only. wgcCursorSettingAcknowledged reports setter success, failure or null when not attempted. Check captureRoute separately. Cursor pixels are not verified." },
                     "minimizedStrategy": {
