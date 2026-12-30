@@ -1269,12 +1269,12 @@ mod tests {
         use windows::Win32::Graphics::Gdi::{
             BeginPaint, CreateFontW, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
             EndPaint, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY,
-            FillRect, GetStockObject, HBRUSH, HGDIOBJ, PAINTSTRUCT, SelectObject, SetBkColor,
-            SetTextColor, WHITE_BRUSH,
+            FillRect, GdiFlush, GetStockObject, HBRUSH, HGDIOBJ, InvalidateRect, PAINTSTRUCT,
+            SelectObject, SetBkColor, SetTextColor, UpdateWindow, WHITE_BRUSH,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_BOTTOM, MSG,
-            PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+            HWND_BOTTOM, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
             SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow, TranslateMessage, WM_PAINT,
             WNDCLASSW, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
         };
@@ -1300,6 +1300,10 @@ mod tests {
             }
         }
 
+        thread_local! {
+            static LABEL_PAINTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+
         unsafe extern "system" fn ocr_wnd_proc(
             hwnd: HWND,
             msg: u32,
@@ -1309,14 +1313,10 @@ mod tests {
             if msg == WM_PAINT {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-                let mut rc = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 360,
-                    bottom: 140,
-                };
+                let mut rc = RECT::default();
+                let sized = unsafe { GetClientRect(hwnd, &mut rc) }.is_ok();
                 let brush = HBRUSH(unsafe { GetStockObject(WHITE_BRUSH) }.0);
-                let _ = unsafe { FillRect(hdc, &rc, brush) };
+                let filled = unsafe { FillRect(hdc, &rc, brush) } != 0;
                 let font_name: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
                 let font = unsafe {
                     CreateFontW(
@@ -1340,18 +1340,19 @@ mod tests {
                 let _ = unsafe { SetTextColor(hdc, COLORREF(0x0000_0000)) };
                 let _ = unsafe { SetBkColor(hdc, COLORREF(0x00FF_FFFF)) };
                 let mut label: Vec<u16> = "HELLO".encode_utf16().collect();
-                let _ = unsafe {
+                let height = unsafe {
                     DrawTextW(hdc, &mut label, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
                 };
                 let _ = unsafe { SelectObject(hdc, prev) };
                 let _ = unsafe { DeleteObject(HGDIOBJ(font.0)) };
-                let _ = unsafe { EndPaint(hwnd, &ps) };
+                let ended = unsafe { EndPaint(hwnd, &ps) }.as_bool();
+                LABEL_PAINTED.set(sized && filled && height > 0 && ended);
                 return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
-        let (tx, rx) = mpsc::channel::<isize>();
+        let (tx, rx) = mpsc::channel::<Result<isize, String>>();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let handle = thread::spawn(move || {
@@ -1382,7 +1383,7 @@ mod tests {
                     None,
                 )
             }) else {
-                let _ = tx.send(0);
+                let _ = tx.send(Err("OCR fixture window creation failed".into()));
                 return;
             };
             let _window_guard = TestWindow(hwnd);
@@ -1398,7 +1399,21 @@ mod tests {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 )
             };
-            let _ = tx.send(hwnd.0 as isize);
+            // Require a fresh synchronous WM_PAINT and compositor flush before WGC starts.
+            LABEL_PAINTED.set(false);
+            if !unsafe { InvalidateRect(Some(hwnd), None, false) }.as_bool()
+                || !unsafe { UpdateWindow(hwnd) }.as_bool()
+                || !LABEL_PAINTED.get()
+                || !unsafe { GdiFlush() }.as_bool()
+            {
+                let _ = tx.send(Err("OCR fixture label paint or GDI flush failed".into()));
+                return;
+            }
+            if let Err(err) = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() } {
+                let _ = tx.send(Err(format!("OCR fixture DwmFlush failed: {err}")));
+                return;
+            }
+            let _ = tx.send(Ok(hwnd.0 as isize));
             let mut msg = MSG::default();
             while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
                 while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -1410,11 +1425,10 @@ mod tests {
         });
         let mut resources = TestResources { stop, worker: Some(handle) };
 
-        let raw = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let raw = rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
         assert_ne!(raw, 0);
         let hwnd = HWND(raw as *mut std::ffi::c_void);
         let hash = crate::providers::window::hash_handle_from_hwnd(hwnd);
-        thread::sleep(Duration::from_millis(120));
 
         let mut q = JsonObject::new();
         q.insert("windowHandleHash".to_string(), serde_json::json!(hash));
