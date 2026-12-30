@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.18.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.19.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -152,6 +152,12 @@ Set `verify.expected` on `automation.step` to wait for a visible top-level windo
 ```
 
 The wait uses one of the four steps, after the action and optional preview, before an optional screenshot. A timeout stops the screenshot. Check `evidence.conditionResult` and `actionResult` separately. `conditionVerified: true` confirms what was observed, not which action caused it. Replay returns the historical result. If the action may have run, retry only `observe.waitFor` with the same condition arguments.
+
+## Read clipboard text
+
+By default, `clipboard.get` returns only metadata. Check `summary.clipboard.textAvailable` first: false means Windows offers no Unicode text format; true with `length=0` means the text is empty. Other formats may still be present.
+
+For text, pass `{"includeText":true,"maxChars":2000,"evidenceLevel":"standard"}` and read `data.clipboard.text`. The full length (`length`), limit (`maxChars`) and returned length (`returnedLength`) count UTF-16 code units. A prefix never splits a surrogate pair: with a limit of 2, `A😀B` returns `A`, `returnedLength=1` and `truncated=true`. This flag describes the read limit only. The default summary may further shorten text to a `textPreview`.
 
 ## Runtime controls
 

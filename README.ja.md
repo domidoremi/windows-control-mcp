@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.18.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.19.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -152,6 +152,12 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 ```
 
 待機は最大 4 ステップのうち 1 ステップを使い、操作と任意のプレビューの後、任意の画面取得の前に実行されます。タイムアウトすると画面取得は行いません。`evidence.conditionResult` と `actionResult` は別々に確認してください。`conditionVerified: true` は観測時の状態を示し、操作との因果関係は証明しません。再生時は過去の結果を返します。操作が送信された可能性がある場合、同じ条件で `observe.waitFor` のみを再試行します。
+
+## クリップボードのテキストを読む
+
+`clipboard.get` は既定でメタデータのみを返します。`summary.clipboard.textAvailable` が false なら Windows で Unicode テキスト形式を利用できません。true かつ `length=0` なら空文字列です。他の形式のデータが残っている場合があります。
+
+本文を取得するには `{"includeText":true,"maxChars":2000,"evidenceLevel":"standard"}` を指定し、`data.clipboard.text` を参照します。全文の長さ（`length`）、上限（`maxChars`）、取得した長さ（`returnedLength`）の単位は UTF-16 コード単位です。サロゲートペアを分割しないため、上限が 2 の場合、`A😀B` からは `A` を返し、`returnedLength=1`、`truncated=true` になります。`truncated` は読み取り時の切り詰めのみを表し、既定の要約ではさらに `textPreview` に短縮されることがあります。
 
 ## 実行時制御
 
