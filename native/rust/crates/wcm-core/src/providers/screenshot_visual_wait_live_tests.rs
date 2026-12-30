@@ -225,6 +225,21 @@ impl Drop for FixtureResources {
     }
 }
 
+fn present_transition_fixture(hwnd: HWND) -> Result<(), String> {
+    if !unsafe { InvalidateRect(Some(hwnd), None, false) }.as_bool()
+        || !unsafe { UpdateWindow(hwnd) }.as_bool()
+    {
+        return Err("visual wait fixture paint failed".to_string());
+    }
+    // UpdateWindow runs WM_PAINT synchronously, but does not wait for composition.
+    // Finish the drawing thread's batch and the pending present before notifying WGC's caller.
+    if !unsafe { windows::Win32::Graphics::Gdi::GdiFlush() }.as_bool() {
+        return Err("visual wait fixture GdiFlush failed".to_string());
+    }
+    unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }
+        .map_err(|err| format!("visual wait fixture DwmFlush failed: {err}"))
+}
+
 fn run_transition_fixture(
     revealed: bool,
     stop: Arc<AtomicBool>,
@@ -266,7 +281,11 @@ fn run_transition_fixture(
     }
     .map_err(|error| error.to_string())?;
     let hwnd = resources.hwnd;
-    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, if revealed { 1 } else { 0 }) };
+    let marker_state = if revealed { 1 } else { 0 };
+    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, marker_state) };
+    if unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } != marker_state {
+        return Err("initial visual wait marker state did not match".to_string());
+    }
     let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
     unsafe {
         SetWindowPos(
@@ -280,11 +299,7 @@ fn run_transition_fixture(
         )
     }
     .map_err(|error| error.to_string())?;
-    if !unsafe { InvalidateRect(Some(hwnd), None, false) }.as_bool()
-        || !unsafe { UpdateWindow(hwnd) }.as_bool()
-    {
-        return Err("initial visual wait fixture paint failed".to_string());
-    }
+    present_transition_fixture(hwnd)?;
     ready
         .send(Ok(hwnd.0 as isize))
         .map_err(|error| error.to_string())?;
@@ -300,11 +315,10 @@ fn run_transition_fixture(
             let outcome = match command.mutation {
                 FixtureMutation::Reveal => {
                     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1) };
-                    if unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } != 1
-                        || !unsafe { InvalidateRect(Some(hwnd), None, false) }.as_bool()
-                        || !unsafe { UpdateWindow(hwnd) }.as_bool()
-                    {
-                        Err("visual wait reveal or paint acknowledgement failed".to_string())
+                    if unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } != 1 {
+                        Err("visual wait reveal acknowledgement failed".to_string())
+                    } else if let Err(error) = present_transition_fixture(hwnd) {
+                        Err(error)
                     } else {
                         Ok(json!({
                             "mutation": "reveal", "revealStateReadback": true,
