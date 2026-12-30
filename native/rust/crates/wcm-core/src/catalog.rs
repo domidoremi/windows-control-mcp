@@ -764,7 +764,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "window.list",
             title: "List Windows",
-            description: "List top-level windows through the Rust Win32 provider. An unreadable or possibly truncated title has titleReadComplete=false. When filtering by title or excluding untitled windows, an unknown title sets titleFilterComplete=false and observationCompleted=false independently of the result limit.",
+            description: "List visible top-level windows through the Rust Win32 provider. Combine processId, titleContains and className before applying limit. An unreadable or possibly truncated title has titleReadComplete=false. When a possible match needs that title, titleFilterComplete=false and observationCompleted=false independently of the result limit.",
             capability: "window.read",
             provider: "windows-rust",
             risk: ToolRisk::Read,
@@ -777,6 +777,10 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "processId": process_id_schema(
                         "Return only windows owned by this process. Combine with titleContains and includeUntitled before applying limit. A complete search with exactly one match returns summary.windowHandleHash. An unreadable process ID on a possible match sets processIdFilterComplete=false and observationCompleted=false. Windows can reuse process IDs after exit."
                     ),
+                    "className": {
+                        "type": "string", "minLength": 1, "pattern": "\\S",
+                        "description": "Exact, case-sensitive Win32 class name, as in window_present and window_absent. Spaces are significant. A complete search with exactly one match returns summary.windowHandleHash. An unreadable class on a possible match sets classNameFilterComplete=false and observationCompleted=false."
+                    },
                     "titleContains": {
                         "type": "string", "minLength": 1,
                         "description": "Match a non-blank literal substring before applying limit. ASCII letters ignore case. Spaces are significant. Only readable matching titles qualify, even with includeUntitled=true. A complete search with exactly one match returns summary.windowHandleHash. Use standard evidence for the full rows."
