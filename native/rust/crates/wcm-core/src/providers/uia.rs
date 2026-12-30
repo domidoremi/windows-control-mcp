@@ -451,6 +451,18 @@ mod imp {
         fn matches(
             &self, el: &IUIAutomationElement, budget: &mut TraversalBudget<impl Fn() -> Instant>,
         ) -> Result<bool, ProviderError> {
+            let name_matches = |budget: &mut TraversalBudget<_>| {
+                budget.read("CurrentName", || unsafe { el.CurrentName() }
+                    .map(|b| self.matches_name(&b.to_string()))
+                    .map_err(|err| ProviderError::unavailable(format!("UIA Name read failed: {err}"))))
+                    .map(|matched| matched == Some(true))
+            };
+            // Unrelated controls can lack a usable runtime ID. Exclude other names
+            // before reading identity when revalidating an exact target.
+            let check_name_first = self.exact_name && self.runtime_id_hash.is_some();
+            if check_name_first && !name_matches(budget)? {
+                return Ok(false);
+            }
             if let Some(expected_rid) = self.runtime_id_hash
                 && budget.read("GetRuntimeId", || element_runtime_id_hash(el))?
                     .is_none_or(|actual| !actual.eq_ignore_ascii_case(expected_rid))
@@ -481,13 +493,8 @@ mod imp {
                     return Ok(false);
                 }
             }
-            if self.name.is_some() {
-                let actual = budget.read("CurrentName", || unsafe { el.CurrentName() }
-                    .map(|b| b.to_string())
-                    .map_err(|err| ProviderError::unavailable(format!("UIA Name read failed: {err}"))))?;
-                if actual.is_none_or(|value| !self.matches_name(&value)) {
-                    return Ok(false);
-                }
+            if !check_name_first && self.name.is_some() {
+                return name_matches(budget);
             }
             Ok(true)
         }

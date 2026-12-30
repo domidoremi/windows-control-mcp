@@ -206,6 +206,13 @@ fn owned_desktop_native_capture_and_semantic_probe() {
                 ProviderError::unavailable("Controlled UIA query did not return a target.")
             })?;
             let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
+            let exact = runtime.run_tool("target.resolve", &json!({
+                "kind":"uia", "windowHandleHash":hash, "timeoutMs":1_000,
+                "query":{"controlType":"Button", "nameExact":"Commit marker"},
+            }));
+            if exact["ok"] != true {
+                return Err(ProviderError::new("verification_failed", "Exact button lookup failed.", exact));
+            }
             let mut legacy_target = button.clone();
             legacy_target.insert("route".to_string(), json!("uia"));
             runtime.set_target("owned-control-button", legacy_target);
@@ -231,6 +238,14 @@ fn owned_desktop_native_capture_and_semantic_probe() {
                 thread::sleep(Duration::from_millis(20));
             };
             let second = crate::providers::screenshot::capture_window_rgba(&hash)?;
+            // The click extends the button name without replacing its HWND. A substring lookup
+            // still sees that button, but must not relax the earlier exact target's constraint.
+            let renamed = runtime.run_tool("target.resolve", &json!({
+                "kind":"uia", "timeoutMs":1_000, "query":query,
+            }));
+            let stale = runtime.run_tool("action.click", &json!({
+                "targetId":exact["data"]["targetId"], "timeoutMs":1_000,
+            }));
             let first_marker = first
                 .rgba
                 .as_chunks::<4>()
@@ -253,6 +268,15 @@ fn owned_desktop_native_capture_and_semantic_probe() {
                 "afterMarkerPixels": second_marker,
                 "invoke": invoked,
                 "legacyActionResult": legacy_action,
+                "exactMatch": exact["data"]["target"]["nameMatch"],
+                "renamedButton": renamed["data"]["target"]["name"],
+                "sameRuntimeId": button["runtimeIdHash"].is_string()
+                    && exact["data"]["target"]["runtimeIdHash"] == button["runtimeIdHash"]
+                    && renamed["data"]["target"]["runtimeIdHash"] == button["runtimeIdHash"],
+                "staleCode": stale["error"]["code"],
+                "staleMessage": stale["error"]["message"],
+                "staleReadError": stale["evidence"]["providerReadError"],
+                "staleDispatched": stale["evidence"]["dispatched"],
                 "expectedTitleObserved": title == CLICKED_TITLE,
                 "visualChangeObserved": first.rgba != second.rgba,
                 "expectedMarkerResultVerified": first_marker > 32 && second_marker > 32
@@ -311,6 +335,11 @@ fn owned_desktop_native_capture_and_semantic_probe() {
     assert_eq!(result["expectedTitleObserved"], json!(true));
     assert_eq!(result["visualChangeObserved"], json!(true));
     assert_eq!(result["expectedMarkerResultVerified"], json!(true));
+    assert_eq!(result["exactMatch"], "exact");
+    assert_eq!(result["renamedButton"], "Commit marker again");
+    assert_eq!(result["sameRuntimeId"], true);
+    assert_eq!(result["staleCode"], "stale_target", "{} / {}", result["staleMessage"], result["staleReadError"]);
+    assert_eq!(result["staleDispatched"], false);
     assert_eq!(observation["foregroundPreserved"], json!(true));
     assert_eq!(observation["cursorPreserved"], json!(true));
 }
@@ -340,6 +369,10 @@ fn isolated_control_fixture() {
     unsafe extern "system" fn proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         if message == WM_COMMAND && wp.0 & 0xffff == 77 {
             CLICKED.store(true, Ordering::Release);
+            let renamed = wide("Commit marker again");
+            if lp.0 != 0 {
+                let _ = unsafe { SetWindowTextW(HWND(lp.0 as *mut _), PCWSTR(renamed.as_ptr())) };
+            }
             let title = wide(CLICKED_TITLE);
             let _ = unsafe { SetWindowTextW(hwnd, PCWSTR(title.as_ptr())) };
             let _ = unsafe { InvalidateRect(Some(hwnd), None, true) };
