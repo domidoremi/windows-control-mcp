@@ -726,20 +726,6 @@ mod imp {
         }
     }
 
-    fn walk_and_find(
-        walker: &IUIAutomationTreeWalker,
-        root: IUIAutomationElement,
-        query: &UiaQuery<'_>,
-        scope: UiaSearchScope,
-        deadline: Instant,
-    ) -> WalkOutcome {
-        walk_breadth_first(
-            root, scope, query.index, TraversalBudget { deadline, now: Instant::now, crossed_by: None },
-            |node, budget| query.matches(node, budget),
-            |node, step| walk_element(walker, node, step),
-        )
-    }
-
     fn walk_breadth_first<T, F: Fn() -> Instant>(
         root: T, scope: UiaSearchScope, index: usize, mut budget: TraversalBudget<F>,
         mut matches_query: impl FnMut(&T, &mut TraversalBudget<F>) -> Result<bool, ProviderError>,
@@ -859,24 +845,27 @@ mod imp {
         deadline: Instant,
     }
 
-    fn find_element(
+    struct WindowSearch {
+        outcome: WalkOutcome,
+        resolved_hash: Option<String>,
+        root_scope: &'static str,
+        deadline: Instant,
+    }
+
+    fn search_window(
         automation: &IUIAutomation,
-        query: &UiaQuery<'_>,
+        window_handle_hash: Option<&str>,
         timeout_ms: u64,
-    ) -> Result<(ResolvedElement, u64, WalkOutcome), ProviderError> {
+        scope: UiaSearchScope,
+        index: usize,
+        matches: impl FnMut(&IUIAutomationElement, &mut TraversalBudget<fn() -> Instant>) -> Result<bool, ProviderError>,
+    ) -> Result<WindowSearch, ProviderError> {
         let started = Instant::now();
-        if !query.has_filter() && query.window_handle_hash.is_none() {
-            return Err(uia_error(
-                "validation_failed",
-                "UIA target.resolve requires at least one selector (name, nameExact, automationId, controlType, className, runtimeIdHash, or windowHandleHash).",
-                "find",
-            ));
-        }
         let budget_ms = timeout_ms.clamp(50, 5000);
         let deadline = started + Duration::from_millis(budget_ms);
         let root_started = Instant::now();
         let mut timing = UiaSearchTiming::new(budget_ms);
-        let root_result = resolve_root(automation, query.window_handle_hash, &mut timing, deadline);
+        let root_result = resolve_root(automation, window_handle_hash, &mut timing, deadline);
         timing.root_resolution_ms = root_started.elapsed().as_millis() as u64;
         let (root, resolved_hash, root_scope) = match root_result {
             Ok(root) => root,
@@ -901,8 +890,10 @@ mod imp {
             let err = uia_error("timeout", "UIA search budget expired initializing the walker.", "find");
             return Err(timing.setup_failure(err, "walker_initialization", started.elapsed()));
         }
-        let mut outcome = walk_and_find(
-            &walker, root, query, UiaSearchScope::Subtree, deadline,
+        let mut outcome = walk_breadth_first(
+            root, scope, index,
+            TraversalBudget { deadline, now: Instant::now as fn() -> Instant, crossed_by: None },
+            matches, |node, step| walk_element(&walker, node, step),
         );
         let finished = Instant::now();
         outcome.finish_by(deadline, finished);
@@ -918,6 +909,26 @@ mod imp {
             error.payload.insert("observationStatus".to_string(), json!("unavailable"));
             return Err(error);
         }
+        Ok(WindowSearch { outcome, resolved_hash, root_scope, deadline })
+    }
+
+    fn find_element(
+        automation: &IUIAutomation,
+        query: &UiaQuery<'_>,
+        timeout_ms: u64,
+    ) -> Result<(ResolvedElement, u64, WalkOutcome), ProviderError> {
+        let started = Instant::now();
+        if !query.has_filter() && query.window_handle_hash.is_none() {
+            return Err(uia_error(
+                "validation_failed",
+                "UIA target.resolve requires at least one selector (name, nameExact, automationId, controlType, className, runtimeIdHash, or windowHandleHash).",
+                "find",
+            ));
+        }
+        let WindowSearch { mut outcome, resolved_hash, root_scope, deadline } = search_window(
+            automation, query.window_handle_hash, timeout_ms, UiaSearchScope::Subtree, query.index,
+            |node, budget| query.matches(node, budget),
+        )?;
         let Some(found) = outcome.found.take() else {
             let mut err = if outcome.truncated_by_timeout {
                 uia_error("timeout", "UIA search budget expired before completion.", "find")
@@ -1025,8 +1036,14 @@ mod imp {
     }
 
     pub fn uia_find(query: &JsonObject, timeout_ms: u64) -> Result<JsonObject, ProviderError> {
+        observe_search(|| uia_find_dispatch(query, timeout_ms))
+    }
+
+    fn observe_search(
+        search: impl FnOnce() -> Result<JsonObject, ProviderError>,
+    ) -> Result<JsonObject, ProviderError> {
         let before = crate::providers::window::SessionSnapshot::capture();
-        let mut result = uia_find_dispatch(query, timeout_ms);
+        let mut result = search();
         let observation = crate::providers::window::SessionSnapshot::capture().observation_since(before);
         let payload = match &mut result {
             Ok(payload) => payload,
@@ -1044,6 +1061,102 @@ mod imp {
         payload.insert("visualChangeObserved".to_string(), Value::Null);
         observation.attach(payload, true);
         result
+    }
+
+    fn bounded_control_text(row: &mut JsonObject, key: &str, value: BSTR) {
+        if value.is_empty() {
+            return;
+        }
+        // Neither a shortened label nor a shortened automation ID is a selector.
+        let mut chars = char::decode_utf16(value.iter().copied())
+            .map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+        let text: String = chars.by_ref().take(128).collect();
+        if chars.next().is_some() {
+            row.insert(format!("{key}Preview"), json!(text));
+        } else {
+            row.insert(key.into(), json!(text));
+        }
+    }
+
+    fn list_control(
+        el: &IUIAutomationElement, budget: &mut TraversalBudget<impl Fn() -> Instant>,
+        filter: Option<&str>, limit: usize, controls: &mut Vec<Value>,
+    ) -> Result<bool, ProviderError> {
+        let Some(kind) = budget.read("CurrentControlType", || unsafe { el.CurrentControlType() }
+            .map(control_type_name)
+            .map_err(|err| ProviderError::unavailable(format!("UIA ControlType read failed: {err}"))))?
+        else { return Ok(false) };
+        if filter.is_some_and(|expected| !kind.eq_ignore_ascii_case(expected)) {
+            return Ok(false);
+        }
+        // One more match proves truncation. Do not read its name or identity.
+        if controls.len() == limit {
+            return Ok(true);
+        }
+        let mut row = JsonObject::new();
+        row.insert("controlType".into(), json!(kind));
+        // Some system controls have no usable runtime ID. Report that locally;
+        // never fabricate an identifier or make this a cached action target.
+        let Some(identity) = budget.read("GetRuntimeId", || Ok(element_runtime_id_hash(el)))?
+        else { return Ok(false) };
+        match identity {
+            Ok(id) => { row.insert("runtimeIdHash".into(), json!(id)); }
+            Err(_) => { row.insert("runtimeIdUnavailable".into(), json!(true)); }
+        }
+        let Some(protection) = budget.read("IsPassword", || Ok(unsafe {
+            el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true)
+        }.ok()))? else { return Ok(false) };
+        if let Err(reason) = require_unprotected(protection) {
+            row.insert("labelsOmitted".into(), json!(reason));
+        } else {
+            for (key, operation) in [("name", "CurrentName"), ("automationId", "CurrentAutomationId")] {
+                let Some(text) = budget.read(operation, || Ok(unsafe {
+                    if key == "name" { el.CurrentName() } else { el.CurrentAutomationId() }
+                }))? else { return Ok(false) };
+                match text {
+                    Ok(value) => bounded_control_text(&mut row, key, value),
+                    Err(_) => { row.insert(format!("{key}Unavailable"), json!(true)); }
+                }
+            }
+        }
+        controls.push(Value::Object(row));
+        Ok(false)
+    }
+
+    pub(crate) fn uia_list(
+        window: &str, filter: Option<&str>, limit: usize, timeout_ms: u64,
+    ) -> Result<(Vec<Value>, JsonObject), ProviderError> {
+        let mut controls = Vec::new();
+        let mut search_attempted = false;
+        let payload = observe_search(|| {
+            let _com = ComGuard::init()?;
+            let automation = create_automation()?;
+            search_attempted = true;
+            let search = search_window(
+                &automation, Some(window), timeout_ms, UiaSearchScope::Descendants, 0,
+                |node, budget| list_control(node, budget, filter, limit, &mut controls),
+            )?;
+            let mut out = JsonObject::new();
+            search.outcome.insert_evidence(&mut out);
+            if search.outcome.found.is_some() {
+                out.insert("searchComplete".into(), json!(false));
+                out.insert("truncated".into(), json!(true));
+                out.insert("truncationReason".into(), json!("result_limit"));
+            }
+            let complete = out["searchComplete"] == true;
+            out.insert("uiaInitializationAttempted".into(), json!(true));
+            out.insert("uiaSearchAttempted".into(), json!(true));
+            out.insert("observationCompleted".into(), json!(complete));
+            out.insert("observationStatus".into(), json!(if complete { "observed" } else { "incomplete" }));
+            out.insert("route".into(), json!("uia"));
+            out.insert("mode".into(), json!("rust-uia"));
+            Ok(out)
+        }).map_err(|mut error| {
+            error.payload.insert("uiaInitializationAttempted".into(), json!(true));
+            error.payload.insert("uiaSearchAttempted".into(), json!(search_attempted));
+            error
+        })?;
+        Ok((controls, payload))
     }
 
     fn uia_find_dispatch(query: &JsonObject, timeout_ms: u64) -> Result<JsonObject, ProviderError> {
@@ -1585,13 +1698,17 @@ mod imp {
 
     type ValueSample = Result<BSTR, &'static str>;
 
-    fn sample_value(protection: Option<VARIANT>, read: impl FnOnce() -> Option<BSTR>) -> ValueSample {
+    fn require_unprotected(protection: Option<VARIANT>) -> Result<(), &'static str> {
         // Ignore UIA defaults. Unsupported properties may be a reserved COM object.
         match protection.filter(|v| v.vt() == VT_BOOL).and_then(|v| bool::try_from(&v).ok()) {
-            Some(false) => {}
-            Some(true) => return Err("protected_control"),
-            None => return Err("protection_unknown"),
+            Some(false) => Ok(()),
+            Some(true) => Err("protected_control"),
+            None => Err("protection_unknown"),
         }
+    }
+
+    fn sample_value(protection: Option<VARIANT>, read: impl FnOnce() -> Option<BSTR>) -> ValueSample {
+        require_unprotected(protection)?;
         let value = read().ok_or("read_failed")?;
         if !value.is_empty() {
             return Ok(value);
@@ -1950,6 +2067,18 @@ mod imp {
             let g2 = ComGuard::init().unwrap();
             drop(g2);
             drop(g1);
+        }
+
+        #[test]
+        fn uia_list_preserves_complete_unicode_selectors_and_marks_only_longer_previews() {
+            let mut row = JsonObject::new();
+            let exact = "选择🦀 ".repeat(32);
+            bounded_control_text(&mut row, "name", BSTR::from(exact.as_str()));
+            bounded_control_text(&mut row, "automationId", BSTR::from(format!("{exact}x").as_str()));
+            assert_eq!(row["name"], exact);
+            assert_eq!(row["automationIdPreview"], exact);
+            assert!(!row.contains_key("namePreview"));
+            assert!(!row.contains_key("automationId"));
         }
 
         #[test]
@@ -2948,7 +3077,7 @@ mod imp {
 pub use imp::{uia_find, uia_invoke, uia_scroll, uia_select, uia_set_value};
 
 #[cfg(windows)]
-pub(crate) use imp::{ComGuard, ToggleStateReader, create_automation};
+pub(crate) use imp::{ComGuard, ToggleStateReader, create_automation, uia_list};
 
 fn mark_toggle_read_only(payload: &mut crate::types::JsonObject) {
     use serde_json::{Value, json};
@@ -2996,6 +3125,15 @@ impl ToggleStateReader {
         crate::providers::window::SessionSnapshot::capture().observation_since(before).attach(payload, false);
         Err(error)
     }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn uia_list(
+    _window: &str, _filter: Option<&str>, _limit: usize, _timeout_ms: u64,
+) -> Result<(Vec<serde_json::Value>, crate::types::JsonObject), crate::providers::ProviderError> {
+    Err(crate::providers::ProviderError::unavailable(
+        "COM IUIAutomation provider is only available on Windows.",
+    ))
 }
 
 #[cfg(not(windows))]

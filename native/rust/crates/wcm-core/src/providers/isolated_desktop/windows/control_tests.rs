@@ -206,6 +206,16 @@ fn owned_desktop_native_capture_and_semantic_probe() {
                 ProviderError::unavailable("Controlled UIA query did not return a target.")
             })?;
             let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
+            let listed = runtime.run_tool("target.list", &json!({
+                "windowHandleHash":hash, "controlType":"Button", "timeoutMs":3_000,
+                "evidenceLevel":"standard", "maxOutputTokens":2000,
+            }));
+            if listed["ok"] != true || listed["data"]["searchComplete"] != true {
+                return Err(ProviderError::new("verification_failed", "Button discovery incomplete.", listed));
+            }
+            let discovered = listed["data"]["controls"].as_array().and_then(|items| {
+                items.iter().find(|item| item["name"] == "Commit marker")
+            }).ok_or_else(|| ProviderError::unavailable("Button missing from discovery."))?;
             let exact = runtime.run_tool("target.resolve", &json!({
                 "kind":"uia", "windowHandleHash":hash, "timeoutMs":1_000,
                 "query":{"controlType":"Button", "nameExact":"Commit marker"},
@@ -268,9 +278,12 @@ fn owned_desktop_native_capture_and_semantic_probe() {
                 "afterMarkerPixels": second_marker,
                 "invoke": invoked,
                 "legacyActionResult": legacy_action,
+                "discoveredButton": discovered,
+                "discoveryEvidence": listed["evidence"],
                 "exactMatch": exact["data"]["target"]["nameMatch"],
                 "renamedButton": renamed["data"]["target"]["name"],
                 "sameRuntimeId": button["runtimeIdHash"].is_string()
+                    && discovered["runtimeIdHash"] == button["runtimeIdHash"]
                     && exact["data"]["target"]["runtimeIdHash"] == button["runtimeIdHash"]
                     && renamed["data"]["target"]["runtimeIdHash"] == button["runtimeIdHash"],
                 "staleCode": stale["error"]["code"],
@@ -335,6 +348,10 @@ fn owned_desktop_native_capture_and_semantic_probe() {
     assert_eq!(result["expectedTitleObserved"], json!(true));
     assert_eq!(result["visualChangeObserved"], json!(true));
     assert_eq!(result["expectedMarkerResultVerified"], json!(true));
+    assert_eq!(result["discoveredButton"]["controlType"], "Button");
+    for key in ["targetStored", "dispatched", "captureAttempted"] {
+        assert_eq!(result["discoveryEvidence"][key], false);
+    }
     assert_eq!(result["exactMatch"], "exact");
     assert_eq!(result["renamedButton"], "Commit marker again");
     assert_eq!(result["sameRuntimeId"], true);

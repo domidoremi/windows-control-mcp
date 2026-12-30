@@ -23,6 +23,7 @@ pub const DEFAULT_TOOL_NAMES: &[&str] = &[
     "observe.stop",
     "observe.waitFor",
     "automation.step",
+    "target.list",
     "target.resolve",
     "target.preview",
     "action.click",
@@ -585,6 +586,31 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     }
                 }),
                 &["resolve"],
+            ),
+        },
+        ToolDefinition {
+            name: "target.list",
+            title: "List UIA Controls",
+            description: "List UIA descendants of a specific window without reading Value, caching targets or performing actions. Use evidenceLevel=standard for data.controls. Check searchComplete before inferring absence. Call target.resolve with kind=uia, the same windowHandleHash and the selected control's runtimeIdHash in query.runtimeIdHash.",
+            capability: "target.list",
+            provider: "windows-rust",
+            risk: ToolRisk::Read,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(
+                json!({
+                    "windowHandleHash": {
+                        "type": "string", "minLength": 1, "pattern": "\\S",
+                        "description": "Required window scope from window.list."
+                    },
+                    "controlType": {
+                        "type": "string", "minLength": 1, "pattern": "\\S",
+                        "description": "Match a UIA control type exactly, ignoring ASCII case as in target.resolve."
+                    },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 },
+                    "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 1000 }
+                }),
+                &["windowHandleHash"],
             ),
         },
         ToolDefinition {
@@ -1649,10 +1675,10 @@ mod tests {
         let env = RuntimeEnv::new();
         let visible = list_visible_tool_definitions(&env);
         let mcp = list_mcp_tool_definitions(&env);
-        assert_eq!(tool_catalog().len(), 35);
-        assert_eq!(DEFAULT_TOOL_NAMES.len(), 19);
-        assert_eq!(visible.len(), 19);
-        assert_eq!(mcp.len(), 19);
+        assert_eq!(tool_catalog().len(), 36);
+        assert_eq!(DEFAULT_TOOL_NAMES.len(), 20);
+        assert_eq!(visible.len(), 20);
+        assert_eq!(mcp.len(), 20);
         let names: Vec<&str> = mcp.iter().map(|tool| tool.name).collect();
         assert_eq!(names.as_slice(), DEFAULT_TOOL_NAMES);
         for &(name, path) in VISUAL_QUERY_PATHS {

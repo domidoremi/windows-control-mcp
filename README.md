@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.23.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.24.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -88,6 +88,18 @@ The opt-in Character Map smoke test waits up to 5 s for 500 ms of quiet before l
 The active window or a screen region is never substituted for a requested target. Dispatch, observed changes and verified outcomes are separate evidence; read application state back after an action, because a visual change alone is not proof of success. Tool arguments, provider gates and failure behavior are defined in the catalog at native/rust/crates/wcm-core/src/catalog.rs. Window titles, screenshots and recognized text may contain private data.
 
 For UIA lookups in `target.resolve`, `automation.step.resolve` and `observe.waitFor`, use `query.name` for substring matches (ASCII case-insensitive), e.g. `{"name":"Save","controlType":"Button"}`. Use `{"nameExact":"Save","controlType":"Button"}` to exclude `Save As`. `nameExact` preserves case and surrounding spaces, including when a semantic action locates the target again. Specify at most one of `name` and `nameExact`. Other supported fields are `automationId`, `className`, `runtimeIdHash`, `windowHandleHash` and zero-based `index`. All filters must match. Omit unused selectors: unknown fields such as `nameContains` and blank strings return `validation_failed`. A window hash alone can match the window itself.
+
+### Find a UIA control in one window
+
+Call each tool separately with `evidenceLevel: "standard"` to see the full rows. Substitute the values from the preceding results.
+
+1. `window.list` — `{"evidenceLevel":"standard"}`. Choose a window from `data.windows`.
+2. `target.list` — `{"windowHandleHash":"<windowHandleHash>","controlType":"Button","evidenceLevel":"standard"}`. Choose a row from `data.controls`.
+3. `target.resolve` — if the row includes `runtimeIdHash`, use it in the same window: `{"kind":"uia","windowHandleHash":"<windowHandleHash>","query":{"runtimeIdHash":"<runtimeIdHash>"},"evidenceLevel":"standard"}`.
+
+`target.list` requires an explicit window and lists only its descendants. It never reads UIA `Value`, performs actions, caches targets or issues a `targetId`. The optional `controlType` filter matches exactly, ignoring ASCII case. `limit` accepts 1–50 (default 20); `timeoutMs` accepts 50–5000 (default 1000).
+
+If `data.searchComplete=false`, a missing row does not establish absence. `data.truncationReason="result_limit"` means at least one more control matched beyond the limit. For protected controls or unknown protection status, `labelsOmitted` explains why `name` and `automationId` are absent. Labels longer than 128 characters appear as `namePreview` or `automationIdPreview`; do not use these prefixes as exact selectors.
 
 ## Use an observation session within a workflow
 

@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.23.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.24.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -88,6 +88,18 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 要求された対象を前面ウィンドウや画面領域で代用しません。送信、観測された変化、検証済みの結果は別々の証拠です。操作後はアプリ状態を読み取ってください。画面の変化だけでは成功を証明できません。引数、プロバイダーの有効化条件、失敗時の動作はカタログ native/rust/crates/wcm-core/src/catalog.rs に定義されています。ウィンドウ名、画像、認識文字列には個人情報が含まれる場合があります。
 
 `target.resolve`、`automation.step.resolve`、`observe.waitFor` の UIA 検索では、`query.name` で部分一致を指定します（ASCII の大文字と小文字を区別しません）。例：`{"name":"保存","controlType":"Button"}`。「保存して閉じる」を除外するには `{"nameExact":"保存","controlType":"Button"}` を指定します。`nameExact` は大文字・小文字と前後の空白を区別し、セマンティック操作で対象を再検索するときも完全一致を要求します。`name` と `nameExact` は併用できません。ほかに `automationId`、`className`、`runtimeIdHash`、`windowHandleHash`、0 始まりの `index` が使えます。すべての条件が一致する必要があります。未使用の項目は省略してください。`nameContains` などの未知の項目や空白のみの文字列は `validation_failed` になります。ウィンドウハッシュだけを指定するとウィンドウ自体が一致する場合があります。
+
+### 指定したウィンドウで UIA コントロールを探す
+
+各ツールを順番に個別に呼び出します。`evidenceLevel: "standard"` で各行の詳細を取得し、前の呼び出しで得た値をプレースホルダーに入れます。
+
+1. `window.list` — `{"evidenceLevel":"standard"}`。`data.windows` からウィンドウを選びます。
+2. `target.list` — `{"windowHandleHash":"<windowHandleHash>","controlType":"Button","evidenceLevel":"standard"}`。`data.controls` からコントロールを選びます。
+3. `target.resolve` — 選んだ行に `runtimeIdHash` があれば、同じウィンドウでその値を使って特定します：`{"kind":"uia","windowHandleHash":"<windowHandleHash>","query":{"runtimeIdHash":"<runtimeIdHash>"},"evidenceLevel":"standard"}`。
+
+`target.list` はウィンドウの明示指定が必須で、その子孫コントロールだけを列挙します。UIA の `Value` の読み取り、操作、ターゲットのキャッシュ、`targetId` の発行は行いません。省略可能な `controlType` は ASCII の大文字と小文字を区別せずに完全一致で照合します。`limit` は 1–50（既定値 20）、`timeoutMs` は 50–5000（既定値 1000）です。
+
+`data.searchComplete=false` の場合、一覧にないコントロールが存在しないとは判断できません。`data.truncationReason="result_limit"` は上限を超えて少なくとももう 1 件一致したことを示します。保護されたコントロールや保護状態が不明な場合は、`labelsOmitted` に `name` と `automationId` を省略した理由が入ります。128 文字を超えるラベルは `namePreview` または `automationIdPreview` として先頭部分だけを返すため、完全一致のセレクターには使えません。
 
 ## ワークフロー内で観測セッションを使う
 

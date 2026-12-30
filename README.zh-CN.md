@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.23.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.24.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -88,6 +88,18 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 不会以当前前台窗口或屏幕区域代替请求的目标。分发、观察到的变化和已验证结果是独立证据；操作后应读回应用状态，因为画面变化本身不能证明成功。工具参数、提供程序开关与失败行为见目录 native/rust/crates/wcm-core/src/catalog.rs。窗口标题、截图和识别文本可能含有隐私数据。
 
 `target.resolve`、`automation.step.resolve` 和 `observe.waitFor` 的 UIA 查询使用 `query.name` 按子串匹配（忽略 ASCII 大小写），如 `{"name":"保存","controlType":"Button"}`。如需排除“保存副本”，使用 `{"nameExact":"保存","controlType":"Button"}`。`nameExact` 区分大小写并保留首尾空格，语义操作重新定位目标时也要求完整匹配。`name` 和 `nameExact` 不能同时指定。还可指定 `automationId`、`className`、`runtimeIdHash`、`windowHandleHash` 和从 0 开始的 `index`。所有筛选条件须同时匹配。不用的字段请省略，`nameContains` 等未知字段及空白字符串会返回 `validation_failed`。仅指定窗口哈希时可能匹配到窗口本身。
+
+### 在指定窗口中查找 UIA 控件
+
+依次单独调用以下工具，设置 `evidenceLevel: "standard"` 查看完整记录。用前面返回的值替换占位符。
+
+1. `window.list` — `{"evidenceLevel":"standard"}`。从 `data.windows` 选择窗口。
+2. `target.list` — `{"windowHandleHash":"<windowHandleHash>","controlType":"Button","evidenceLevel":"standard"}`。从 `data.controls` 选择控件。
+3. `target.resolve` — 如果该控件有 `runtimeIdHash`，在同一窗口内用它定位：`{"kind":"uia","windowHandleHash":"<windowHandleHash>","query":{"runtimeIdHash":"<runtimeIdHash>"},"evidenceLevel":"standard"}`。
+
+`target.list` 必须显式指定窗口，只列出其后代控件，不读取 UIA `Value`、不执行动作、不缓存目标或生成 `targetId`。可选的 `controlType` 按完整名称匹配，忽略 ASCII 大小写。`limit` 范围为 1–50（默认 20），`timeoutMs` 范围为 50–5000（默认 1000）。
+
+如果 `data.searchComplete=false`，不能根据列表中缺少某个控件断定它不存在。`data.truncationReason="result_limit"` 表示上限之外至少还有一个匹配项。控件受保护或保护状态未知时，`labelsOmitted` 说明省略 `name` 和 `automationId` 的原因。超过 128 个字符的标签只返回 `namePreview` 或 `automationIdPreview`，不能将预览前缀用作精确选择器。
 
 ## 在工作流内使用观察会话
 
