@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.15.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.16.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -118,6 +118,18 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 ```
 
 仅 `uia_present`、`uia_absent` 和 `uia_toggle_state` 支持这种绑定。等待步骤可省略窗口哈希；如果指定，须与启动步骤一致。`eventFallbackMs` 不能小于 `intervalMs`。超时会跳过停止步骤，请用失败回执中的会话 ID 停止会话。
+
+### 在同一窗口中定位目标
+
+要取得上例中按钮的目标 ID，在等待和停止之间插入以下步骤。只需定位时，可用它替换等待步骤，并省略启动时的 `includeUiaEvents`。
+
+```json
+{"tool":"target.resolve","sessionFromStep":0,"arguments":{"kind":"uia","query":{"name":"Save","controlType":"Button"}}}
+```
+
+启动步骤必须用 `windowHandleHash` 或 `hints.windowHandleHash` 指定窗口。定位时可省略窗口哈希，显式提供时须一致。DOM 目标不支持这种绑定。
+
+在四步示例中，从成功响应的 `summary.targetIds["2"]`（标准模式为 `data.targetIds["2"]`）取出 ID，在同一服务进程中传给 `target.preview`。停止观察不会清除目标缓存。预览只读缓存，重放返回历史 ID；需要当前状态时请重新定位。
 
 ## 检查动作后的窗口状态
 

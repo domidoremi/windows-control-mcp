@@ -2232,6 +2232,55 @@ mod tests {
     }
 
     #[test]
+    fn stdio_workflow_returns_a_bound_target_for_preview_after_stop_without_auditing_it() {
+        let audit_dir = WorkflowAuditDir::new();
+        let mut env = audit_dir.runtime_env();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".into(), "1".into());
+        let runtime = Runtime::new(env);
+        let server = Server::new(&runtime);
+        let mut request = json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"workflow.run", "arguments":{
+                "evidenceLevel":"standard", "idempotencyKey":"workflow-bound-point", "steps":[
+                    {"tool":"observe.start", "arguments":{"includeWindowSummary":false, "windowHandleHash":"fixture-window"}},
+                    {"tool":"target.resolve", "sessionFromStep":0, "arguments":{
+                        "kind":"point", "bounds":{"left":12, "top":34, "width":0, "height":0}
+                    }},
+                    {"tool":"observe.stop", "sessionFromStep":0}
+                ]
+            }}
+        });
+        let first = request.to_string();
+        request["id"] = json!(2);
+        request["params"]["arguments"]["evidenceLevel"] = json!("summary");
+        request["params"]["arguments"]["replayOnly"] = json!(true);
+        let mut output = Vec::new();
+        server.serve(Cursor::new(format!("{first}\n{request}\n")), &mut output).unwrap();
+        let replies: Vec<Value> = String::from_utf8(output).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(replies.len(), 2);
+        let fresh = &replies[0]["result"]["structuredContent"];
+        assert_eq!(fresh["ok"], true, "{}", fresh["error"]);
+        let target_id = fresh["data"]["targetIds"]["1"].as_str().unwrap();
+        assert!(!target_id.is_empty());
+        assert_eq!(fresh["evidence"]["stepReceipts"]["2"]["result"]["evidence"]["releasedBuffers"], true);
+        let replay = &replies[1]["result"]["structuredContent"];
+        assert_eq!(replay["summary"]["replayed"], true);
+        assert_eq!(replay["summary"]["targetIds"], json!({"1":target_id}));
+        assert_eq!(replay["evidence"]["stepsRun"], 0);
+        assert!(replay["evidence"].get("stepReceipts").is_none());
+
+        let preview = server.handle(json!(3), "tools/call", &json!({
+            "name":"target.preview", "arguments":{"targetId":target_id}
+        }));
+        let target = &preview["result"]["structuredContent"]["summary"]["target"];
+        assert_eq!(target["windowHandleHash"], "fixture-window");
+        assert_eq!(target["bounds"]["left"], 12);
+        let audit = workflow_audit_summary(&runtime, &fresh["data"]["planId"]);
+        assert_eq!(audit, json!({"observationSessionIds":fresh["data"]["observationSessionIds"]}));
+    }
+
+    #[test]
     fn workflow_observation_ids_allow_stop_and_replay_without_reopening() {
         let audit_dir = WorkflowAuditDir::new();
         let mut env = audit_dir.runtime_env();

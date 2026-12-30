@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.15.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.16.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -118,6 +118,18 @@ Replace `<windowHandleHash>` with a value from `window.list` and adjust the butt
 ```
 
 Only `uia_present`, `uia_absent` and `uia_toggle_state` support this binding. Omit the window hash on the wait or match the start window. Set `eventFallbackMs` at least as high as `intervalMs`. A timeout skips the stop step; use the session ID from the failure receipt to stop it.
+
+### Resolve a target in the same window
+
+To obtain the button ID, insert this step between the wait and stop above. For resolution alone, replace the wait with this step and omit `includeUiaEvents` on start.
+
+```json
+{"tool":"target.resolve","sessionFromStep":0,"arguments":{"kind":"uia","query":{"name":"Save","controlType":"Button"}}}
+```
+
+Set `windowHandleHash` or `hints.windowHandleHash` on the start. Omit the window hash on the resolution step or use the same value. DOM targets do not support this binding.
+
+In the four-step example, pass `summary.targetIds["2"]` (`data.targetIds["2"]` in standard mode) from the successful result to `target.preview` in the same server process. Stopping observation does not clear the target cache. Preview reads the cache only, and replay returns historical IDs. Resolve again for current state.
 
 ## Check a window after an action
 

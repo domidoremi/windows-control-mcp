@@ -1118,7 +1118,7 @@ impl Runtime {
                 // sessions during preflight when the caller supplies a literal sessionId.
                 if let Some(source) = step.session_from_step
                     && let Err((field, message)) = check_bound_observation(
-                        &step.tool, &arguments, &plan.steps[source].arguments,
+                        step, &plan.steps[source].arguments,
                     )
                 {
                     let input_path = if field == "sessionFromStep" {
@@ -1220,6 +1220,7 @@ impl Runtime {
         let mut step_results: Vec<Value> = Vec::with_capacity(steps.len());
         let mut step_receipts = JsonObject::new();
         let mut resource_ids = JsonObject::new();
+        let mut target_ids = JsonObject::new();
         let mut saved_screenshots = JsonObject::new();
         let mut exec_dispatched = false;
         let mut side_effect_observed = false;
@@ -1239,6 +1240,13 @@ impl Runtime {
                 exec_dispatched = true;
             }
             record_workflow_resource(&mut resource_ids, idx, &step.tool, &step_res);
+            // Return only the handle, never the target payload. Unlike cleanup IDs,
+            // these process-local references do not belong in the persistent audit.
+            if ok && step.tool == "target.resolve"
+                && let Some(id) = step_res["data"]["targetId"].as_str()
+            {
+                target_ids.insert(idx.to_string(), json!(id));
+            }
             if let Some(file) = saved_screenshot_result(&step.tool, &step_res).and_then(screenshot_file_receipt) {
                 saved_screenshots.insert(idx.to_string(), file);
             }
@@ -1336,6 +1344,9 @@ impl Runtime {
         data.insert("planId".to_string(), json!(plan_id));
         data.insert("stepsRun".to_string(), json!(step_results.len()));
         data.insert("steps".to_string(), Value::Array(step_results));
+        if !target_ids.is_empty() {
+            data.insert("targetIds".into(), Value::Object(target_ids));
+        }
         if !saved_screenshots.is_empty() {
             data.insert("savedScreenshots".into(), Value::Object(saved_screenshots));
         }
@@ -1350,7 +1361,7 @@ impl Runtime {
     }
 }
 
-// Never silently downgrade a bound wait to unscoped polling if a receipt lacks its ID.
+// Never silently run a wait or resolution unscoped if a receipt lacks its ID.
 fn bind_observation_session(step: &mut WorkflowStep, ids: &JsonObject) -> Result<(), usize> {
     let Some(source) = step.session_from_step else { return Ok(()) };
     let id = ids.get("observationSessionIds")
@@ -1364,38 +1375,68 @@ fn bind_observation_session(step: &mut WorkflowStep, ids: &JsonObject) -> Result
 // Both steps already passed schema validation. Direct start hashes override hints,
 // just as they do when the native subscription is registered.
 fn check_bound_observation(
-    tool: &str, args: &Value, start: &JsonObject,
-) -> Result<(), (&'static str, &'static str)> {
+    step: &WorkflowStep, start: &JsonObject,
+) -> Result<(), (String, String)> {
     use super::core_tools::{WAIT_EVENT_FALLBACK_MS, WAIT_INTERVAL_MS, native_wait_condition};
 
+    let tool = step.tool.as_str();
+    let args = &step.arguments;
+    let invalid = |field: &str, message: &str| Err((field.to_owned(), message.to_owned()));
     let window = start.get("windowHandleHash")
         .or_else(|| start.get("hints")?.get("windowHandleHash"))
         .and_then(Value::as_str).map(str::trim);
-    if tool == "observe.snapshot" && args["includeFrameDiff"] == true
+    if tool == "target.resolve" {
+        let kind = args["kind"].as_str().unwrap_or_default();
+        if kind == "dom" {
+            return invalid("kind", "DOM targets use page selectors, not an observation session.");
+        }
+        let Some(window) = window else {
+            return invalid("sessionFromStep", "Set windowHandleHash on the referenced observe.start or its hints.");
+        };
+        let selected = crate::plan::resolve_window_hash(kind, args)
+            .map_err(|err| (err.field.to_owned(), err.message.to_owned()))?;
+        if selected.is_some_and(|hash| !hash.eq_ignore_ascii_case(window)) {
+            let field = if args.get("windowHandleHash").is_some() { "windowHandleHash" } else { "query.windowHandleHash" };
+            return invalid(field, "Omit the window hash or use the window from the referenced observe.start.");
+        }
+        if let Some(bounds) = args.get("bounds") {
+            let (bounds, _) = crate::plan::parse_validated_bounds(bounds, "bounds", kind == "window-region")?;
+            if let Some(guard) = args.get("guardBounds") {
+                let (guard, _) = crate::plan::parse_validated_bounds(guard, "guardBounds", false)?;
+                if !bounds.within(&guard) {
+                    return invalid("bounds", "target.resolve bounds must lie within guardBounds.");
+                }
+            }
+        } else if matches!(kind, "point" | "window-region") {
+            return invalid("bounds", "Point and window-region targets require bounds.");
+        }
+        return Ok(());
+    }
+    if tool == "observe.snapshot" && args.get("includeFrameDiff") == Some(&Value::Bool(true))
         && args.get("windowHandleHash").is_none() && window.is_none()
     {
-        return Err(("windowHandleHash", "Set windowHandleHash on observe.snapshot or the referenced observe.start, or omit includeFrameDiff."));
+        return invalid("windowHandleHash", "Set windowHandleHash on observe.snapshot or the referenced observe.start, or omit includeFrameDiff.");
     }
     if tool != "observe.waitFor" {
         return Ok(());
     }
     if !native_wait_condition(args["condition"].as_str().unwrap_or_default()) {
-        return Err(("condition", "A bound wait requires uia_present, uia_absent or uia_toggle_state."));
+        return invalid("condition", "A bound wait requires uia_present, uia_absent or uia_toggle_state.");
     }
     let Some(window) = window.filter(|_| start.get("includeUiaEvents") == Some(&Value::Bool(true))) else {
-        return Err(("sessionFromStep", "Reference an observe.start with includeUiaEvents=true and a target window."));
+        return invalid("sessionFromStep", "Reference an observe.start with includeUiaEvents=true and a target window.");
     };
-    for (field, selected) in [("windowHandleHash", &args["windowHandleHash"]),
-                              ("query.windowHandleHash", &args["query"]["windowHandleHash"])] {
-        if selected.as_str().is_some_and(|hash| !hash.trim().eq_ignore_ascii_case(window)) {
-            return Err((field, "Omit the window hash or use the window from the referenced observe.start."));
+    for (field, selected) in [("windowHandleHash", args.get("windowHandleHash")),
+                              ("query.windowHandleHash", args.get("query").and_then(|q| q.get("windowHandleHash")))] {
+        if selected.and_then(Value::as_str).is_some_and(|hash| !hash.trim().eq_ignore_ascii_case(window)) {
+            return invalid(field, "Omit the window hash or use the window from the referenced observe.start.");
         }
     }
     // JSON Schema accepts integral floats as integers, as does the wait runtime.
-    let interval = args["intervalMs"].as_f64().unwrap_or(WAIT_INTERVAL_MS as f64);
-    let fallback = args["eventFallbackMs"].as_f64().unwrap_or(WAIT_EVENT_FALLBACK_MS as f64);
+    let interval = args.get("intervalMs").and_then(Value::as_f64).unwrap_or(WAIT_INTERVAL_MS as f64);
+    let fallback = args.get("eventFallbackMs").and_then(Value::as_f64).unwrap_or(WAIT_EVENT_FALLBACK_MS as f64);
     if fallback < interval {
-        return Err(("eventFallbackMs", "eventFallbackMs must be at least intervalMs for native UIA waiting."));
+        return invalid("eventFallbackMs", "eventFallbackMs must be at least intervalMs for native UIA waiting.");
     }
     Ok(())
 }
@@ -1774,6 +1815,59 @@ mod tests {
         assert_eq!(result["ok"], true);
         assert_eq!(result["evidence"]["stepsRun"], 2);
         assert_eq!(enabled.state.read().unwrap().targets.len(), 1);
+    }
+
+    #[test]
+    fn workflow_bound_resolution_checks_patched_scope_and_geometry_before_start() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-bound-target");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let runtime = Runtime::new(env);
+        let plan = json!({"steps":[
+            {"tool":"observe.start", "arguments":{"includeWindowSummary":false,"hints":{"windowHandleHash":" Fixture "}}},
+            {"tool":"target.resolve", "sessionFromStep":0, "arguments":{"kind":"uia"}},
+            {"tool":"observe.stop", "sessionFromStep":0}
+        ]});
+        let point = json!({"left":1,"top":2,"width":0,"height":0});
+        for (index, patch, field) in [
+            (0, json!({"hints":{}}), "sessionFromStep"),
+            (1, json!({"kind":"dom"}), "arguments.kind"),
+            (1, json!({"sessionId":"other"}), "arguments.sessionId"),
+            (1, json!({"windowHandleHash":"other"}), "arguments.windowHandleHash"),
+            (1, json!({"query":{"windowHandleHash":"other"}}), "arguments.query.windowHandleHash"),
+            (1, json!({"kind":"point"}), "arguments.bounds"),
+            (1, json!({"kind":"window-region","bounds":point}), "arguments.bounds.width"),
+            (1, json!({"kind":"point","bounds":point,
+                "guardBounds":{"left":2,"top":2,"width":5,"height":5}}), "arguments.bounds"),
+        ] {
+            for dry_run in [true, false] {
+                let mut args = plan.clone();
+                args["dryRun"] = json!(dry_run);
+                args["recoveryPatches"] = json!([{"stepIndex":index,"arguments":patch}]);
+                let result = runtime.run_tool("workflow.run", &args);
+                assert_eq!(result["error"]["code"], "validation_failed", "{args}");
+                assert_eq!(result["evidence"]["inputPath"], format!("$.steps[1].{field}"), "{args}");
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+            }
+        }
+        assert!(runtime.state.read().unwrap().sessions.is_empty());
+        assert!(!dir.path().exists());
+
+        let mut args = plan;
+        args["steps"][1]["arguments"] = json!({"kind":"point", "bounds":point, "query":{"windowHandleHash":"FIXTURE"}});
+        args["dryRun"] = json!(true);
+        let preview = runtime.run_tool("workflow.run", &args);
+        assert_eq!(preview["data"]["sessionBindings"], json!({"1":0,"2":0}));
+        assert!(preview["data"].get("targetIds").is_none());
+        args["dryRun"] = json!(false);
+        args["steps"][0]["arguments"]["windowHandleHash"] = json!("Direct");
+        args["recoveryPatches"] = json!([{"stepIndex":1,"arguments":{"query":{"windowHandleHash":" direct "}}}]);
+        let result = runtime.run_tool("workflow.run", &args);
+        assert_eq!(result["ok"], true, "{result:?}");
+        let id = result["data"]["targetIds"]["1"].as_str().unwrap();
+        assert_eq!(runtime.get_target(id).unwrap()["windowHandleHash"], "Direct");
+        assert!(result["evidence"]["stepReceipts"]["1"]["result"].get("data").is_none());
     }
 
     #[test]

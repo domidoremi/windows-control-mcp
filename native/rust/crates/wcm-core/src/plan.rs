@@ -1032,9 +1032,11 @@ pub fn build_workflow_plan_checked(
             None => None,
             Some(value) => {
                 let path = format!("$.steps[{step_idx}].sessionFromStep");
-                if !matches!(tool.as_str(), "observe.snapshot" | "observe.events" | "observe.waitFor" | "observe.stop") {
+                if !matches!(tool.as_str(),
+                    "observe.snapshot" | "observe.events" | "observe.waitFor" | "observe.stop" | "target.resolve"
+                ) {
                     return Err(WorkflowPlanError::new(
-                        path, "Only observe.snapshot, observe.events, observe.waitFor and observe.stop accept sessionFromStep.",
+                        path, "Only observe.snapshot, observe.events, observe.waitFor, observe.stop and target.resolve accept sessionFromStep.",
                     ));
                 }
                 let Some(index) = integral_json_i64(value, 0..=(step_idx as i64 - 1)) else {
@@ -1118,7 +1120,7 @@ pub fn build_workflow_plan_checked(
         }
     }
 
-    // Check the final arguments: patches must not redirect a bound read, wait or stop.
+    // Check the final arguments: patches must not redirect a bound step.
     let mut stopped = HashSet::new();
     for (index, step) in steps.iter().enumerate() {
         let Some(source) = step.session_from_step else { continue };
