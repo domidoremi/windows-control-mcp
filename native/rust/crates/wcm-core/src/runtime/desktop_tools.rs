@@ -2036,6 +2036,47 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_get_distinguishes_provider_truncation_from_summary_previews() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("clipboard.get").unwrap();
+        let read = |args: Value, clipboard: Value| {
+            let raw = runtime.clipboard_get_with_provider(
+                &tool, now_ms(), args.as_object().unwrap(), |_, include_text| {
+                    assert_eq!(include_text, clipboard.get("text").is_some());
+                    Ok(json!({"clipboard": clipboard}).as_object().unwrap().clone())
+                },
+            );
+            let standard = crate::result::apply_evidence_level(raw.clone(), Some("standard"), None);
+            assert_eq!(standard["data"]["clipboard"], clipboard);
+            let summary = crate::result::apply_evidence_level(raw, None, None);
+            assert!(summary.get("data").is_none());
+            summary["summary"]["clipboard"].clone()
+        };
+
+        // An empty Unicode string and an unavailable format have the same length.
+        for available in [true, false] {
+            let metadata = json!({"type":"text", "length":0, "textAvailable":available});
+            assert_eq!(read(json!({}), metadata.clone()), metadata);
+        }
+        let prefix = json!({
+            "type":"text", "length":3, "textAvailable":true,
+            "text":"😀", "returnedLength":2, "truncated":true
+        });
+        assert_eq!(read(json!({"includeText":true, "maxChars":2}), prefix.clone()), prefix);
+
+        let text = "a".repeat(161);
+        let brief = read(json!({"includeText":true}), json!({
+            "type":"text", "length":161, "textAvailable":true,
+            "text":text, "returnedLength":161, "truncated":false
+        }));
+        assert_eq!(brief["textPreview"], &text[..160]);
+        assert!(brief.get("text").is_none());
+        assert_eq!(brief["textAvailable"], true);
+        assert_eq!(brief["returnedLength"], 161);
+        assert_eq!(brief["truncated"], false);
+    }
+
+    #[test]
     fn clipboard_get_and_pointer_tools_preserve_integral_floats_and_reject_invalid_bounds_before_preflight() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let clip_tool = crate::catalog::tool_by_name("clipboard.get").unwrap();

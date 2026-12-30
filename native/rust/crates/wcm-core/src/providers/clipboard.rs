@@ -265,13 +265,18 @@ mod imp {
         truncated
     }
 
-    fn text_payload(units: &[u16], max_chars: usize, include_text: bool) -> JsonObject {
+    // None means Win32 has no Unicode text format. A present format can contain an empty string.
+    fn text_payload(text: Option<&[u16]>, max_chars: usize, include_text: bool) -> JsonObject {
+        let units = text.unwrap_or_default();
         let length = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
         let mut clipboard = JsonObject::new();
         clipboard.insert("type".to_string(), json!("text"));
+        clipboard.insert("textAvailable".to_string(), json!(text.is_some()));
         clipboard.insert("length".to_string(), json!(length));
         if include_text {
             let prefix = truncate_utf16_units(&units[..length], max_chars.min(200_000));
+            clipboard.insert("returnedLength".to_string(), json!(prefix.len()));
+            clipboard.insert("truncated".to_string(), json!(prefix.len() < length));
             clipboard.insert("text".to_string(), json!(String::from_utf16_lossy(prefix)));
         }
         clipboard_payload(clipboard)
@@ -281,7 +286,7 @@ mod imp {
         let _guard = ClipboardGuard::open_with_retry(None)?;
 
         if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_err() {
-            return Ok(text_payload(&[], max_chars, include_text));
+            return Ok(text_payload(None, max_chars, include_text));
         }
 
         let handle = unsafe { GetClipboardData(CF_UNICODETEXT) }
@@ -295,7 +300,7 @@ mod imp {
         } else {
             unsafe { std::slice::from_raw_parts(lock.ptr.cast::<u16>(), max_units) }
         };
-        let payload = text_payload(units, max_chars, include_text);
+        let payload = text_payload(Some(units), max_chars, include_text);
         drop(lock);
         Ok(payload)
     }
@@ -365,25 +370,42 @@ mod imp {
         #[test]
         fn text_payload_counts_without_exposing_text_and_preserves_surrogate_pairs() {
             let units = [65, 0xD83D, 0xDE00, 66, 0, 67];
-            let metadata = text_payload(&units, 10, false);
+            let metadata = text_payload(Some(&units), 0, false);
             assert_eq!(metadata["clipboard"]["length"], 4);
-            assert!(metadata["clipboard"].get("text").is_none());
-            for (limit, expected) in [(0, ""), (2, "A"), (3, "A😀"), (10, "A😀B")] {
-                let payload = text_payload(&units, limit, true);
+            assert_eq!(metadata["clipboard"]["textAvailable"], true);
+            for key in ["text", "returnedLength", "truncated"] {
+                assert!(metadata["clipboard"].get(key).is_none());
+            }
+            for (limit, expected) in [(0, ""), (2, "A"), (3, "A😀"), (4, "A😀B"), (10, "A😀B")] {
+                let payload = text_payload(Some(&units), limit, true);
                 assert_eq!(payload["clipboard"]["length"], 4);
+                assert_eq!(payload["clipboard"]["returnedLength"], expected.encode_utf16().count());
+                assert_eq!(payload["clipboard"]["truncated"], limit < 4);
                 assert_eq!(payload["clipboard"]["text"], expected);
             }
         }
 
         #[test]
-        fn text_payload_handles_empty_and_unterminated_buffers_with_a_hard_text_limit() {
-            let empty = text_payload(&[], 10, true);
-            assert_eq!(empty["clipboard"]["length"], 0);
-            assert_eq!(empty["clipboard"]["text"], "");
+        fn text_payload_distinguishes_missing_format_from_empty_text() {
+            for (units, available) in [(None, false), (Some(&[][..]), true), (Some(&[0, 65][..]), true)] {
+                let metadata = text_payload(units, 10, false);
+                assert_eq!(metadata["clipboard"], json!({"type":"text", "length":0, "textAvailable":available}));
+                let empty = text_payload(units, 10, true);
+                assert_eq!(empty["clipboard"]["textAvailable"], available);
+                assert_eq!(empty["clipboard"]["length"], 0);
+                assert_eq!(empty["clipboard"]["returnedLength"], 0);
+                assert_eq!(empty["clipboard"]["truncated"], false);
+                assert_eq!(empty["clipboard"]["text"], "");
+            }
+        }
 
+        #[test]
+        fn text_payload_handles_unterminated_buffers_with_a_hard_text_limit() {
             let units = vec![65; 200_001];
-            let payload = text_payload(&units, usize::MAX, true);
+            let payload = text_payload(Some(&units), usize::MAX, true);
             assert_eq!(payload["clipboard"]["length"], 200_001);
+            assert_eq!(payload["clipboard"]["returnedLength"], 200_000);
+            assert_eq!(payload["clipboard"]["truncated"], true);
             assert_eq!(payload["clipboard"]["text"].as_str().unwrap().len(), 200_000);
         }
     }

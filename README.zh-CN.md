@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.18.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.19.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -152,6 +152,12 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 ```
 
 等待占用四步预算中的一步，在动作和可选预览之后、可选截图之前执行。超时会跳过截图。分别检查 `evidence.conditionResult` 和 `actionResult`。`conditionVerified: true` 只确认观察时的窗口状态，不能证明该状态由本次动作引起。重放返回历史结果。如果动作可能已派发，仅使用相同的条件参数重试 `observe.waitFor`。
+
+## 读取剪贴板文本
+
+默认调用 `clipboard.get` 只返回元数据。先检查 `summary.clipboard.textAvailable`：false 表示 Windows 没有提供 Unicode 文本格式；true 且 `length=0` 表示文本为空。长度为零不代表剪贴板里没有其他格式的数据。
+
+需要正文时，传入 `{"includeText":true,"maxChars":2000,"evidenceLevel":"standard"}`，读取 `data.clipboard.text`。`length`、`maxChars` 和 `returnedLength` 分别表示原文长度、上限和返回长度，单位均为 UTF-16 代码单元。遇到代理对边界会缩短前缀，例如 `A😀B` 在上限为 2 时返回 `A`，`returnedLength=1`、`truncated=true`。`truncated` 只说明读取时是否截短；默认摘要还可能将正文缩为 `textPreview`。
 
 ## 运行时控制
 

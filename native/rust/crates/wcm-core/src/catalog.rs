@@ -866,7 +866,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "clipboard.get",
             title: "Read Clipboard",
-            description: "Read clipboard metadata through the Rust Win32 provider. Clipboard text is returned only when includeText=true and is not logged.",
+            description: "Read Win32 clipboard metadata. clipboard.textAvailable distinguishes an available Unicode text format (even empty) from no text format. Only includeText=true returns text, returnedLength and truncated. Use standard evidence for the provider result; the default summary may show a shorter textPreview. Clipboard text is not logged.",
             capability: "clipboard.read",
             provider: "windows-rust",
             risk: ToolRisk::Read,
@@ -875,7 +875,10 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             input_schema: object_schema(
                 json!({
                     "includeText": { "type": "boolean", "default": false },
-                    "maxChars": { "type": "integer", "minimum": 0, "maximum": 200000, "default": 200000 }
+                    "maxChars": {
+                        "type": "integer", "minimum": 0, "maximum": 200000, "default": 200000,
+                        "description": "Limit the requested text prefix in UTF-16 code units. length counts the full text; returnedLength excludes any split surrogate pair. truncated indicates a shortened prefix before summarization."
+                    }
                 }),
                 &[],
             ),
