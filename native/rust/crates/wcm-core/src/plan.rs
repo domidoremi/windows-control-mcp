@@ -910,6 +910,7 @@ pub fn build_automation_plan_checked(
 pub struct WorkflowStep {
     pub tool: String,
     pub arguments: JsonObject,
+    pub session_from_step: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -994,7 +995,7 @@ pub fn build_workflow_plan_checked(
             ));
         };
         for key in obj.keys() {
-            if !matches!(key.as_str(), "tool" | "arguments") {
+            if !matches!(key.as_str(), "tool" | "arguments" | "sessionFromStep") {
                 return Err(WorkflowPlanError::new(
                     format!("$.steps[{step_idx}].{key}"),
                     format!("Unsupported workflow step field '{key}'."),
@@ -1022,7 +1023,24 @@ pub fn build_workflow_plan_checked(
                 ));
             }
         };
-        steps.push(WorkflowStep { tool, arguments });
+        let session_from_step = match obj.get("sessionFromStep") {
+            None => None,
+            Some(value) => {
+                let path = format!("$.steps[{step_idx}].sessionFromStep");
+                if !matches!(tool.as_str(), "observe.snapshot" | "observe.events" | "observe.stop") {
+                    return Err(WorkflowPlanError::new(
+                        path, "Only observe.snapshot, observe.events and observe.stop accept sessionFromStep.",
+                    ));
+                }
+                let Some(index) = integral_json_i64(value, 0..=(step_idx as i64 - 1)) else {
+                    return Err(WorkflowPlanError::new(
+                        path, "sessionFromStep must be the zero-based index of an earlier step.",
+                    ));
+                };
+                Some(index as usize)
+            }
+        };
+        steps.push(WorkflowStep { tool, arguments, session_from_step });
     }
 
     let mut applied_patch_count = 0usize;
@@ -1095,10 +1113,44 @@ pub fn build_workflow_plan_checked(
         }
     }
 
+    // Check the final arguments: patches must not redirect a bound read or stop.
+    let mut stopped = HashSet::new();
+    for (index, step) in steps.iter().enumerate() {
+        let Some(source) = step.session_from_step else { continue };
+        let start = &steps[source];
+        if start.tool != "observe.start" || start.arguments.contains_key("requestKey") {
+            return Err(WorkflowPlanError::new(
+                format!("$.steps[{index}].sessionFromStep"),
+                "Reference an earlier observe.start without requestKey. Use workflow idempotencyKey for retries.",
+            ));
+        }
+        if step.arguments.contains_key("sessionId") {
+            return Err(WorkflowPlanError::new(
+                format!("$.steps[{index}].arguments.sessionId"),
+                "Omit sessionId when using sessionFromStep.",
+            ));
+        }
+        if stopped.contains(&source) {
+            return Err(WorkflowPlanError::new(
+                format!("$.steps[{index}].sessionFromStep"),
+                "Cannot reference a session after its observe.stop step.",
+            ));
+        }
+        if step.tool == "observe.stop" {
+            stopped.insert(source);
+        }
+    }
+
     let planned_tools: Vec<String> = steps.iter().map(|s| s.tool.clone()).collect();
     let plan_steps: Vec<Value> = steps
         .iter()
-        .map(|s| json!({ "tool": s.tool, "arguments": s.arguments }))
+        .map(|s| {
+            let mut item = json!({ "tool": s.tool, "arguments": s.arguments });
+            if let Some(source) = s.session_from_step {
+                item["sessionFromStep"] = json!(source);
+            }
+            item
+        })
         .collect();
     let mut plan_input = JsonObject::new();
     plan_input.insert("steps".to_string(), Value::Array(plan_steps));
@@ -1313,6 +1365,36 @@ mod tests {
         ] {
             let err = build_automation_plan_checked(args.as_object().unwrap()).unwrap_err();
             assert_eq!(err.input_path, expected_path, "{args}");
+        }
+    }
+
+    #[test]
+    fn workflow_session_bindings_are_part_of_the_plan_and_require_a_live_source() {
+        let plan = |args: Value| build_workflow_plan_checked(args.as_object().unwrap());
+        let start = json!({"tool":"observe.start"});
+        let read = json!({"tool":"observe.events", "sessionFromStep":0});
+        let stop = json!({"tool":"observe.stop", "sessionFromStep":0});
+        let from = |index: Value| plan(json!({"steps":[
+            start, start, {"tool":"observe.snapshot", "sessionFromStep":index}
+        ]}));
+        let original = from(json!(0)).unwrap().current_plan_id;
+        assert_eq!(from(json!(0.0)).unwrap().current_plan_id, original);
+        assert_ne!(from(json!(1)).unwrap().current_plan_id, original);
+        for index in [json!(-1), json!(0.5), json!("1"), json!(null), json!(2), json!(3)] {
+            assert_eq!(from(index).unwrap_err().input_path, "$.steps[2].sessionFromStep");
+        }
+        let keyed = json!({"tool":"observe.start", "arguments":{"requestKey":"existing"}});
+        assert!(plan(json!({"steps":[keyed]})).is_ok());
+        for (steps, index) in [
+            (json!([read, start]), 0),
+            (json!([{"tool":"health"}, read]), 1),
+            (json!([keyed, stop]), 1),
+            (json!([start, {"tool":"health", "sessionFromStep":0}]), 1),
+            (json!([start, stop, stop]), 2),
+            (json!([start, stop, read]), 2),
+        ] {
+            let err = plan(json!({"steps":steps})).unwrap_err();
+            assert_eq!(err.input_path, format!("$.steps[{index}].sessionFromStep"), "{steps}");
         }
     }
 

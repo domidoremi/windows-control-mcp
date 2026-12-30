@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.13.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.14.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -80,6 +80,24 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 明示的に実行する文字コード表のスモークテストは、起動前に最大 5 秒間、500 ミリ秒にわたるサンプルの安定を待ちます。起動、操作、終了処理中に前面ウィンドウ、物理カーソル、最終入力時刻を確認します。チェック状態とレイアウトが一致しても、サンプルの変化や欠落でテストが失敗することがあります。アプリが前面に出る場合があります。サンプルは全期間の状態維持や変化の原因を証明せず、結果は選択したシナリオに限られます。
 
 要求された対象を前面ウィンドウや画面領域で代用しません。送信、観測された変化、検証済みの結果は別々の証拠です。操作後はアプリ状態を読み取ってください。画面の変化だけでは成功を証明できません。引数、プロバイダーの有効化条件、失敗時の動作はカタログ native/rust/crates/wcm-core/src/catalog.rs に定義されています。ウィンドウ名、画像、認識文字列には個人情報が含まれる場合があります。
+
+## ワークフロー内で観測セッションを使う
+
+`workflow.run`（既定では無効）を有効にし、`sessionFromStep` に先行する `observe.start` のステップ番号（0 始まり）を指定します。次の例ではウィンドウを更新せずに新しいセッションのキャッシュを読み取り、セッションを解放します。再試行にはワークフローの `idempotencyKey` を使い、参照先の開始ステップでは `requestKey`、参照するステップでは `arguments.sessionId` を省略します。
+
+```json
+{
+  "evidenceLevel": "standard",
+  "steps": [
+    {"tool": "observe.start", "arguments": {"includeWindowSummary": false}},
+    {"tool": "observe.snapshot", "sessionFromStep": 0, "arguments": {"cachedOnly": true}},
+    {"tool": "observe.events", "sessionFromStep": 0, "arguments": {"cachedOnly": true}},
+    {"tool": "observe.stop", "sessionFromStep": 0}
+  ]
+}
+```
+
+`dryRun: true` で `data.sessionBindings` に参照関係が表示されます。実行時の `evidence.stepReceipts` には読み取りカーソル（`eventCursor` または `nextCursor`）が含まれ、イベント一覧は含まれません。`observe.stop` は明示的に指定します。途中で失敗すると停止を含む後続のステップは実行されません。`evidence.observationSessionIds`（再試行が拒否された場合は `evidence.priorFailure.observationSessionIds`）を使って残りのセッションを停止してください。ID は履歴であり、リプレイでセッションは再作成されません。
 
 ## 操作後のウィンドウ状態を確認する
 

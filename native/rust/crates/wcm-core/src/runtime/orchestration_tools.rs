@@ -1091,8 +1091,13 @@ impl Runtime {
             if let Some(enabled) = definition.filter(|candidate| is_tool_enabled(candidate, &self.env)) {
                 // Validate the effective arguments, after recovery patches and response controls.
                 let path = format!("$.steps[{index}].arguments");
+                let mut arguments = Value::Object(step.arguments.clone());
+                if step.session_from_step.is_some() {
+                    // Only for schema validation. Execution binds the ID from this run's start receipt.
+                    arguments["sessionId"] = json!("obs_pending");
+                }
                 if let Some(issue) = validate_against_schema(
-                    &Value::Object(step.arguments.clone()), &enabled.input_schema, &path,
+                    &arguments, &enabled.input_schema, &path,
                 ) {
                     let mut ev = step_evidence(&issue.path);
                     ev.insert("validationReason".into(), json!(issue.reason));
@@ -1135,6 +1140,12 @@ impl Runtime {
             data.insert("dryRun".to_string(), json!(true));
             data.insert("planId".to_string(), json!(plan.current_plan_id));
             data.insert("plannedTools".to_string(), json!(plan.planned_tools));
+            let bindings: JsonObject = plan.steps.iter().enumerate().filter_map(|(index, step)| {
+                step.session_from_step.map(|source| (index.to_string(), json!(source)))
+            }).collect();
+            if !bindings.is_empty() {
+                data.insert("sessionBindings".into(), Value::Object(bindings));
+            }
             data.insert(
                 "appliedRecoveryPatchCount".to_string(),
                 json!(plan.applied_patch_count),
@@ -1189,7 +1200,14 @@ impl Runtime {
         let mut saved_screenshots = JsonObject::new();
         let mut exec_dispatched = false;
         let mut side_effect_observed = false;
-        for (idx, step) in steps.into_iter().enumerate() {
+        for (idx, mut step) in steps.into_iter().enumerate() {
+            // Only a successful start in this execution can supply the required sessionId.
+            if let Some(source) = step.session_from_step
+                && let Some(id) = resource_ids.get("observationSessionIds")
+                    .and_then(|ids| ids.get(source.to_string()))
+            {
+                step.arguments.insert("sessionId".into(), id.clone());
+            }
             let step_res = self.run_tool(&step.tool, &Value::Object(step.arguments));
             let ok = step_res.get("ok") == Some(&json!(true));
             side_effect_observed |= workflow_step_may_have_side_effect(&step.tool, &step_res);
@@ -1200,10 +1218,19 @@ impl Runtime {
             if let Some(file) = saved_screenshot_result(&step.tool, &step_res).and_then(screenshot_file_receipt) {
                 saved_screenshots.insert(idx.to_string(), file);
             }
-            step_receipts.insert(
-                idx.to_string(),
-                workflow_step_receipt(idx, &step.tool, &step_res),
-            );
+            let mut receipt = workflow_step_receipt(idx, &step.tool, &step_res);
+            if let Some(source) = step.session_from_step {
+                receipt["sessionFromStep"] = json!(source);
+                // Keep the cursor for subsequent reads, without copying full event/window arrays.
+                if let Some(data) = step_res.get("data") {
+                    for key in ["eventCursor", "nextCursor", "totalEvents", "missedEvents"] {
+                        if let Some(value) = data.get(key) {
+                            receipt[key] = value.clone();
+                        }
+                    }
+                }
+            }
+            step_receipts.insert(idx.to_string(), receipt);
             step_results.push(json!({
                 "index": idx,
                 "tool": step.tool,
@@ -1673,6 +1700,60 @@ mod tests {
         assert_eq!(result["ok"], true);
         assert_eq!(result["evidence"]["stepsRun"], 2);
         assert_eq!(enabled.state.read().unwrap().targets.len(), 1);
+    }
+
+    #[test]
+    fn workflow_binds_only_the_selected_sessions_and_keeps_cleanup_ids_on_failure() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-bound-sessions");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let runtime = Runtime::new(env);
+        let start = json!({"tool":"observe.start", "arguments":{"includeWindowSummary":false}});
+        let mut args = json!({
+            "idempotencyKey":"selected-sessions",
+            "steps":[start, start,
+                {"tool":"observe.stop", "sessionFromStep":1},
+                {"tool":"observe.events", "sessionFromStep":0, "arguments":{"cachedOnly":true}},
+                {"tool":"observe.snapshot", "arguments":{"sessionId":"missing", "cachedOnly":true}},
+                {"tool":"observe.stop", "sessionFromStep":0}
+            ]
+        });
+        for (patch, path) in [
+            (json!({"stepIndex":1,"arguments":{"requestKey":"existing"}}), "$.steps[2].sessionFromStep"),
+            (json!({"stepIndex":2,"arguments":{"sessionId":"other"}}), "$.steps[2].arguments.sessionId"),
+            (json!({"stepIndex":3,"arguments":{"limit":0}}), "$.steps[3].arguments.limit"),
+        ] {
+            args["recoveryPatches"] = json!([patch]);
+            let rejected = runtime.run_tool("workflow.run", &args);
+            assert_eq!(rejected["error"]["code"], "validation_failed");
+            assert_eq!(rejected["evidence"]["stepsRun"], 0);
+            assert_eq!(rejected["evidence"]["inputPath"], path);
+        }
+        args["recoveryPatches"] = json!([]);
+        args["dryRun"] = json!(true);
+        let preview = runtime.run_tool("workflow.run", &args);
+        assert_eq!(preview["data"]["sessionBindings"], json!({"2":1,"3":0,"5":0}));
+        assert!(runtime.state.read().unwrap().sessions.is_empty());
+        assert!(!dir.path().exists());
+
+        args["dryRun"] = json!(false);
+        let failed = runtime.run_tool("workflow.run", &args);
+        assert_eq!(failed["evidence"]["failedStepIndex"], 4);
+        assert_eq!(failed["evidence"]["stepReceipts"]["3"]["nextCursor"], 1);
+        let ids = &failed["evidence"]["observationSessionIds"];
+        assert_ne!(ids["0"], ids["1"]);
+        let retry = runtime.run_tool("workflow.run", &args);
+        assert_eq!(retry["evidence"]["stepsRun"], 0);
+        assert_eq!(retry["evidence"]["priorFailure"]["observationSessionIds"], *ids);
+        {
+            let state = runtime.state.read().unwrap();
+            assert_eq!(state.sessions.len(), 1);
+            assert!(state.sessions.contains_key(ids["0"].as_str().unwrap()));
+        }
+        let stopped = runtime.run_tool("observe.stop", &json!({"sessionId":ids["0"]}));
+        assert_eq!(stopped["data"]["stopped"], true);
+        assert!(runtime.state.read().unwrap().sessions.is_empty());
     }
 
     #[test]

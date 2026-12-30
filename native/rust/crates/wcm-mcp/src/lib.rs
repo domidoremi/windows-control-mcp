@@ -2053,6 +2053,87 @@ mod tests {
     }
 
     #[test]
+    fn stdio_workflow_binds_observation_reads_and_stop_to_an_earlier_start() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let call = |id: i32, name: &str, arguments: &Value| {
+            let request = json!({
+                "jsonrpc":"2.0", "id":id, "method":"tools/call",
+                "params":{"name":name, "arguments":arguments}
+            });
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let mut reply: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(reply["id"], id);
+            let content = reply["result"]["structuredContent"].take();
+            assert_eq!(reply["result"]["isError"], !content["ok"].as_bool().unwrap());
+            content
+        };
+        let mut args = json!({
+            "evidenceLevel":"standard", "idempotencyKey":"workflow-bound-session",
+            "steps":[
+                {"tool":"observe.start", "arguments":{"includeWindowSummary":false}},
+                {"tool":"observe.snapshot", "sessionFromStep":0, "arguments":{"cachedOnly":true}},
+                {"tool":"observe.events", "sessionFromStep":0, "arguments":{"cachedOnly":true}},
+                {"tool":"observe.stop", "sessionFromStep":0}
+            ]
+        });
+        let mut conflict = args.clone();
+        conflict["steps"][3]["arguments"] = json!({"sessionId":"explicit-session"});
+        let rejected = call(1, "workflow.run", &conflict);
+        assert_eq!(rejected["error"]["code"], "validation_failed");
+        assert_eq!(rejected["evidence"]["stepsRun"], 0);
+        assert_eq!(rejected["evidence"]["dispatched"], false);
+        assert!(rejected["evidence"].get("stepReceipts").is_none());
+
+        args["dryRun"] = json!(true);
+        let plan = call(2, "workflow.run", &args);
+        assert_eq!(plan["ok"], true, "{}", plan["error"]);
+        assert_eq!(plan["data"]["sessionBindings"], json!({"1":0, "2":0, "3":0}));
+        assert_eq!(plan["evidence"]["stepsRun"], 0);
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+
+        args["dryRun"] = json!(false);
+        args["expectedPlanId"] = plan["data"]["planId"].clone();
+        let fresh = call(3, "workflow.run", &args);
+        assert_eq!(fresh["ok"], true, "{}", fresh["error"]);
+        let session_id = fresh["data"]["observationSessionIds"]["0"].as_str().unwrap();
+        assert!(!session_id.is_empty());
+        assert_eq!(fresh["evidence"]["stepsRun"], 4);
+        let receipts = &fresh["evidence"]["stepReceipts"];
+        for (index, step) in args["steps"].as_array().unwrap().iter().enumerate() {
+            let receipt = &receipts[index.to_string()];
+            assert_eq!(receipt["tool"], step["tool"]);
+            assert_eq!(receipt["result"]["ok"], true);
+        }
+        // The initial session_started event is retained even without window enumeration.
+        assert_eq!(receipts["1"]["eventCursor"], 1);
+        assert_eq!(receipts["2"]["nextCursor"], 1);
+        assert_eq!(receipts["2"]["missedEvents"], 0);
+        assert_eq!(receipts["2"]["totalEvents"], 1);
+        assert_eq!(receipts["1"]["result"]["evidence"]["cacheOnly"], true);
+        for index in ["1", "2"] {
+            assert_eq!(receipts[index]["sessionFromStep"], 0);
+            let evidence = &receipts[index]["result"]["evidence"];
+            assert_eq!(evidence["nativeEventBufferDrained"], false);
+            assert_eq!(evidence["windowRefreshApplied"], false);
+        }
+        assert_eq!(receipts["3"]["result"]["evidence"]["releasedBuffers"], true);
+
+        args["replayOnly"] = json!(true);
+        let replay = call(4, "workflow.run", &args);
+        assert_eq!(replay["data"]["replayed"], true);
+        assert_eq!(replay["data"]["observationSessionIds"]["0"], session_id);
+        assert_eq!(replay["evidence"]["stepsRun"], 0);
+        assert!(replay["evidence"].get("stepReceipts").is_none());
+        let read = call(5, "observe.snapshot", &json!({"sessionId":session_id, "cachedOnly":true}));
+        assert_eq!(read["error"]["code"], "target_not_found");
+        assert_eq!(read["evidence"]["degradedReason"], "observation_session_unavailable");
+        assert_eq!(std::fs::read_to_string(audit_dir.path.join("audit.jsonl")).unwrap().lines().count(), 1);
+    }
+
+    #[test]
     fn workflow_observation_ids_allow_stop_and_replay_without_reopening() {
         let audit_dir = WorkflowAuditDir::new();
         let mut env = audit_dir.runtime_env();
