@@ -426,6 +426,7 @@ pub fn build_automation_plan_checked(
                 | "expectedPlanId"
                 | "idempotencyKey"
                 | "replayOnly"
+                | "recordAudit"
                 | "resolve"
                 | "action"
                 | "verify"
@@ -439,16 +440,25 @@ pub fn build_automation_plan_checked(
             ));
         }
     }
-    if let Some(dry_run_val) = args.get("dryRun")
-        && !dry_run_val.is_boolean()
-    {
-        return Err(AutomationPlanError::new(
-            "$.dryRun",
-            "automation.step.dryRun must be a boolean.",
-        ));
+    for field in ["dryRun", "recordAudit"] {
+        if let Some(value) = args.get(field) && !value.is_boolean() {
+            return Err(AutomationPlanError::new(
+                format!("$.{field}"),
+                format!("automation.step.{field} must be a boolean."),
+            ));
+        }
     }
     validate_idempotency_key(args)
         .map_err(|(path, message)| AutomationPlanError::new(path, message))?;
+    if args.get("recordAudit") == Some(&Value::Bool(true))
+        && let Some(key) = args.get("idempotencyKey").and_then(Value::as_str)
+        && key.trim().chars().nth(256).is_some()
+    {
+        return Err(AutomationPlanError::new(
+            "$.idempotencyKey",
+            "With recordAudit=true, idempotencyKey must be at most 256 characters after trimming.",
+        ));
+    }
     for (field, path) in [
         ("goal", "$.goal"),
         ("reason", "$.reason"),

@@ -44,6 +44,22 @@ fn skipped_plan_evidence(plan_id: &str) -> JsonObject {
     ev
 }
 
+// Only the action receipt describes input dispatch. A later observation may
+// report dispatched=false even after input was sent.
+fn step_effects(evidence: &JsonObject) -> (Option<bool>, bool) {
+    let dispatched = match evidence.get("actionResult") {
+        Some(action) => action.pointer("/evidence/dispatched").and_then(Value::as_bool),
+        None => Some(false),
+    };
+    let wake = ["resolveResult", "actionResult", "screenshotResult"].iter().any(|stage| {
+        evidence.get(*stage).and_then(|r| r.get("evidence")).is_some_and(|ev| {
+            ["minimizedWakeAttempted", "minimizedWakeApplied", "windowStateChanged"]
+                .iter().any(|field| ev.get(*field) == Some(&Value::Bool(true)))
+        })
+    });
+    (dispatched, wake)
+}
+
 impl Runtime {
     fn resolved_target_snapshot(&self, result: &JsonObject) -> Option<Weak<JsonObject>> {
         let id = result.get("data")?.get("targetId")?.as_str()?;
@@ -103,6 +119,9 @@ impl Runtime {
                 }
                 if let Some(CachedPlan::FailedStep { prior_failure, .. }) = cached {
                     ev.insert("degradedReason".into(), json!("prior_step_possible_side_effect"));
+                    if let Some(id) = prior_failure.get("auditId") {
+                        ev.insert("sourceAuditId".into(), id.clone());
+                    }
                     ev.insert("priorFailure".into(), Value::Object(prior_failure.clone()));
                     return failure(
                         tool, started_at, "observation_cancelled",
@@ -156,6 +175,9 @@ impl Runtime {
                     let mut data = record.data.clone();
                     data.insert("replayed".to_string(), json!(true));
                     ev.insert("replayed".to_string(), json!(true));
+                    if tool.name == "workflow.run" || !record.source_audit_id.is_empty() {
+                        ev.insert("sourceAuditId".into(), json!(record.source_audit_id));
+                    }
                     if tool.name == "automation.step" {
                         let current = data.get("targetId").and_then(Value::as_str)
                             .and_then(|id| state.targets.get(id));
@@ -173,9 +195,6 @@ impl Runtime {
                             ]));
                         }
                         return replay;
-                    }
-                    if tool.name == "workflow.run" {
-                        ev.insert("sourceAuditId".to_string(), json!(record.source_audit_id));
                     }
                     return success(tool, started_at, data, ev);
                 }
@@ -198,21 +217,15 @@ impl Runtime {
         if tool.name == "automation.step" && result.get("ok") == Some(&Value::Bool(false))
             && let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut)
         {
-            let action = evidence.get("actionResult");
-            let dispatched = action.and_then(|r| r.get("evidence")?.get("dispatched"));
-            let may_have_run = action.is_some() && dispatched != Some(&Value::Bool(false));
-            let wake = ["resolveResult", "actionResult", "screenshotResult"].iter().any(|stage| {
-                evidence.get(*stage).and_then(|r| r.get("evidence")).is_some_and(|ev| {
-                    ["minimizedWakeAttempted", "minimizedWakeApplied", "windowStateChanged"]
-                        .iter().any(|field| ev.get(*field) == Some(&Value::Bool(true)))
-                })
-            });
-            if may_have_run || wake {
+            let (dispatched, wake) = step_effects(evidence);
+            if dispatched != Some(false) || wake {
                 let mut prior_failure = JsonObject::new();
-                prior_failure.insert("actionDispatched".into(), dispatched.cloned().unwrap_or(Value::Null));
+                prior_failure.insert("actionDispatched".into(), json!(dispatched));
                 prior_failure.insert("windowEffectPossible".into(), json!(wake));
-                if let Some(stage) = evidence.get("failedStep") {
-                    prior_failure.insert("failedStep".into(), stage.clone());
+                for field in ["failedStep", "auditId", "auditRecorded"] {
+                    if let Some(value) = evidence.get(field) {
+                        prior_failure.insert(field.into(), value.clone());
+                    }
                 }
                 self.remember_plan(reservation.key.clone(), CachedPlan::FailedStep {
                     plan_id: plan_id.to_string(), prior_failure,
@@ -766,8 +779,45 @@ impl Runtime {
 
         let replay_only = args.get("replayOnly") == Some(&Value::Bool(true));
         self.run_idempotent_plan(tool, started_at, idempotency_key, &plan.current_plan_id, replay_only, || {
-            self.execute_automation_plan(tool, started_at, args, &plan)
+            let mut result = self.execute_automation_plan(tool, started_at, args, &plan);
+            if args.get("recordAudit") == Some(&Value::Bool(true)) {
+                self.record_step_audit(tool, &plan.current_plan_id, idempotency_key, &mut result);
+            }
+            result
         })
+    }
+
+    fn record_step_audit(&self, tool: &ToolDefinition, plan_id: &str, key: &str, result: &mut JsonObject) {
+        let succeeded = result["ok"] == true;
+        let Some(ev) = result.get_mut("evidence").and_then(Value::as_object_mut) else { return };
+        let (dispatched, wake) = step_effects(ev);
+        // Allowlist only recovery metadata; stage results contain target and user data.
+        let mut summary = JsonObject::new();
+        summary.insert("actionDispatched".into(), json!(dispatched));
+        summary.insert("windowEffectPossible".into(), json!(wake));
+        for field in ["stepsRun", "actionAttempted", "failedStep", "conditionVerified"] {
+            if let Some(value) = ev.get(field) {
+                summary.insert(field.into(), value.clone());
+            }
+        }
+        let mut record = JsonObject::new();
+        record.insert("action".into(), json!(tool.name));
+        record.insert("capability".into(), json!(tool.capability));
+        record.insert("profile".into(), json!(resolve_automation_profile(&self.env)));
+        record.insert("outcome".into(), json!(if succeeded { "success" } else { "failure" }));
+        record.insert("planId".into(), json!(plan_id));
+        if !key.is_empty() {
+            record.insert("idempotencyKey".into(), json!(key));
+        }
+        record.insert("summary".into(), Value::Object(summary));
+        let id = write_audit_record(&self.env, record).ok().and_then(|mut r| r.remove("auditId"));
+        ev.insert("auditRecorded".into(), json!(id.is_some()));
+        if let Some(id) = id {
+            ev.insert("auditId".into(), id.clone());
+            if let Some(data) = result.get_mut("data").and_then(Value::as_object_mut) {
+                data.insert("auditId".into(), id);
+            }
+        }
     }
 
     fn execute_automation_plan(
@@ -2220,6 +2270,7 @@ mod tests {
         for (updates, field, code) in [
             (json!({"replayOnly":true}), "idempotencyKey", "validation_failed"),
             (json!({"dryRun":true,"replayOnly":true}), "replayOnly", "validation_failed"),
+            (json!({"recordAudit":true,"idempotencyKey":"x".repeat(257)}), "idempotencyKey", "validation_failed"),
             (json!({"expectedPlanId":"stale"}), "expectedPlanId", "validation_failed"),
             (json!({"budget":{"maxSteps":1}}), "budget.maxSteps", "budget_exceeded"),
             (json!({"verify":{"screenshot":true},"budget":{"maxScreenshots":0}}),
@@ -2438,18 +2489,101 @@ mod tests {
     }
 
     #[test]
+    fn automation_step_audit_only_records_execution_and_survives_restart() {
+        let dir = TestWorkflowRuntimeDirectory::new("step-audit");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let runtime = Runtime::new(env.clone());
+        let mut args = point_plan();
+        args["resolve"]["sessionId"] = json!("not-stored-session");
+        args["reason"] = json!("not-stored-reason");
+        args["idempotencyKey"] = json!(format!(" {} ", "界".repeat(256)));
+        args["dryRun"] = json!(true);
+        let preview = runtime.run_tool("automation.step", &args);
+        assert_eq!(preview["ok"], true);
+        args["dryRun"] = json!(false);
+        args["recordAudit"] = json!("true");
+        let invalid = runtime.run_tool("automation.step", &args);
+        assert_eq!(invalid["evidence"]["inputPath"], "$.recordAudit");
+        args["recordAudit"] = json!(true);
+        args["expectedPlanId"] = preview["data"]["planId"].clone();
+        args["dryRun"] = json!(true);
+        assert_eq!(runtime.run_tool("automation.step", &args)["ok"], true);
+        args["dryRun"] = json!(false);
+        args["replayOnly"] = json!(true);
+        let missing = runtime.run_tool("automation.step", &args);
+        assert_eq!(missing["evidence"]["degradedReason"], "idempotency_receipt_unavailable");
+        assert!(!dir.path().exists());
+        args["replayOnly"] = json!(false);
+        let failed = runtime.run_tool("automation.step", &args);
+        assert_eq!(failed["error"]["code"], "target_not_found");
+        assert_eq!(failed["evidence"]["auditRecorded"], true);
+        assert!(failed["evidence"].get("idempotencyKeyConsumed").is_none());
+        assert_eq!(runtime.run_tool("audit.query", &json!({}))["error"]["code"], "capability_disabled");
+        drop(runtime);
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".into(), "1".into());
+        let query = Runtime::new(env).run_tool("audit.query", &json!({
+            "action":"automation.step", "outcome":"failure", "includeSummary":true,
+            "planId":args["expectedPlanId"], "idempotencyKey":args["idempotencyKey"]
+        }));
+        assert_eq!(query["data"]["count"], 1);
+        let record = &query["data"]["records"][0];
+        assert_eq!(record["auditId"], failed["evidence"]["auditId"]);
+        assert_eq!(record["summary"], json!({
+            "actionAttempted":false, "actionDispatched":false, "windowEffectPossible":false,
+            "stepsRun":1, "failedStep":"target.resolve"
+        }));
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(!log.contains("not-stored"));
+    }
+
+    #[test]
+    fn automation_step_audit_write_failure_preserves_success_and_replay() {
+        let dir = TestWorkflowRuntimeDirectory::new("step-audit-write-failure");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let runtime = Runtime::new(env);
+        let path = dir.path().join("audit.jsonl");
+        std::fs::create_dir_all(&path).unwrap();
+        let mut args = point_plan();
+        args["recordAudit"] = json!(true);
+        let first = runtime.run_tool("automation.step", &args);
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["evidence"]["auditRecorded"], false);
+        assert!(first["data"].get("auditId").is_none());
+        std::fs::remove_dir(&path).unwrap();
+        let cached = runtime.run_tool("automation.step", &args);
+        assert_eq!(cached["data"]["replayed"], true);
+        assert!(cached["evidence"].get("sourceAuditId").is_none());
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn failed_automation_step_keeps_key_after_dispatch_or_window_wake() {
         let tool = crate::catalog::tool_by_name("automation.step").unwrap();
         for (dispatch, wake) in [(json!(true), false), (Value::Null, false), (json!(false), true)] {
-            let runtime = Runtime::new(crate::RuntimeEnv::new());
+            let dir = TestWorkflowRuntimeDirectory::new("step-audit-dispatch");
+            let mut env = crate::RuntimeEnv::new();
+            env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+            let runtime = Runtime::new(env);
             let receipt = json!({"ok":false, "error":{"recoverable":true}, "evidence":{
-                "failedStep":"screenshot.capture", "actionAttempted":true,
+                "failedStep":"screenshot.capture", "actionAttempted":true, "conditionVerified":true,
                 "resolveResult":{"evidence":{"minimizedWakeAttempted":wake}},
                 "actionResult":{"evidence":{"dispatched":dispatch}},
                 "screenshotResult":{"evidence":{"dispatched":false}}
             }});
-            let first = runtime.run_idempotent_plan(&tool, 0, "key", "plan", false, || receipt.as_object().unwrap().clone());
+            let first = runtime.run_idempotent_plan(&tool, 0, "key", "plan", false, || {
+                let mut result = receipt.as_object().unwrap().clone();
+                runtime.record_step_audit(&tool, "plan", "key", &mut result);
+                result
+            });
             let retry = runtime.run_idempotent_plan(&tool, 0, "key", "plan", false, || panic!("step repeated"));
+            let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+            let entry = serde_json::from_str::<Value>(&log).unwrap();
+            assert_eq!(entry["summary"]["actionDispatched"], dispatch);
+            assert_eq!(entry["summary"]["windowEffectPossible"], wake);
+            assert_eq!(entry["summary"]["conditionVerified"], true);
+            assert_eq!(retry["evidence"]["sourceAuditId"], entry["auditId"]);
             assert_eq!(first["error"]["recoverable"], false);
             assert_eq!(first["evidence"]["idempotencyKeyConsumed"], true);
             assert_eq!(retry["error"]["recoverable"], false);

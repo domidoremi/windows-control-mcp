@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.20.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.21.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -169,6 +169,18 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 ```
 
 等待占用四步预算中的一步，在动作和可选预览之后、可选截图之前执行。超时会跳过截图。分别检查 `evidence.conditionResult` 和 `actionResult`。`conditionVerified: true` 只确认观察时的窗口状态，不能证明该状态由本次动作引起。重放返回历史结果。如果动作可能已派发，仅使用相同的条件参数重试 `observe.waitFor`。
+
+## 找回丢失的 automation.step 回执
+
+首次调用时设置 `recordAudit: true`，并指定唯一且不含敏感信息的 `idempotencyKey`（去除首尾空白后最多 256 个字符）。单步审计默认关闭。实际执行后可写一条本地记录，包括预览动作和目标解析失败；试运行、预检拒绝、重放均不写入。查看 `evidence.auditRecorded` 和 `auditId`；重放时可通过 `evidence.sourceAuditId` 找到原记录。
+
+启用 `WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY=1` 后，在同一运行时目录调用 `audit.query`，进程重启后仍可查询：
+
+```json
+{"action":"automation.step","idempotencyKey":"preview-42","includeSummary":true,"evidenceLevel":"standard"}
+```
+
+检查 `summary.failedStep`、`actionDispatched`（null 表示未知）和 `windowEffectPossible`（可能唤醒窗口或改变窗口状态）。记录不含目标和动作参数，也不会恢复内存中的重放缓存。查不到记录或写入失败都不能证明可以安全重试。
 
 ## 读取剪贴板文本
 

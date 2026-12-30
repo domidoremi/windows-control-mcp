@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.20.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.21.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -169,6 +169,18 @@ Set `verify.expected` on `automation.step` to wait for a visible top-level windo
 ```
 
 The wait uses one of the four steps, after the action and optional preview, before an optional screenshot. A timeout stops the screenshot. Check `evidence.conditionResult` and `actionResult` separately. `conditionVerified: true` confirms what was observed, not which action caused it. Replay returns the historical result. If the action may have run, retry only `observe.waitFor` with the same condition arguments.
+
+## Recover a lost automation.step reply
+
+Set `recordAudit: true` and a unique, non-sensitive `idempotencyKey` (up to 256 characters after trimming) on the original call. By default the step writes no audit record. Execution, including a preview or a failed resolution, can write one local record. Dry runs, preflight rejections and replays write none. Check `evidence.auditRecorded` and `auditId`; a replay can reference the original via `evidence.sourceAuditId`.
+
+With `WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY=1`, call `audit.query` in the same runtime directory, even after restart:
+
+```json
+{"action":"automation.step","idempotencyKey":"preview-42","includeSummary":true,"evidenceLevel":"standard"}
+```
+
+Check `summary.failedStep`, `actionDispatched` (null means unknown) and `windowEffectPossible` (window wake or state change). The record excludes target and action payloads. It does not restore the in-memory replay cache. A missing record or a failed audit write does not mean it is safe to repeat the action.
 
 ## Read clipboard text
 
