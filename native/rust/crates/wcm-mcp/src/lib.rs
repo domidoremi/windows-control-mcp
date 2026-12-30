@@ -126,7 +126,7 @@ mod tests {
     fn mcp_default_annotations_cover_background_wake_and_session_mutations() {
         let definitions = wcm_core::list_mcp_tool_definitions(&RuntimeEnv::new());
         let tools: Vec<Value> = definitions.iter().map(to_mcp_tool).collect();
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 20);
         for (name, risk, read_only, destructive) in [
             ("health", "read", true, false),
             ("capabilities.list", "read", true, false),
@@ -137,6 +137,7 @@ mod tests {
             ("observe.stop", "observe", false, true),
             ("observe.waitFor", "observe", false, false),
             ("automation.step", "low-impact", false, true),
+            ("target.list", "read", true, false),
             ("target.resolve", "observe", false, false),
             ("target.preview", "observe", true, false),
             ("action.click", "low-impact", false, true),
@@ -253,9 +254,9 @@ mod tests {
             json!(wcm_core::SERVER_VERSION)
         );
 
-        // tools/list uses injected RuntimeEnv (desktop-auto => 25 tools)
+        // tools/list uses injected RuntimeEnv (desktop-auto => 26 tools)
         let tools = lines[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 25);
+        assert_eq!(tools.len(), 26);
         assert!(tools[0].get("outputSchema").is_some());
         assert!(tools[0].get("annotations").is_some());
         let isolation = tools.iter().find(|tool| tool["name"] == "window.isolation").unwrap();
@@ -421,7 +422,7 @@ mod tests {
         let responses: Vec<Value> = String::from_utf8(output).unwrap().lines()
             .map(|line| serde_json::from_str(line).unwrap()).collect();
         let tools = responses[0]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 20);
+        assert_eq!(tools.len(), 21);
         let tool = tools.iter().find(|tool| tool["name"] == "isolation.session").unwrap();
         assert_eq!(tool["_meta"]["windows-control-mcp/risk"], json!("exec"));
         assert_eq!(tool["annotations"]["readOnlyHint"], json!(false));
@@ -586,6 +587,74 @@ mod tests {
                 assert_eq!(failure["evidence"].get("visualChangeObserved"), Some(&Value::Null));
             }
         }
+    }
+
+    #[test]
+    fn target_list_requires_a_window_and_rejects_invalid_options_before_search() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        let list = server.handle(json!(1), "tools/list", &json!({}));
+        let tool = list["result"]["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["name"] == "target.list").unwrap();
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["required"], json!(["windowHandleHash"]));
+        for (key, min, max, default) in [("limit", 1, 50, 20), ("timeoutMs", 50, 5000, 1000)] {
+            let field = &schema["properties"][key];
+            assert_eq!(field["type"], "integer");
+            assert_eq!(field["minimum"], min);
+            assert_eq!(field["maximum"], max);
+            assert_eq!(field["default"], default);
+        }
+        for (args, field) in [
+            (json!({}), "windowHandleHash"),
+            (json!({"windowHandleHash":" \t "}), "windowHandleHash"),
+            (json!({"windowHandleHash":"fixture", "controlType":" "}), "controlType"),
+            (json!({"windowHandleHash":"fixture", "controlType":1}), "controlType"),
+            (json!({"windowHandleHash":"fixture", "limit":0}), "limit"),
+            (json!({"windowHandleHash":"fixture", "limit":1.5}), "limit"),
+            (json!({"windowHandleHash":"fixture", "limit":51}), "limit"),
+            (json!({"windowHandleHash":"fixture", "timeoutMs":49}), "timeoutMs"),
+            (json!({"windowHandleHash":"fixture", "timeoutMs":5001}), "timeoutMs"),
+        ] {
+            let params = json!({"name":"target.list", "arguments":args});
+            let response = server.handle(json!(2), "tools/call", &params);
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["error"]["code"], "validation_failed", "{args}");
+            assert_eq!(result["evidence"]["inputPath"], format!("$.{field}"), "{args}");
+            for flag in ["uiaSearchAttempted", "targetStored", "dispatched"] {
+                assert_eq!(result["evidence"][flag], false, "{args}/{flag}");
+            }
+        }
+    }
+
+    #[test]
+    fn target_list_workflow_dry_run_validates_window_scope_and_accepts_bounded_queries() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let preview = |args: Value| {
+            let mut response = server.handle(json!(1), "tools/call", &json!({
+                "name":"workflow.run", "arguments":{"dryRun":true, "steps":[
+                    {"tool":"target.list", "arguments":args}
+                ]}
+            }));
+            let result = response["result"]["structuredContent"].take();
+            assert_eq!(result["evidence"]["stepsRun"], 0, "{result}");
+            assert_eq!(result["evidence"]["dispatched"], false);
+            result
+        };
+        let missing = preview(json!({"controlType":"Button"}));
+        assert_eq!(missing["error"]["code"], "validation_failed");
+        assert_eq!(missing["evidence"]["inputPath"], "$.steps[0].arguments.windowHandleHash");
+        for args in [
+            json!({"windowHandleHash":"fixture"}),
+            json!({"windowHandleHash":"fixture", "controlType":"bUtToN", "limit":1.0, "timeoutMs":50.0}),
+            json!({"windowHandleHash":"fixture", "limit":50, "timeoutMs":5000, "evidenceLevel":"standard"}),
+        ] {
+            let plan = preview(args);
+            assert_eq!(plan["ok"], true, "{plan}");
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
     }
 
     #[test]

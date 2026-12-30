@@ -45,6 +45,54 @@ fn incomplete_uia_target(mut payload: JsonObject) -> ProviderError {
 }
 
 impl Runtime {
+    pub(super) fn target_list(
+        &self, tool: &ToolDefinition, started_at: i64, args: &Value,
+        list: impl FnOnce(&str, Option<&str>, usize, u64) -> Result<(Vec<Value>, JsonObject), ProviderError>,
+    ) -> JsonObject {
+        if let Some(issue) = crate::schema_validation::validate_against_schema(args, &tool.input_schema, "$") {
+            let mut ev = JsonObject::new();
+            super::populate_pre_dispatch_validation_evidence(tool, args, &issue.path, &mut ev);
+            ev.insert("inputPath".into(), json!(issue.path));
+            ev.insert("validationReason".into(), json!(issue.reason));
+            ev.insert("expected".into(), issue.expected);
+            return failure(tool, started_at, "validation_failed",
+                format!("Invalid target.list argument at {}.", issue.path),
+                "Supply windowHandleHash from window.list and check the indicated field.", ev, false);
+        }
+        let window = args["windowHandleHash"].as_str().expect("validated window scope").trim();
+        let filter = args["controlType"].as_str().map(str::trim);
+        let limit = args["limit"].as_f64().unwrap_or(20.0) as usize;
+        let timeout = args["timeoutMs"].as_f64().unwrap_or(1000.0) as u64;
+        let (controls, mut payload) = match list(window, filter, limit, timeout) {
+            Ok(result) => result,
+            Err(mut err) => {
+                err.payload.insert("targetStored".into(), json!(false));
+                err.payload.insert("dispatched".into(), json!(false));
+                err.payload.insert("searchComplete".into(), json!(false));
+                let next = match err.code.as_str() {
+                    "timeout" => "Check window responsiveness and uiaSearchTiming before retrying target.list.",
+                    "target_not_found" => "Refresh window.list and use a current windowHandleHash.",
+                    _ => "Check UI Automation availability and the target window before retrying.",
+                };
+                return self.windows_provider_failure(tool, started_at, &err, next);
+            }
+        };
+        payload.insert("targetStored".into(), json!(false));
+        payload.insert("provider".into(), json!("windows-rust"));
+        payload.insert("nativeRuntime".into(), json!("rust"));
+        let mut data = JsonObject::new();
+        data.insert("windowHandleHash".into(), json!(window));
+        data.insert("count".into(), json!(controls.len()));
+        data.insert("controls".into(), Value::Array(controls));
+        data.insert("limitedTo".into(), json!(limit));
+        for key in ["searchComplete", "truncated", "truncationReason"] {
+            if let Some(value) = payload.get(key) {
+                data.insert(key.into(), value.clone());
+            }
+        }
+        success(tool, started_at, data, payload)
+    }
+
     pub(super) fn target_resolve(
         &self,
         tool: &ToolDefinition,
@@ -2726,6 +2774,59 @@ fn frame_diff_observation(before: &screenshot::InMemoryFrame, after: &screenshot
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_list_scopes_the_provider_without_caching_or_summarizing_labels() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("target.list").unwrap();
+        for (args, expected) in [
+            (json!({"windowHandleHash":" fixture "}), (None, 20, 1000)),
+            (json!({"windowHandleHash":"fixture", "limit":1.0, "timeoutMs":50}), (None, 1, 50)),
+            (json!({"windowHandleHash":"fixture", "limit":50, "timeoutMs":5000.0,
+                "controlType":" Button "}), (Some("Button"), 50, 5000)),
+        ] {
+            let result = runtime.target_list(&tool, crate::result::now_ms(), &args, |window, kind, limit, timeout| {
+                assert_eq!(window, "fixture");
+                assert_eq!((kind, limit, timeout), expected);
+                let controls = vec![json!({"name":"Fixture label", "runtimeIdHash":"abc"})];
+                let evidence = json!({"searchComplete":false, "truncated":true, "truncationReason":"timeout",
+                    "dispatched":false, "captureAttempted":false});
+                Ok((controls, evidence.as_object().unwrap().clone()))
+            });
+            assert_eq!(result["ok"], true);
+            assert_eq!(result["data"]["controls"][0]["name"], "Fixture label");
+            assert_eq!(result["data"]["searchComplete"], false);
+            assert_eq!(result["data"]["truncationReason"], "timeout");
+            assert_eq!(result["evidence"]["targetStored"], false);
+            assert!(runtime.get_target("uia:abc").is_none());
+            let summary = crate::result::apply_evidence_level(result, Some("summary"), None);
+            assert_eq!(summary["summary"]["controlsCount"], 1);
+            assert!(!serde_json::to_string(&summary).unwrap().contains("Fixture label"));
+        }
+    }
+
+    #[test]
+    fn target_list_validates_business_fields_and_preserves_setup_failure() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let invalid = runtime.run_tool("target.list", &json!({
+            "windowHandleHash":"fixture", "evidenceLevel":"standard", "maxOutputTokens":2000, "limit":51,
+        }));
+        assert_eq!(invalid["error"]["code"], "validation_failed");
+        assert_eq!(invalid["evidence"]["inputPath"], "$.limit");
+        assert_eq!(invalid["evidence"]["uiaSearchAttempted"], false);
+        let tool = crate::catalog::tool_by_name("target.list").unwrap();
+        let args = json!({"windowHandleHash":"fixture"});
+        let failed = runtime.target_list(&tool, crate::result::now_ms(), &args, |_, _, _, _| {
+            Err(ProviderError::new("timeout", "Window binding timed out.", json!({
+                "uiaSearchTiming":{"budgetExpiredBeforeTraversal":true}, "visitedNodes":0,
+            }).as_object().unwrap().clone()))
+        });
+        assert_eq!(failed["error"]["code"], "timeout");
+        assert_eq!(failed["evidence"]["uiaSearchTiming"]["budgetExpiredBeforeTraversal"], true);
+        for key in ["targetStored", "dispatched", "searchComplete"] {
+            assert_eq!(failed["evidence"][key], false);
+        }
+    }
 
     #[test]
     fn legacy_scroll_failure_retains_plan_before_and_during_dispatch() {

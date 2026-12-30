@@ -802,6 +802,9 @@ impl Runtime {
             "input.type" => self.input_type(tool, started_at, &args),
             "input.key" => self.input_key(tool, started_at, &args),
             "screenshot.capture" => self.screenshot_capture(tool, started_at, &args),
+            "target.list" => self.target_list(
+                tool, started_at, &Value::Object(args.into_owned()), crate::providers::uia::uia_list,
+            ),
             "target.resolve" => self.target_resolve(tool, started_at, &args),
             "target.preview" => self.target_preview(tool, started_at, &args),
             "action.click" => self.action_click(tool, started_at, &args),
@@ -1332,6 +1335,13 @@ pub fn populate_pre_dispatch_validation_evidence(
     }
     if tool.name == "target.preview" {
         target_tools::mark_cached_preview(evidence);
+    }
+    if tool.name == "target.list" {
+        evidence.insert("route".into(), json!("none"));
+        for key in ["uiaInitializationAttempted", "uiaSearchAttempted", "targetStored", "searchComplete",
+            "observationCompleted", "captureAttempted", "captureProduced"] {
+            evidence.insert(key.into(), json!(false));
+        }
     }
     if tool.name == "window.list" {
         evidence.insert("route".to_string(), json!("none"));
