@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.21.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.22.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -68,6 +68,10 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
    用 observe.waitFor 等待 window_present 或 window_absent 时，query 只接受 titleContains、processId、className、processName 和 windowHandleHash，未知字段返回 validation_failed。未指定句柄时，标题、进程 ID 或类名明确不匹配的窗口不占用 200 个候选名额。若标题无法读取且其他条件也无法排除该窗口，则不能确认目标不存在。
 2. 将标识传给 screenshot.capture，通常先使用 minimizedStrategy: "report_only"。使用结果前检查 ok、error 和帧可靠性。默认摘要的 summary.path 保留已保存 PNG 的完整路径。保存后内联读取失败时，检查 evidence.path 和 pngReadError。
    默认情况下，同一服务进程中的窗口和 DOM 截图共用 1 秒冷却期，从捕获完成时起算。若收到 budget_exceeded，至少等待 evidence.retryAfterMs 指示的毫秒数，再单独重试截图。若 evidence.degradedReason 为 screenshot_in_progress，前一次截图仍在进行，暂时无法给出剩余时间。
+
+支持图片的 MCP 客户端可直接调用 `screenshot.capture`，传入选定的 `windowHandleHash` 或 `targetId` 和 `includeImage: true`。即使使用默认摘要，成功时也会先返回文本元数据，再返回一个 `image/png` 图片块。使用前检查 `summary.captureReliable` 和 `summary.pngPlaceholder`。JSON 输出预算不含图片，PNG 仍会保存到本地。
+
+两种内联格式只能选一种。需要 JSON 中的 Base64 时，改用 `includePixels: true` 和 `evidenceLevel: "standard"`。两种格式的 PNG 编码前均不得超过 16 MiB。省略两项则只返回元数据。图片块仅支持 MCP 直接调用，工作流步骤不支持。
 
 | 任务 | 路径与默认行为 |
 | --- | --- |

@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.21.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.22.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -68,6 +68,10 @@ Restart the client after configuration changes.
    For observe.waitFor with window_present or window_absent, query accepts only titleContains, processId, className, processName and windowHandleHash. Unknown fields return validation_failed. Without a handle, known title, process ID or class mismatches do not count toward the 200 candidates. An unreadable title prevents confirming absence unless another selector rules out that window.
 2. Call screenshot.capture with the hash, usually using minimizedStrategy: "report_only" first. Check ok, error and frame reliability before using the result. The default summary keeps the full saved PNG path in summary.path. If inline readback fails after saving, inspect evidence.path and pngReadError.
    By default, window and DOM captures in the same runtime share a one-second cooldown starting at capture completion. On budget_exceeded, wait at least evidence.retryAfterMs milliseconds before retrying just the screenshot. If evidence.degradedReason is screenshot_in_progress, the previous capture is still running and the remaining wait is unknown.
+
+To display the PNG directly in an image-capable MCP client, call `screenshot.capture` with `includeImage: true` and the selected `windowHandleHash` or `targetId`. Even at summary level, success returns text metadata followed by one `image/png` block. Check `summary.captureReliable` and `summary.pngPlaceholder` before relying on it. The JSON output budget excludes the image. The PNG file is still saved locally.
+
+Use only one inline format. For Base64 in JSON, use `includePixels: true` with `evidenceLevel: "standard"` instead. Both formats have a 16 MiB PNG limit before encoding. Omit both options for metadata only. Image blocks are available on direct MCP calls only, not inside workflows.
 
 | Task | Route and default behavior |
 | --- | --- |

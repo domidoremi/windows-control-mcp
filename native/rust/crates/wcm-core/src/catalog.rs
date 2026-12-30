@@ -1332,9 +1332,21 @@ pub fn list_mcp_tool_definitions(env: &RuntimeEnv) -> Vec<ToolDefinition> {
     iter_visible_tools(env).map(mcp_tool_definition).collect()
 }
 
-fn mcp_tool_definition(raw: &ToolDefinition) -> ToolDefinition {
+pub fn mcp_tool_definition(raw: &ToolDefinition) -> ToolDefinition {
     let mut tool = raw.clone();
     add_mcp_response_control_properties(&mut tool.input_schema);
+    // Only a direct MCP call can return a separate image content block.
+    let schema = &mut tool.input_schema;
+    if tool.name == "screenshot.capture" && let Some(properties) = schema.get_mut("properties") {
+        properties["includeImage"] = json!({
+            "type": "boolean", "default": false,
+            "description": "Return a separate MCP image/png block, even with summary evidence. Do not enable includePixels as well. Uses the same 16 MiB PNG limit. outputBudget covers structured metadata only. Check captureReliable and pngPlaceholder before using the image."
+        });
+        schema.insert("if".into(), json!({
+            "required":["includeImage"], "properties":{"includeImage":{"const":true}}
+        }));
+        schema.insert("then".into(), json!({"properties":{"includePixels":{"const":false}}}));
+    }
     tool
 }
 

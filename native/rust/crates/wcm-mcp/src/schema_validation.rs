@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use wcm_core::{JsonObject, ToolDefinition, with_mcp_response_control_properties};
+use wcm_core::{JsonObject, ToolDefinition, catalog::mcp_tool_definition};
 
 pub use wcm_core::schema_validation::{SchemaValidationIssue, validate_against_schema};
 
@@ -7,8 +7,7 @@ pub fn validate_mcp_tool_arguments(
     tool: &ToolDefinition,
     args: &Value,
 ) -> Option<SchemaValidationIssue> {
-    let schema = with_mcp_response_control_properties(&tool.input_schema);
-    validate_against_schema(args, &schema, "$")
+    validate_against_schema(args, &mcp_tool_definition(tool).input_schema, "$")
 }
 
 pub fn validation_failure_evidence(

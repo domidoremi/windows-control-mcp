@@ -1,7 +1,7 @@
 use std::io::{self, BufRead, Read, Write};
 
 use serde_json::{Value, json};
-use wcm_core::catalog::visible_mcp_tool_by_name;
+use wcm_core::catalog::{mcp_tool_definition, visible_mcp_tool_by_name};
 use wcm_core::{
     IncomingJson, Runtime, SERVER_VERSION, TOOL_ERROR_CODES, ToolDefinition, apply_evidence_level, failure,
     now_ms,
@@ -182,8 +182,7 @@ impl<'a> Server<'a> {
             None | Some(Value::Null) => &json!({}),
             Some(val) => val,
         };
-        let evidence_level = arguments.get("evidenceLevel").and_then(Value::as_str);
-        let max_output_tokens = arguments.get("maxOutputTokens");
+        let image = name == "screenshot.capture" && arguments.get("includeImage") == Some(&Value::Bool(true));
 
         let raw = if let Some(tool) = visible_mcp_tool_by_name(name, self.runtime.env())
             && let Some(issue) = validate_against_schema(arguments, &tool.input_schema, "$")
@@ -199,9 +198,38 @@ impl<'a> Server<'a> {
                 validation_failure_evidence(tool, arguments, &issue),
                 false,
             )
+        } else if name == "screenshot.capture" && arguments.get("includeImage").is_some() {
+            // Reuse the capture provider's bounded and verified inline readback.
+            let mut capture = arguments.clone();
+            if let Some(args) = capture.as_object_mut() {
+                args.remove("includeImage");
+                if image {
+                    args.insert("includePixels".into(), Value::Bool(true));
+                }
+            }
+            self.runtime.run_tool(name, &capture)
         } else {
             self.runtime.run_tool(name, arguments)
         };
+        Self::tool_response(id, raw, arguments, image)
+    }
+
+    fn tool_response(id: Value, mut raw: wcm_core::JsonObject, arguments: &Value, image: bool) -> Value {
+        // Move the PNG before summarizing or measuring JSON. Never serialize the
+        // image data into both structuredContent and the text fallback.
+        let mut attachment = None;
+        if image && raw.get("ok") == Some(&Value::Bool(true))
+            && let Some(data) = raw.get_mut("data").and_then(Value::as_object_mut)
+            && let Some(Value::String(encoded)) = data.remove("pngBase64")
+        {
+            data.insert("pngBase64Length".into(), json!(encoded.len()));
+            data.insert("imageContent".into(), Value::Bool(true));
+            let mut block = json!({"type":"image", "mimeType":"image/png"});
+            block["data"] = Value::String(encoded);
+            attachment = Some(block);
+        }
+        let evidence_level = arguments.get("evidenceLevel").and_then(Value::as_str);
+        let max_output_tokens = arguments.get("maxOutputTokens");
         let result = apply_evidence_level(raw, evidence_level, max_output_tokens);
         let is_error = result.get("ok") == Some(&Value::Bool(false));
         let payload = serde_json::to_string_pretty(&result).unwrap_or_default();
@@ -210,13 +238,15 @@ impl<'a> Server<'a> {
         text["text"] = Value::String(payload);
         let mut reply = json!({ "isError": is_error });
         reply["structuredContent"] = Value::Object(result);
-        reply["content"] = Value::Array(vec![text]);
+        let mut content = vec![text];
+        content.extend(attachment);
+        reply["content"] = Value::Array(content);
         success_response(id, reply)
     }
 }
 
 pub fn to_mcp_tool(tool: &ToolDefinition) -> Value {
-    into_mcp_tool(tool.clone())
+    into_mcp_tool(mcp_tool_definition(tool))
 }
 
 fn into_mcp_tool(tool: ToolDefinition) -> Value {
@@ -377,6 +407,44 @@ fn error_response(id: Value, code: i64, message: &str, data: Value) -> Value {
             "data": data
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_image_moves_pixels_once_and_keeps_text_equal_to_metadata() {
+        let encoded = "YQ==".repeat(1024);
+        let fixture = || json!({"ok":true, "data":{
+            "pngBase64":encoded, "pngInlinePrepared":true, "pngPlaceholder":true,
+            "captureReliable":false, "path":"fixture.png"
+        }}).as_object().unwrap().clone();
+        for level in ["summary", "standard", "debug"] {
+            let args = json!({"evidenceLevel":level, "includeImage":true});
+            let response = Server::tool_response(json!(1), fixture(), &args, true);
+            let reply = &response["result"];
+            let blocks = reply["content"].as_array().unwrap();
+            assert_eq!(blocks.len(), 2);
+            assert_eq!(blocks[0]["type"], "text");
+            assert_eq!(blocks[1]["type"], "image");
+            assert_eq!(blocks[1]["mimeType"], "image/png");
+            assert_eq!(blocks[1]["data"], encoded);
+            let metadata = &reply["structuredContent"];
+            let text = blocks[0]["text"].as_str().unwrap();
+            assert_eq!(&serde_json::from_str::<Value>(text).unwrap(), metadata);
+            assert!(!text.contains(&encoded));
+            assert_eq!(metadata["summary"]["imageContent"], true);
+            assert_eq!(metadata["summary"]["pngBase64Length"], encoded.len());
+            assert_eq!(metadata["summary"]["pngPlaceholder"], true);
+            assert_eq!(metadata["summary"]["captureReliable"], false);
+            assert_eq!(metadata.get("data").is_some(), level != "summary");
+            assert!(metadata["outputBudget"]["estimatedTokens"].as_u64().unwrap() < 1024);
+        }
+        let legacy = Server::tool_response(json!(2), fixture(), &json!({"evidenceLevel":"standard"}), false);
+        assert_eq!(legacy["result"]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(legacy["result"]["structuredContent"]["data"]["pngBase64"], encoded);
+    }
 }
 
 enum StdioLine {

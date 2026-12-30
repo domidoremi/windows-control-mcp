@@ -987,7 +987,7 @@ impl Runtime {
                         ) {
                             Ok(payload) => payload,
                             Err(err) => return self.windows_provider_failure(tool, started_at, &err,
-                                "Inspect the completed capture path and pngReadError; use includePixels=false for metadata-only output."),
+                                "Inspect the completed capture path and pngReadError; omit includePixels and includeImage for metadata-only output."),
                         };
                         let mut ev = JsonObject::new();
                         ev.insert("provider".to_string(), json!("dom"));
@@ -1041,7 +1041,7 @@ impl Runtime {
                 ) {
                     Ok(payload) => payload,
                     Err(err) => return self.windows_provider_failure(tool, started_at, &err,
-                        "Inspect the completed capture path and pngReadError; use includePixels=false for metadata-only output."),
+                        "Inspect the completed capture path and pngReadError; omit includePixels and includeImage for metadata-only output."),
                 };
                 let evidence = window_capture_evidence(&payload);
                 success(tool, started_at, payload, evidence)
