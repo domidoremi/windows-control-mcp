@@ -1088,7 +1088,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                                 "arguments": { "type": "object" },
                                 "sessionFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,
-                                    "description": "For observe.snapshot, observe.events or observe.stop only: use the session from an earlier observe.start step without requestKey (zero-based index). Omit arguments.sessionId. Plan retries use the workflow idempotencyKey. Preview shows sessionBindings. Stop explicitly; a failure skips subsequent steps. Inspect observationSessionIds for cleanup."
+                                    "description": "For observe.snapshot, observe.events, observe.waitFor or observe.stop: use the session from an earlier observe.start step without requestKey (zero-based index). Omit arguments.sessionId. A bound observe.waitFor requires includeUiaEvents=true on the start and uia_present, uia_absent or uia_toggle_state on the same window. Plan retries use the workflow idempotencyKey. Preview shows sessionBindings. Stop explicitly; a failure skips subsequent steps. Inspect observationSessionIds for cleanup."
                                 }
                             },
                             "required": ["tool"],

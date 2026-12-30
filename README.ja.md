@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.14.2](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.15.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -102,6 +102,22 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 `dryRun: true` で `data.sessionBindings` に参照関係が表示されます。実行時の `evidence.stepReceipts` には読み取りカーソル（`eventCursor` または `nextCursor`）が含まれ、イベント一覧は含まれません。`observe.stop` は明示的に指定します。途中で失敗すると停止を含む後続のステップは実行されません。`evidence.observationSessionIds`（再試行が拒否された場合は `evidence.priorFailure.observationSessionIds`）を使って残りのセッションを停止してください。ID は履歴であり、リプレイでセッションは再作成されません。
 
 復旧パッチ適用後、最初のステップを実行する前に引数を検証します。`cachedOnly: true` は `refresh: true` または `includeFrameDiff: true` と併用できません。`sessionFromStep` でフレームを比較する場合、スナップショットまたは参照先の開始ステップに `windowHandleHash` を指定します（開始時は `hints.windowHandleHash` も使用可能）。`background_wake` はフレーム比較時のみ使用できます。
+
+### セッションのウィンドウでコントロールを待つ
+
+`<windowHandleHash>` を `window.list` が返した値に置き換え、実際のボタン名を指定します。待機ステップは UIA の購読を再利用します。シグナルを受け取るとイベントを消費せずにコントロールを再取得します。購読に失敗するとポーリングに切り替えず、ワークフローを停止します。
+
+```json
+{
+  "steps": [
+    {"tool":"observe.start","arguments":{"includeUiaEvents":true,"windowHandleHash":"<windowHandleHash>","includeWindowSummary":false}},
+    {"tool":"observe.waitFor","sessionFromStep":0,"arguments":{"condition":"uia_present","query":{"name":"Save","controlType":"Button"},"timeoutMs":5000}},
+    {"tool":"observe.stop","sessionFromStep":0}
+  ]
+}
+```
+
+この参照を利用できる条件は `uia_present`、`uia_absent`、`uia_toggle_state` です。待機時のウィンドウハッシュは省略するか、開始時と同じ値を指定します。`eventFallbackMs` は `intervalMs` 以上に設定します。タイムアウト時は停止ステップが実行されないため、失敗時の応答に記録されたセッション ID で停止してください。
 
 ## 操作後のウィンドウ状態を確認する
 

@@ -2101,6 +2101,56 @@ mod tests {
     }
 
     #[test]
+    fn stdio_workflow_previews_native_wait_binding_and_rejects_a_patched_window_mismatch() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let tools = server.handle(json!(1), "tools/list", &json!({}));
+        let workflow = tools["result"]["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["name"] == "workflow.run").unwrap();
+        let binding = &workflow["inputSchema"]["properties"]["steps"]["items"]["properties"]["sessionFromStep"];
+        assert!(binding["description"].as_str().unwrap().contains("observe.waitFor"));
+
+        let mut request = json!({
+            "jsonrpc":"2.0", "id":2, "method":"tools/call",
+            "params":{"name":"workflow.run", "arguments":{
+                "dryRun":true, "evidenceLevel":"standard", "steps":[
+                    {"tool":"observe.start", "arguments":{
+                        "includeUiaEvents":true, "includeWindowSummary":false, "windowHandleHash":"fixture-window"
+                    }},
+                    {"tool":"observe.waitFor", "sessionFromStep":0, "arguments":{
+                        "condition":"uia_present", "query":{"windowHandleHash":"fixture-window", "name":"Save"}
+                    }},
+                    {"tool":"observe.stop", "sessionFromStep":0}
+                ]
+            }}
+        });
+        let preview = request.to_string();
+        request["id"] = json!(3);
+        request["params"]["arguments"]["recoveryPatches"] = json!([{
+            "stepIndex":1, "arguments":{"query":{"windowHandleHash":"other-fixture", "name":"Save"}}
+        }]);
+        let input = format!("{preview}\n{request}\n");
+        let mut output = Vec::new();
+        server.serve(Cursor::new(input), &mut output).unwrap();
+        let replies: Vec<Value> = String::from_utf8(output).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(replies.len(), 2);
+        let plan = &replies[0]["result"]["structuredContent"];
+        assert_eq!(plan["ok"], true, "{plan}");
+        assert_eq!(plan["data"]["sessionBindings"], json!({"1":0, "2":0}));
+        let rejected = &replies[1]["result"]["structuredContent"];
+        assert_eq!(replies[1]["result"]["isError"], true);
+        assert_eq!(rejected["error"]["code"], "validation_failed");
+        assert_eq!(rejected["evidence"]["inputPath"], "$.steps[1].arguments.query.windowHandleHash");
+        for result in [plan, rejected] {
+            assert_eq!(result["evidence"]["stepsRun"], 0);
+            assert_eq!(result["evidence"]["dispatched"], false);
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
     fn stdio_workflow_binds_observation_reads_and_stop_to_an_earlier_start() {
         let audit_dir = WorkflowAuditDir::new();
         let runtime = Runtime::new(audit_dir.runtime_env());

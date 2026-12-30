@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.14.2](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.15.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -102,6 +102,22 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 `dryRun: true` 在 `data.sessionBindings` 中预览引用关系。执行后，`evidence.stepReceipts` 提供读取游标（`eventCursor` 或 `nextCursor`），不包含完整事件列表。须显式安排 `observe.stop`。中途失败会跳过后续步骤（包括停止），可用 `evidence.observationSessionIds`（重试被拒时为 `evidence.priorFailure.observationSessionIds`）停止剩余会话。ID 只记录历史，重放不会重新创建会话。
 
 工作流会在应用恢复补丁后、执行第一步前检查参数。`cachedOnly: true` 不能与 `refresh: true` 或 `includeFrameDiff: true` 同用。用 `sessionFromStep` 比较帧时，须在快照步骤或引用的启动步骤中指定 `windowHandleHash`（启动时也可用 `hints.windowHandleHash`）。只有比较帧时才能使用 `background_wake`。
+
+### 等待会话窗口中的控件
+
+将 `<windowHandleHash>` 替换为 `window.list` 返回的值，并按实际按钮修改名称。等待步骤复用 UIA 订阅。收到信号后会重新读取控件，不消耗事件。订阅失败时工作流停止，不会改用轮询。
+
+```json
+{
+  "steps": [
+    {"tool":"observe.start","arguments":{"includeUiaEvents":true,"windowHandleHash":"<windowHandleHash>","includeWindowSummary":false}},
+    {"tool":"observe.waitFor","sessionFromStep":0,"arguments":{"condition":"uia_present","query":{"name":"Save","controlType":"Button"},"timeoutMs":5000}},
+    {"tool":"observe.stop","sessionFromStep":0}
+  ]
+}
+```
+
+仅 `uia_present`、`uia_absent` 和 `uia_toggle_state` 支持这种绑定。等待步骤可省略窗口哈希；如果指定，须与启动步骤一致。`eventFallbackMs` 不能小于 `intervalMs`。超时会跳过停止步骤，请用失败回执中的会话 ID 停止会话。
 
 ## 检查动作后的窗口状态
 
