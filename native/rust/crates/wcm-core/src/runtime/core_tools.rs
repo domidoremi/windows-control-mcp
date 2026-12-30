@@ -1831,6 +1831,17 @@ impl Runtime {
                 );
             }
         }
+        if matches!(condition, "uia_present" | "uia_absent" | "uia_toggle_state")
+            && let Some(raw) = args.get("query")
+            && let Some(issue) = crate::schema_validation::validate_against_schema(
+                raw, &crate::catalog::UIA_QUERY_SCHEMA, "$.query",
+            )
+        {
+            return self.wait_validation_failure(
+                tool, started_at, &issue.path, "uia_query_selector_invalid",
+                "Use non-blank UIA selectors. For substring matches use name, not nameContains.",
+            );
+        }
         let mut pacer = match self.wait_pacer(tool, started_at, args, condition, &mut query, interval_ms) {
             Ok(pacer) => pacer,
             Err(failure) => return failure,
@@ -3596,6 +3607,23 @@ pub(crate) fn diff_window_summaries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uia_wait_rejects_unknown_selectors_before_session_lookup() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for condition in ["uia_present", "uia_absent", "uia_toggle_state"] {
+            let mut args = json!({"condition":condition, "sessionId":"missing",
+                "query":{"nameContains":"Save", "windowHandleHash":"fixture"}});
+            if condition == "uia_toggle_state" {
+                args["expectedToggleState"] = json!("on");
+            }
+            let result = runtime.run_tool("observe.waitFor", &args);
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["evidence"]["inputPath"], "$.query.nameContains");
+            assert_eq!(result["evidence"]["attempts"], 0);
+            assert_eq!(result["evidence"]["conditionVerified"], false);
+        }
+    }
 
     #[test]
     fn wait_rejects_invalid_nested_hash_before_session_lookup_or_observation() {

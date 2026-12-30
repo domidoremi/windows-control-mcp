@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::catalog::{DEFAULT_TOOL_NAMES, EXPECTED_WINDOW_SCHEMA};
+use crate::catalog::{DEFAULT_TOOL_NAMES, EXPECTED_WINDOW_SCHEMA, UIA_QUERY_SCHEMA};
 use crate::runtime::strip_response_control_args;
 use crate::schema_validation::validate_against_schema;
 use crate::types::JsonObject;
@@ -519,6 +519,11 @@ pub fn build_automation_plan_checked(
         }
     };
     if let Some(query_val) = planned_resolve.get_mut("query") {
+        if resolve_kind == "uia"
+            && let Some(issue) = validate_against_schema(query_val, &UIA_QUERY_SCHEMA, "$.resolve.query")
+        {
+            return Err(AutomationPlanError::new(issue.path, "Invalid UIA selector in resolve.query."));
+        }
         let query = query_val.as_object_mut().ok_or_else(|| {
             AutomationPlanError::new(
                 "$.resolve.query",

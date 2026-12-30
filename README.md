@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.14.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.14.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -80,6 +80,8 @@ For action.interact with executionMode=background and verifyVisualChange=true, a
 The opt-in Character Map smoke test waits up to 5 s for 500 ms of quiet before launch. It checks foreground, physical cursor and last-input samples during startup, operations and cleanup. A changed or incomplete sample can fail the test even when the checkbox and layout match. The app may take focus. Samples cannot prove continuous preservation or identify the cause of a change; results apply only to the selected scenario.
 
 The active window or a screen region is never substituted for a requested target. Dispatch, observed changes and verified outcomes are separate evidence; read application state back after an action, because a visual change alone is not proof of success. Tool arguments, provider gates and failure behavior are defined in the catalog at native/rust/crates/wcm-core/src/catalog.rs. Window titles, screenshots and recognized text may contain private data.
+
+For UIA lookups in `target.resolve`, `automation.step.resolve` and `observe.waitFor`, use `query.name` for substring matches (ASCII case-insensitive), e.g. `{"name":"Save","controlType":"Button"}`. Other supported fields are `automationId`, `className`, `runtimeIdHash`, `windowHandleHash` and zero-based `index`. All filters must match. Omit unused selectors: unknown fields such as `nameContains` and blank strings return `validation_failed`. A window hash alone can match the window itself.
 
 ## Use an observation session within a workflow
 

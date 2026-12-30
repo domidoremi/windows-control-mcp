@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.14.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.14.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -80,6 +80,8 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 显式运行字符映射表验收时，启动前最多等待 5 秒，要求连续 500 毫秒的采样稳定。启动、操作和清理期间核对前台窗口、物理光标与最近输入时间。即使勾选状态和布局符合预期，采样变化或缺失也可导致验收失败。应用可能自行取得前台。采样不能证明全程未受干扰，也不能判定变化原因；结果仅适用于所选场景。
 
 不会以当前前台窗口或屏幕区域代替请求的目标。分发、观察到的变化和已验证结果是独立证据；操作后应读回应用状态，因为画面变化本身不能证明成功。工具参数、提供程序开关与失败行为见目录 native/rust/crates/wcm-core/src/catalog.rs。窗口标题、截图和识别文本可能含有隐私数据。
+
+`target.resolve`、`automation.step.resolve` 和 `observe.waitFor` 的 UIA 查询使用 `query.name` 按子串匹配（忽略 ASCII 大小写），如 `{"name":"保存","controlType":"Button"}`。还可指定 `automationId`、`className`、`runtimeIdHash`、`windowHandleHash` 和从 0 开始的 `index`。所有筛选条件须同时匹配。不用的字段请省略，`nameContains` 等未知字段及空白字符串会返回 `validation_failed`。仅指定窗口哈希时可能匹配到窗口本身。
 
 ## 在工作流内使用观察会话
 

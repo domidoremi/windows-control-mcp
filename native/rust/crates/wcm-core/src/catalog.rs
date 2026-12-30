@@ -106,6 +106,38 @@ fn resolve_session_id_schema() -> Value {
     })
 }
 
+pub(crate) static UIA_QUERY_SCHEMA: LazyLock<JsonObject> = LazyLock::new(|| {
+    let selector = json!({"type":"string", "minLength":1, "pattern":"\\S"});
+    // The provider validates index against the native usize range and reports the
+    // original value and type even on failure. Do not preempt those diagnostics.
+    let mut schema = object_schema(json!({
+        "windowHandleHash": selector,
+        "name": selector,
+        "automationId": selector,
+        "controlType": selector,
+        "className": selector,
+        "runtimeIdHash": selector,
+        "index": {"description":"Zero-based non-negative integer match index, default 0."}
+    }), &[]);
+    schema.insert("description".into(), json!("All supplied UIA selectors must match. Name is a substring; automationId, controlType, className and runtimeIdHash are exact. Comparisons ignore ASCII case. Use name, not nameContains. A window scope alone can match the window itself."));
+    schema
+});
+
+fn resolve_schema() -> JsonObject {
+    let mut schema = object_schema(json!({
+        "kind": { "type": "string", "enum": ["uia", "dom", "text", "ocr", "image", "window-region", "point"] },
+        "query": visual_query_schema(),
+        "bounds": bounds_schema(),
+        "guardBounds": guard_bounds_schema(),
+        "windowHandleHash": resolve_window_hash_schema(),
+        "sessionId": resolve_session_id_schema(),
+        "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800, "description": "UIA search uses a shared deadline. uiaSearchTiming reports windowLookupMs and elementFromHandleMs separately, with null for skipped steps. In-flight provider calls may return after the deadline." }
+    }), &["kind"]);
+    schema.insert("if".into(), json!({"required":["kind"], "properties":{"kind":{"const":"uia"}}}));
+    schema.insert("then".into(), json!({"properties":{"query": &*UIA_QUERY_SCHEMA}}));
+    schema
+}
+
 fn visual_query_schema() -> Value {
     json!({
         "type": "object",
@@ -416,7 +448,10 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 );
                 schema.insert(
                     "then".to_string(),
-                    json!({ "required": ["expectedToggleState"] }),
+                    json!({
+                        "required": ["expectedToggleState"],
+                        "properties": {"query": &*UIA_QUERY_SCHEMA}
+                    }),
                 );
                 schema.insert(
                     "else".to_string(),
@@ -434,6 +469,13 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                             },
                             "if": {"not":{"required":["windowHandleHash"]}},
                             "then": {"required":["query"], "properties":{"query":{"not":{"const":{}}}}}
+                        },
+                        "else": {
+                            "if": {
+                                "required": ["condition"],
+                                "properties": {"condition":{"enum":["uia_present", "uia_absent"]}}
+                            },
+                            "then": {"properties":{"query": &*UIA_QUERY_SCHEMA}}
                         }
                     }),
                 );
@@ -457,20 +499,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "expectedPlanId": { "type": "string" },
                     "idempotencyKey": idempotency_key_schema(),
                     "replayOnly": replay_only_schema(),
-                    "resolve": {
-                        "type": "object",
-                        "properties": {
-                            "kind": { "type": "string", "enum": ["uia", "dom", "text", "ocr", "image", "window-region", "point"] },
-                            "query": visual_query_schema(),
-                            "bounds": bounds_schema(),
-                            "guardBounds": guard_bounds_schema(),
-                            "windowHandleHash": resolve_window_hash_schema(),
-                            "sessionId": resolve_session_id_schema(),
-                            "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800 }
-                        },
-                        "required": ["kind"],
-                        "additionalProperties": false
-                    },
+                    "resolve": resolve_schema(),
                     "action": {
                         "type": "object",
                         "properties": {
@@ -527,18 +556,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             risk: ToolRisk::Observe,
             default_visible: true,
             enable_env: None,
-            input_schema: object_schema(
-                json!({
-                    "kind": { "type": "string", "enum": ["uia", "dom", "text", "ocr", "image", "window-region", "point"] },
-                    "query": visual_query_schema(),
-                    "bounds": bounds_schema(),
-                    "guardBounds": guard_bounds_schema(),
-                    "windowHandleHash": resolve_window_hash_schema(),
-                    "sessionId": resolve_session_id_schema(),
-                    "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800, "description": "UIA search uses a shared deadline. uiaSearchTiming reports windowLookupMs and elementFromHandleMs separately, with null for skipped steps. In-flight provider calls may return after the deadline." }
-                }),
-                &["kind"],
-            ),
+            input_schema: resolve_schema(),
         },
         ToolDefinition {
             name: "target.preview",
@@ -1495,7 +1513,7 @@ mod tests {
         );
         assert_eq!(
             schema["then"],
-            json!({ "required": ["expectedToggleState"] }),
+            json!({ "required": ["expectedToggleState"], "properties":{"query": &*UIA_QUERY_SCHEMA} }),
         );
         assert_eq!(
             schema["else"]["not"],
