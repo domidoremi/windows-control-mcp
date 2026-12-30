@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.13.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.14.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -80,6 +80,24 @@ For action.interact with executionMode=background and verifyVisualChange=true, a
 The opt-in Character Map smoke test waits up to 5 s for 500 ms of quiet before launch. It checks foreground, physical cursor and last-input samples during startup, operations and cleanup. A changed or incomplete sample can fail the test even when the checkbox and layout match. The app may take focus. Samples cannot prove continuous preservation or identify the cause of a change; results apply only to the selected scenario.
 
 The active window or a screen region is never substituted for a requested target. Dispatch, observed changes and verified outcomes are separate evidence; read application state back after an action, because a visual change alone is not proof of success. Tool arguments, provider gates and failure behavior are defined in the catalog at native/rust/crates/wcm-core/src/catalog.rs. Window titles, screenshots and recognized text may contain private data.
+
+## Use an observation session within a workflow
+
+With `workflow.run` enabled (off by default), set `sessionFromStep` to the zero-based index of an earlier `observe.start`. This example reads the new session without refreshing windows, then releases it. Use the workflow's `idempotencyKey` for retries. Omit `requestKey` on the referenced start and `arguments.sessionId` on the consuming steps.
+
+```json
+{
+  "evidenceLevel": "standard",
+  "steps": [
+    {"tool": "observe.start", "arguments": {"includeWindowSummary": false}},
+    {"tool": "observe.snapshot", "sessionFromStep": 0, "arguments": {"cachedOnly": true}},
+    {"tool": "observe.events", "sessionFromStep": 0, "arguments": {"cachedOnly": true}},
+    {"tool": "observe.stop", "sessionFromStep": 0}
+  ]
+}
+```
+
+`dryRun: true` previews `data.sessionBindings`. On execution, `evidence.stepReceipts` includes read cursors (`eventCursor` or `nextCursor`), not the full event list. Schedule `observe.stop` explicitly. A failure skips later steps, including stop. Use `evidence.observationSessionIds` (or `evidence.priorFailure.observationSessionIds` on a refused retry) to stop any remaining sessions. IDs are historical; replay does not reopen sessions.
 
 ## Check a window after an action
 

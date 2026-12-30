@@ -1029,7 +1029,19 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "steps": {
                         "type": "array",
                         "maxItems": 20,
-                        "items": { "type": "object", "additionalProperties": true }
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "tool": { "type": "string" },
+                                "arguments": { "type": "object" },
+                                "sessionFromStep": {
+                                    "type": "integer", "minimum": 0, "maximum": 18,
+                                    "description": "For observe.snapshot, observe.events or observe.stop only: use the session from an earlier observe.start step without requestKey (zero-based index). Omit arguments.sessionId. Plan retries use the workflow idempotencyKey. Preview shows sessionBindings. Stop explicitly; a failure skips subsequent steps. Inspect observationSessionIds for cleanup."
+                                }
+                            },
+                            "required": ["tool"],
+                            "additionalProperties": false
+                        }
                     },
                     "recoveryPatches": {
                         "type": "array",
