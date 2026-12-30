@@ -127,9 +127,15 @@ impl CachedPlan {
     }
 }
 
+#[derive(Clone)]
+struct CachedTarget {
+    value: Arc<JsonObject>,
+    stored_at: Instant,
+}
+
 #[derive(Default)]
 struct RuntimeState {
-    targets: HashMap<String, Arc<JsonObject>>,
+    targets: HashMap<String, CachedTarget>,
     target_order: VecDeque<String>,
     sessions: HashMap<String, ObservationSession>,
     pending_native_cleanup: HashMap<String, PendingNativeCleanup>,
@@ -458,8 +464,12 @@ impl Runtime {
     }
 
     pub fn get_target(&self, target_id: &str) -> Option<JsonObject> {
+        self.cached_target(target_id).map(|entry| entry.value.as_ref().clone())
+    }
+
+    fn cached_target(&self, target_id: &str) -> Option<CachedTarget> {
         let guard = self.state.read().ok()?;
-        guard.targets.get(target_id).map(|target| target.as_ref().clone())
+        guard.targets.get(target_id).cloned()
     }
 
     pub fn set_target(&self, target_id: impl Into<String>, target: JsonObject) {
@@ -471,7 +481,10 @@ impl Runtime {
                 guard.target_order.remove(pos);
             }
             guard.target_order.push_back(target_id.clone());
-            guard.targets.insert(target_id, Arc::new(target));
+            guard.targets.insert(target_id, CachedTarget {
+                value: Arc::new(target),
+                stored_at: Instant::now(),
+            });
             while guard.targets.len() > MAX_TARGETS {
                 let Some(oldest) = guard.target_order.pop_front() else {
                     break;
@@ -1318,9 +1331,7 @@ pub fn populate_pre_dispatch_validation_evidence(
         evidence.insert("releasedBuffers".to_string(), json!(false));
     }
     if tool.name == "target.preview" {
-        evidence.insert("previewOnly".to_string(), json!(true));
-        evidence.insert("captureAttempted".to_string(), json!(false));
-        evidence.insert("captureProduced".to_string(), json!(false));
+        target_tools::mark_cached_preview(evidence);
     }
     if tool.name == "window.list" {
         evidence.insert("route".to_string(), json!("none"));

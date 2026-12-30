@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.16.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.17.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -130,7 +130,9 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 启动步骤必须用 `windowHandleHash` 或 `hints.windowHandleHash` 指定窗口。定位时可省略窗口哈希，显式提供时须一致。DOM 目标不支持这种绑定。
 
-在四步示例中，从成功响应的 `summary.targetIds["2"]`（标准模式为 `data.targetIds["2"]`）取出 ID，在同一服务进程中传给 `target.preview`。停止观察不会清除目标缓存。预览只读缓存，重放返回历史 ID；需要当前状态时请重新定位。
+在四步示例中，从成功响应的 `summary.targetIds["2"]`（标准模式为 `data.targetIds["2"]`）取出 ID，在同一服务进程中传给 `target.preview`。停止观察不会清除目标缓存，重放返回历史 ID。
+
+预览只读缓存（`cacheOnly: true`、`liveReadAttempted: false`）。`cacheAgeMs` 是当前条目写入缓存后经过的毫秒数，读取不会重置它。同一 ID 被替换时重新计时。即使值为 0，也不能证明界面未变。动作后的 `automation.step` 预览可能仍显示动作前的坐标。要获取当前控件属性，请重新定位；要确认状态，请使用 `observe.waitFor`。
 
 ## 检查动作后的窗口状态
 

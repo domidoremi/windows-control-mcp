@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.16.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.17.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -130,7 +130,9 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 
 開始時に `windowHandleHash` または `hints.windowHandleHash` を指定します。特定時のウィンドウハッシュは省略するか、同じ値を指定します。DOM ターゲットではこの参照は使えません。
 
-4 ステップの例では、成功時の `summary.targetIds["2"]`（標準モードでは `data.targetIds["2"]`）を同じサーバープロセスで `target.preview` に渡します。観測を停止してもターゲットのキャッシュは消えません。プレビューはキャッシュだけを読み、再生時の ID は過去のものです。現在の状態が必要な場合は再度特定してください。
+4 ステップの例では、成功時の `summary.targetIds["2"]`（標準モードでは `data.targetIds["2"]`）を同じサーバープロセスで `target.preview` に渡します。観測を停止してもターゲットのキャッシュは消えません。再生時の ID は過去のものです。
+
+プレビューはキャッシュだけを読みます（`cacheOnly: true`、`liveReadAttempted: false`）。`cacheAgeMs` は現在の項目を保存してからの経過時間（ミリ秒）です。同じ ID で置き換えるとリセットされますが、読み取りではリセットされません。0 でも UI が変わっていないとは限りません。`automation.step` の操作後のプレビューには操作前の座標が表示されることがあります。現在の属性を取得するには再度特定し、状態を確認するには `observe.waitFor` を使用します。
 
 ## 操作後のウィンドウ状態を確認する
 

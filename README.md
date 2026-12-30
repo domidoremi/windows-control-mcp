@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.16.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.17.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -130,7 +130,9 @@ To obtain the button ID, insert this step between the wait and stop above. For r
 
 Set `windowHandleHash` or `hints.windowHandleHash` on the start. Omit the window hash on the resolution step or use the same value. DOM targets do not support this binding.
 
-In the four-step example, pass `summary.targetIds["2"]` (`data.targetIds["2"]` in standard mode) from the successful result to `target.preview` in the same server process. Stopping observation does not clear the target cache. Preview reads the cache only, and replay returns historical IDs. Resolve again for current state.
+In the four-step example, pass `summary.targetIds["2"]` (`data.targetIds["2"]` in standard mode) from the successful result to `target.preview` in the same server process. Stopping observation does not clear the target cache. Replay returns historical IDs.
+
+Preview reads the cache only (`cacheOnly: true`, `liveReadAttempted: false`). `cacheAgeMs` measures milliseconds since the current entry was stored. Replacing the entry under the same ID resets the age; reading it does not. Even 0 does not prove the UI is unchanged. A post-action preview in `automation.step` can still show pre-action coordinates. Resolve again for current control properties or use `observe.waitFor` to check state.
 
 ## Check a window after an action
 

@@ -553,7 +553,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                             "preview": {
                                 "type": "boolean",
                                 "default": false,
-                                "description": "Read-only target.preview observation after a non-preview action; does not verify the intended application outcome."
+                                "description": "Read the cached target after a non-preview action. No live read; the snapshot may predate the action. Use verify.expected for a supported state check."
                             },
                             "screenshot": {
                                 "type": "boolean",
@@ -595,7 +595,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "target.preview",
             title: "Preview Target",
-            description: "Return read-only target preview evidence without executing an action or capturing frames. includeScreenshot=true is rejected; use screenshot.capture(targetId=...) for explicit target capture.",
+            description: "Return the cached target without reading the live UI, executing an action or capturing frames. cacheAgeMs measures time since this entry was stored, not UI freshness. Resolve again for current properties. includeScreenshot=true is rejected; use screenshot.capture(targetId=...) for explicit target capture.",
             capability: "target.preview",
             provider: "resolver",
             risk: ToolRisk::Observe,

@@ -51,7 +51,7 @@ impl Runtime {
         let state = self.state.read().ok()?;
         let current = state.targets.get(id)?;
         // The same locator can be resolved again while the action is running.
-        (current.as_ref() == resolved).then(|| Arc::downgrade(current))
+        (current.value.as_ref() == resolved).then(|| Arc::downgrade(&current.value))
     }
 
     fn run_idempotent_plan(
@@ -162,7 +162,7 @@ impl Runtime {
                         let status = match (current, target) {
                             (None, _) => "missing",
                             (Some(_), None) => "unknown",
-                            (Some(now), Some(prior)) if prior.ptr_eq(&Arc::downgrade(now)) => "cached",
+                            (Some(now), Some(prior)) if prior.ptr_eq(&Arc::downgrade(&now.value)) => "cached",
                             _ => "replaced",
                         };
                         data.insert("targetCacheStatus".into(), json!(status));
@@ -2369,6 +2369,8 @@ mod tests {
         let first = runtime.run_tool("automation.step", &args);
         let id = first["data"]["targetId"].as_str().unwrap();
         assert!(first["data"].get("targetCacheStatus").is_none());
+        assert_eq!(first["evidence"]["actionResult"]["evidence"]["cacheOnly"], true);
+        assert!(first["evidence"].get("previewResult").is_none());
         args["replayOnly"] = json!(true);
         let check = |expected: &str| {
             let replay = runtime.run_tool("automation.step", &args);
@@ -2378,6 +2380,8 @@ mod tests {
             assert_eq!(replay["data"]["stepsRun"], 2);
             assert_eq!(replay["evidence"]["stepsRun"], 0);
             assert_eq!(replay["evidence"]["verified"], false);
+            assert!(replay["evidence"].get("actionResult").is_none());
+            assert!(replay["evidence"].get("previewResult").is_none());
             assert_eq!(replay["evidence"]["dispatched"], false);
             let brief = crate::result::apply_evidence_level(replay, Some("summary"), None);
             assert_eq!(brief["summary"]["targetCacheStatus"], expected);
