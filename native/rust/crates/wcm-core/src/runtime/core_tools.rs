@@ -1812,6 +1812,25 @@ impl Runtime {
         if let Some(hash) = selected {
             query.insert("windowHandleHash".to_string(), json!(hash));
         }
+        if matches!(condition, "window_present" | "window_absent") {
+            // Validate once before polling. A top-level hash can stand in for an empty query.
+            if query.is_empty() {
+                return self.wait_validation_failure(
+                    tool, started_at, "$.query", "window_selector_invalid",
+                    "Window conditions require a non-empty window selector.",
+                );
+            }
+            if let Some(raw) = args.get("query")
+                && let Some(issue) = crate::schema_validation::validate_against_schema(
+                    raw, &crate::catalog::WINDOW_QUERY_SCHEMA, "$.query",
+                )
+            {
+                return self.wait_validation_failure(
+                    tool, started_at, &issue.path, "window_selector_invalid",
+                    "Use only windowHandleHash, titleContains, className, processName or processId for window conditions. String selectors must be non-blank.",
+                );
+            }
+        }
         let mut pacer = match self.wait_pacer(tool, started_at, args, condition, &mut query, interval_ms) {
             Ok(pacer) => pacer,
             Err(failure) => return failure,
@@ -3225,37 +3244,7 @@ pub(super) fn window_process_id(value: &Value) -> Option<u32> {
 }
 
 fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::providers::ProviderError> {
-    let selector_keys = ["windowHandleHash", "titleContains", "className", "processName"];
-    let window_validation_err = |input_path: &str, message: &str| {
-        let mut payload = JsonObject::new();
-        payload.insert("ok".to_string(), json!(false));
-        payload.insert("code".to_string(), json!("validation_failed"));
-        payload.insert("route".to_string(), json!("none"));
-        payload.insert("inputPath".to_string(), json!(input_path));
-        payload.insert("degradedReason".to_string(), json!("window_selector_invalid"));
-        mark_window_wait_read(&mut payload);
-        payload.insert("observationCompleted".to_string(), json!(false));
-        payload.insert("observationStatus".to_string(), json!("unavailable"));
-        Err(crate::providers::ProviderError::new(
-            "validation_failed",
-            message,
-            payload,
-        ))
-    };
     let process_id = query.get("processId").and_then(window_process_id);
-    if process_id.is_none() && !selector_keys.iter().any(|key| query.contains_key(*key)) {
-        return window_validation_err("$.query", "Window conditions require a non-empty window selector.");
-    }
-    for key in selector_keys {
-        if let Some(value) = query.get(key)
-            && value.as_str().map(str::trim).filter(|s| !s.is_empty()).is_none()
-        {
-            return window_validation_err(
-                &format!("$.query.{key}"),
-                &format!("Window query.{key} must be a non-empty string."),
-            );
-        }
-    }
     let list = match query.get("windowHandleHash").and_then(Value::as_str) {
         Some(hash) => window::window_list_by_hash(hash),
         None => window::window_wait_candidates(query.get("titleContains").and_then(Value::as_str), process_id),
@@ -6708,6 +6697,29 @@ mod tests {
             let hit = observe(json!([unknown, {"processId":42}])).unwrap();
             assert_eq!(hit["window"]["processId"], 42);
             assert_eq!(hit["searchComplete"], false);
+        }
+    }
+
+    #[test]
+    fn window_wait_rejects_unsupported_selectors_before_polling() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for condition in ["window_present", "window_absent"] {
+            for (mut args, path) in [
+                (json!({"query":{"processId":42,"titleContain":"wrong"}}), "$.query.titleContain"),
+                (json!({"windowHandleHash":"fixture","query":{"name":"wrong"}}), "$.query.name"),
+                (json!({"query":{"titleContains":"  "}}), "$.query.titleContains"),
+                (json!({"query":{}}), "$.query"),
+                (json!({}), "$.query"),
+            ] {
+                args["condition"] = json!(condition);
+                let result = runtime.run_tool("observe.waitFor", &args);
+                assert_eq!(result["error"]["code"], "validation_failed", "{args}");
+                let ev = &result["evidence"];
+                assert_eq!(ev["inputPath"], path);
+                assert_eq!(ev["attempts"], 0);
+                assert_eq!(ev["conditionVerified"], false);
+                assert_eq!(ev["matched"], false);
+            }
         }
     }
 

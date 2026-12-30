@@ -251,8 +251,8 @@ impl Runtime {
                 let windows = payload.remove("windows").unwrap_or_else(|| json!([]));
                 let count = payload.remove("count").unwrap_or_else(|| json!(0));
                 let mut data = JsonObject::new();
-                // A one-row page alone does not establish a unique title match.
-                if title_contains.is_some()
+                // A one-row page alone does not establish a unique filtered match.
+                if (title_contains.is_some() || process_id.is_some())
                     && payload.get("observationCompleted") == Some(&Value::Bool(true))
                     && let Some([window]) = windows.as_array().map(Vec::as_slice)
                     && let Some(hash) = window.get("windowHandleHash").and_then(Value::as_str)
@@ -1054,28 +1054,40 @@ mod tests {
     }
 
     #[test]
-    fn window_list_summary_identifies_only_a_complete_single_title_match() {
+    fn window_list_summary_identifies_only_a_complete_single_filtered_match() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let tool = crate::catalog::tool_by_name("window.list").unwrap();
         let row = json!({
             "windowHandleHash": "controlled-window", "title": "Private sample title",
-            "processName": "sample-app", "titleReadComplete": true,
+            "processId": 42, "processName": "sample-app", "titleReadComplete": true,
         });
-        let other = json!({ "windowHandleHash": "another-window", "title": "Another sample" });
+        let other = json!({ "windowHandleHash": "another-window", "title": "Another sample", "processId": 42 });
         let filtered = json!({ "titleContains": "sample" });
-        for (args, matches, truncated, title_complete, expected) in [
+        let by_pid = json!({ "processId": 42 });
+        for (args, matches, truncated, filter_complete, expected) in [
             (filtered.clone(), vec![&row], false, true, true),
             (filtered.clone(), vec![], false, true, false),
             (filtered.clone(), vec![&row, &other], false, true, false),
             (json!({ "titleContains": "sample", "limit": 1 }), vec![&row], true, true, false),
             (filtered, vec![&row], false, false, false),
+            (by_pid.clone(), vec![&row], false, true, true),
+            (by_pid.clone(), vec![&row, &other], false, true, false),
+            (json!({ "processId": 42, "limit": 1 }), vec![&row], true, true, false),
+            (by_pid, vec![&row], false, false, false),
+            (json!({ "processId": 42, "titleContains": "sample" }), vec![&row], false, true, true),
             (json!({}), vec![&row], false, true, false),
         ] {
             let mut native = window_list_payload(truncated);
             native.insert("count".into(), json!(matches.len()));
             native.insert("windows".into(), json!(matches));
-            native.insert("titleFilterComplete".into(), json!(title_complete));
-            native.insert("observationCompleted".into(), json!(!truncated && title_complete));
+            if let Some(pid) = args.get("processId") {
+                native.insert("requestedProcessId".into(), pid.clone());
+                native.insert("processIdFilterComplete".into(), json!(filter_complete));
+                native.insert("titleFilterComplete".into(), json!(true));
+            } else {
+                native.insert("titleFilterComplete".into(), json!(filter_complete));
+            }
+            native.insert("observationCompleted".into(), json!(!truncated && filter_complete));
             let result = runtime.window_list_with_provider(
                 &tool, now_ms(), args.as_object().unwrap(), |_, _, _, _| Ok(native),
             );
@@ -1083,6 +1095,7 @@ mod tests {
             assert_eq!(
                 summary["summary"].get("windowHandleHash"),
                 expected.then_some(&row["windowHandleHash"]),
+                "{args}, truncated={truncated}, filter_complete={filter_complete}",
             );
             assert_eq!(summary["summary"]["windowsCount"], matches.len());
             assert!(!summary.contains_key("data"));
