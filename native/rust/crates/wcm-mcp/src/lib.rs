@@ -564,6 +564,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stdio_uia_rejects_unknown_and_blank_selectors_before_workflow_dispatch() {
+        let audit_dir = WorkflowAuditDir::new();
+        let mut env = audit_dir.runtime_env();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        let runtime = Runtime::new(env);
+        let server = Server::new(&runtime);
+        let reject = |name: &str, arguments: &Value, path: &str| {
+            let request = json!({
+                "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":name, "arguments":arguments}
+            });
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(response["result"]["isError"], true, "{arguments}");
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["error"]["code"], "validation_failed", "{arguments}");
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["inputPath"], path, "{arguments}");
+            assert_eq!(evidence["dispatched"], false);
+            if matches!(name, "workflow.run" | "automation.step") {
+                assert_eq!(evidence["stepsRun"], 0);
+            }
+        };
+        for (field, value) in [("nameContains", "Save"), ("name", " \t ")] {
+            let mut query = json!({"windowHandleHash":"unresolved-uia-selector-fixture"});
+            query[field] = json!(value);
+            let resolve = json!({"kind":"uia", "query":query});
+            for (tool, args, prefix) in [
+                ("target.resolve", resolve.clone(), ""),
+                ("automation.step", json!({"dryRun":true, "resolve":resolve, "action":{"type":"preview"}}), ".resolve"),
+                ("observe.waitFor", json!({"condition":"uia_present", "query":query}), ""),
+                ("observe.waitFor", json!({"condition":"uia_absent", "query":query}), ""),
+                ("observe.waitFor", json!({"condition":"uia_toggle_state", "expectedToggleState":"on", "query":query}), ""),
+            ] {
+                let field_path = format!("{prefix}.query.{field}");
+                reject(tool, &args, &format!("${field_path}"));
+                let workflow = json!({"steps":[
+                    {"tool":"observe.start", "arguments":{"includeWindowSummary":false}},
+                    {"tool":tool, "arguments":args}
+                ]});
+                reject("workflow.run", &workflow, &format!("$.steps[1].arguments{field_path}"));
+            }
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
     #[cfg(windows)]
     #[test]
     fn stdio_uia_query_index_rejections_preserve_before_search_evidence() {

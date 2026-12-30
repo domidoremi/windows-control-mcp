@@ -154,6 +154,17 @@ impl Runtime {
                 );
             }
         };
+        if kind == "uia"
+            && let Some(raw) = args.get("query")
+            && let Some(issue) = crate::schema_validation::validate_against_schema(
+                raw, &crate::catalog::UIA_QUERY_SCHEMA, "$.query",
+            )
+        {
+            return self.target_resolve_validation_failure(
+                tool, started_at, kind, &issue.path, "uia_query_selector_invalid",
+                "Use non-blank UIA selectors. For substring matches use name, not nameContains.",
+            );
+        }
         if let Some(session_id) = session_id {
             if kind == "dom" {
                 return self.target_resolve_validation_failure(
@@ -2829,6 +2840,40 @@ mod tests {
         assert_eq!(result["evidence"]["degradedReason"], "visual_target_id_missing");
         assert_eq!(result["evidence"]["dispatched"], false);
         assert!(runtime.state.read().unwrap().targets.is_empty());
+    }
+
+    #[test]
+    fn uia_selectors_cannot_silently_fall_back_to_the_window_root() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("target.resolve").unwrap();
+        for (key, value) in [
+            ("nameContains", "Save"), ("automationID", "42"), ("name", "  "),
+            ("automationId", ""), ("controlType", "　"), ("className", " "), ("runtimeIdHash", " "),
+        ] {
+            let args = json!({"kind":"uia", "windowHandleHash":"fixture", "query":{(key):value}});
+            let result = runtime.target_resolve_with_uia_provider(
+                &tool, crate::result::now_ms(), args.as_object().unwrap(), |_, _| panic!("unexpected lookup"),
+            );
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["evidence"]["inputPath"], format!("$.query.{key}"));
+            assert_eq!(result["evidence"]["targetStored"], false);
+            let plan = json!({"resolve":args, "dryRun":true});
+            let preview = runtime.run_tool("automation.step", &plan);
+            assert_eq!(preview["evidence"]["inputPath"], format!("$.resolve.query.{key}"));
+        }
+        assert!(runtime.state.read().unwrap().targets.is_empty());
+        for mut query in [json!({}), json!({"name":"Save", "automationId":"42", "controlType":"Button",
+            "className":"Button", "runtimeIdHash":"item", "index":0.0})] {
+            let args = json!({"kind":"uia", "windowHandleHash":"fixture", "query":query});
+            query["windowHandleHash"] = json!("fixture");
+            let result = runtime.target_resolve_with_uia_provider(
+                &tool, crate::result::now_ms(), args.as_object().unwrap(), |actual, _| {
+                    assert_eq!(actual, query.as_object().unwrap());
+                    Ok(json!({"target":{"targetId":"matched"}}).as_object().unwrap().clone())
+                },
+            );
+            assert_eq!(result["ok"], true);
+        }
     }
 
     #[test]

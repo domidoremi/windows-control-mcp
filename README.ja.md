@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.14.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.14.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -80,6 +80,8 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 明示的に実行する文字コード表のスモークテストは、起動前に最大 5 秒間、500 ミリ秒にわたるサンプルの安定を待ちます。起動、操作、終了処理中に前面ウィンドウ、物理カーソル、最終入力時刻を確認します。チェック状態とレイアウトが一致しても、サンプルの変化や欠落でテストが失敗することがあります。アプリが前面に出る場合があります。サンプルは全期間の状態維持や変化の原因を証明せず、結果は選択したシナリオに限られます。
 
 要求された対象を前面ウィンドウや画面領域で代用しません。送信、観測された変化、検証済みの結果は別々の証拠です。操作後はアプリ状態を読み取ってください。画面の変化だけでは成功を証明できません。引数、プロバイダーの有効化条件、失敗時の動作はカタログ native/rust/crates/wcm-core/src/catalog.rs に定義されています。ウィンドウ名、画像、認識文字列には個人情報が含まれる場合があります。
+
+`target.resolve`、`automation.step.resolve`、`observe.waitFor` の UIA 検索では、`query.name` で部分一致を指定します（ASCII の大文字と小文字を区別しません）。例：`{"name":"保存","controlType":"Button"}`。ほかに `automationId`、`className`、`runtimeIdHash`、`windowHandleHash`、0 始まりの `index` が使えます。すべての条件が一致する必要があります。未使用の項目は省略してください。`nameContains` などの未知の項目や空白のみの文字列は `validation_failed` になります。ウィンドウハッシュだけを指定するとウィンドウ自体が一致する場合があります。
 
 ## ワークフロー内で観測セッションを使う
 
