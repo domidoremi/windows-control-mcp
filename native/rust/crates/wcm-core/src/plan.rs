@@ -147,6 +147,22 @@ pub struct AutomationPlan {
     pub current_plan_id: String,
 }
 
+impl AutomationPlan {
+    pub(crate) fn exceeded_budget_field(&self) -> Option<&'static str> {
+        if self.planned_steps > self.max_steps {
+            Some("$.budget.maxSteps")
+        } else if self.planned_screenshots > self.max_screenshots {
+            Some("$.budget.maxScreenshots")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn matches_expected_id(&self, expected: &str) -> bool {
+        expected.is_empty() || expected == self.current_plan_id
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutomationPlanError {
     pub input_path: String,

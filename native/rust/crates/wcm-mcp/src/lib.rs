@@ -1815,6 +1815,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stdio_workflow_rejects_invalid_nested_arguments_before_dispatch() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        for level in ["summary", "standard"] {
+            let request = json!({
+                "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":"workflow.run", "arguments":{
+                    "evidenceLevel":level,
+                    "steps":[
+                        {"tool":"health"},
+                        {"tool":"target.resolve", "arguments":{"kind":"image", "query":{
+                            "windowHandleHash":"not-a-window", "minimizedStrategy":"restore",
+                            "templateBase64":"invalid"
+                        }}}
+                    ]
+                }}
+            });
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(response["result"]["isError"], true);
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["evidenceLevel"], level);
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["error"]["recoverable"], false);
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["failedStepIndex"], 1);
+            assert_eq!(evidence["failedStep"], "target.resolve");
+            assert_eq!(evidence["inputPath"], "$.steps[1].arguments.query.minimizedStrategy");
+            assert_eq!(evidence["validationReason"], "enum");
+            assert_eq!(evidence["stepsRun"], 0);
+            assert_eq!(evidence["dispatched"], false);
+            assert!(evidence.get("stepReceipts").is_none());
+            assert!(!audit_dir.path.join("audit.jsonl").exists());
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn stdio_workflow_failure_preserves_step_receipts_in_standard_and_summary() {
@@ -1840,7 +1879,7 @@ mod tests {
                         "kind": "image",
                         "query": {
                             "windowHandleHash": "not-a-window",
-                            "minimizedStrategy": "restore", "templateBase64": "invalid"
+                            "region": null, "templateBase64": "invalid"
                         }
                     }
                 },
@@ -1924,9 +1963,9 @@ mod tests {
             assert_eq!(failed["error"]["code"], json!("validation_failed"));
             assert_eq!(
                 failed["error"]["message"],
-                json!("query.minimizedStrategy must be report_only or background_wake."),
+                json!("query.region must be an object with left, top, width and height."),
             );
-            assert_eq!(failed["evidence"]["degradedReason"], json!("minimized_strategy_invalid"));
+            assert_eq!(failed["evidence"]["degradedReason"], json!("image_region_invalid"));
             assert_eq!(failed["evidence"]["dispatched"], json!(false));
             assert_eq!(failed["evidence"]["captureAttempted"], json!(false));
             assert_eq!(failed["evidence"]["captureProduced"], json!(false));
@@ -1945,7 +1984,7 @@ mod tests {
         let args = json!({"steps":[{"tool":"health"}], "idempotencyKey":"health-once"});
         let executed = runtime.run_tool("workflow.run", &args);
         let failed = runtime.run_tool("workflow.run", &json!({
-            "steps":[{"tool":"target.resolve", "arguments":{"kind":"invalid"}}]
+            "steps":[{"tool":"target.resolve", "arguments":{"kind":"point"}}]
         }));
         std::fs::remove_dir(&log).unwrap();
         let replay = runtime.run_tool("workflow.run", &args);
