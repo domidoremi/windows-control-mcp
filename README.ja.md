@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.12.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.13.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -79,6 +79,24 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 明示的に実行する文字コード表のスモークテストは、起動前に最大 5 秒間、500 ミリ秒にわたるサンプルの安定を待ちます。起動、操作、終了処理中に前面ウィンドウ、物理カーソル、最終入力時刻を確認します。チェック状態とレイアウトが一致しても、サンプルの変化や欠落でテストが失敗することがあります。アプリが前面に出る場合があります。サンプルは全期間の状態維持や変化の原因を証明せず、結果は選択したシナリオに限られます。
 
 要求された対象を前面ウィンドウや画面領域で代用しません。送信、観測された変化、検証済みの結果は別々の証拠です。操作後はアプリ状態を読み取ってください。画面の変化だけでは成功を証明できません。引数、プロバイダーの有効化条件、失敗時の動作はカタログ native/rust/crates/wcm-core/src/catalog.rs に定義されています。ウィンドウ名、画像、認識文字列には個人情報が含まれる場合があります。
+
+## 操作後のウィンドウ状態を確認する
+
+`automation.step` の `verify.expected` で、条件に合う可視トップレベルウィンドウの存在（`window_present`）または不在（`window_absent`）を確認できます。`query` に `titleContains`、`className`、`processName`、`processId`、`windowHandleHash` のいずれかを指定します。指定したすべての項目が一致する必要があります。
+
+```json
+{
+  "verify": {
+    "expected": {
+      "condition": "window_present",
+      "query": { "titleContains": "Save As", "className": "#32770" },
+      "timeoutMs": 3000
+    }
+  }
+}
+```
+
+待機は最大 4 ステップのうち 1 ステップを使い、操作と任意のプレビューの後、任意の画面取得の前に実行されます。タイムアウトすると画面取得は行いません。`evidence.conditionResult` と `actionResult` は別々に確認してください。`conditionVerified: true` は観測時の状態を示し、操作との因果関係は証明しません。再生時は過去の結果を返します。操作が送信された可能性がある場合、同じ条件で `observe.waitFor` のみを再試行します。
 
 ## 実行時制御
 

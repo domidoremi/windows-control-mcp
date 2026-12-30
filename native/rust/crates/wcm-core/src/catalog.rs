@@ -168,6 +168,30 @@ fn process_id_schema(description: &str) -> Value {
     json!({ "type": "integer", "minimum": 1, "maximum": u32::MAX, "description": description })
 }
 
+pub(crate) static EXPECTED_WINDOW_SCHEMA: LazyLock<JsonObject> = LazyLock::new(|| {
+    let selector = json!({"type":"string", "minLength":1, "pattern":"\\S"});
+    let mut query = object_schema(json!({
+        "windowHandleHash": selector,
+        "titleContains": selector,
+        "className": selector,
+        "processName": selector,
+        "processId": process_id_schema("Windows can reuse process IDs after exit.")
+    }), &[]);
+    query.insert("not".into(), json!({"const":{}}));
+    let mut schema = object_schema(json!({
+        "condition": {"type":"string", "enum":["window_present", "window_absent"]},
+        "query": query,
+        "timeoutMs": {"type":"integer", "minimum":50, "maximum":30000, "default":3000},
+        "intervalMs": {"type":"integer", "minimum":50, "maximum":2000, "default":200}
+    }), &[]);
+    // Preserve the original empty object as a no-op; all other forms need a selector.
+    schema.insert("if".into(), json!({"required":["condition"]}));
+    schema.insert("then".into(), json!({"required":["query"]}));
+    schema.insert("else".into(), json!({"const":{}}));
+    schema.insert("description".into(), json!("After the action and optional preview, before any verification screenshot, wait for a window matching all supplied query fields to be present or absent. Requires at least one selector and consumes one step, no screenshots. Empty object skips the wait. conditionVerified describes an observation, not causation. Replay returns the historical result without checking again."));
+    schema
+});
+
 fn evidence_level_schema() -> Value {
     json!({
         "type": "string",
@@ -460,11 +484,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                                 "default": "report_only",
                                 "description": "Explicit minimized-window policy forwarded when verify.screenshot=true."
                             },
-                            "expected": {
-                                "type": "object",
-                                "additionalProperties": true,
-                                "description": "Reserved; non-empty expected assertions are rejected with validation_failed. Use observe.waitFor for explicit condition reads."
-                            }
+                            "expected": &*EXPECTED_WINDOW_SCHEMA
                         }
                     },
                     "budget": {

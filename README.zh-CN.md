@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.12.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.13.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -79,6 +79,24 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 显式运行字符映射表验收时，启动前最多等待 5 秒，要求连续 500 毫秒的采样稳定。启动、操作和清理期间核对前台窗口、物理光标与最近输入时间。即使勾选状态和布局符合预期，采样变化或缺失也可导致验收失败。应用可能自行取得前台。采样不能证明全程未受干扰，也不能判定变化原因；结果仅适用于所选场景。
 
 不会以当前前台窗口或屏幕区域代替请求的目标。分发、观察到的变化和已验证结果是独立证据；操作后应读回应用状态，因为画面变化本身不能证明成功。工具参数、提供程序开关与失败行为见目录 native/rust/crates/wcm-core/src/catalog.rs。窗口标题、截图和识别文本可能含有隐私数据。
+
+## 检查动作后的窗口状态
+
+在 `automation.step` 的 `verify.expected` 中指定 `window_present`（存在匹配的可见顶层窗口）或 `window_absent`（没有匹配的可见顶层窗口）。`query` 至少提供 `titleContains`、`className`、`processName`、`processId`、`windowHandleHash` 中的一项，所有已提供的条件都必须匹配。
+
+```json
+{
+  "verify": {
+    "expected": {
+      "condition": "window_present",
+      "query": { "titleContains": "Save As", "className": "#32770" },
+      "timeoutMs": 3000
+    }
+  }
+}
+```
+
+等待占用四步预算中的一步，在动作和可选预览之后、可选截图之前执行。超时会跳过截图。分别检查 `evidence.conditionResult` 和 `actionResult`。`conditionVerified: true` 只确认观察时的窗口状态，不能证明该状态由本次动作引起。重放返回历史结果。如果动作可能已派发，仅使用相同的条件参数重试 `observe.waitFor`。
 
 ## 运行时控制
 

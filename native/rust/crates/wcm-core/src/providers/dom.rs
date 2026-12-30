@@ -5806,6 +5806,40 @@ mod tests {
         assert!(result["error"]["nextAction"].as_str().unwrap().contains("Do not repeat"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn automation_window_condition_timeout_preserves_click_and_blocks_repeat_and_screenshot() {
+        let mock = MockCdp::start(vec![
+            Some(json!({"result":{"value":{"tagName":"BUTTON"}}})),
+            Some(json!({"result":{"value":{"ok":true, "dispatched":true}}})),
+        ]);
+        let runtime = direct_page_runtime(&mock);
+        let args = json!({
+            "resolve":{"kind":"dom", "query":{"selector":"#fixture"}},
+            "action":{"type":"click"}, "idempotencyKey":"click-and-wait",
+            "verify":{"screenshot":true,"expected":{
+                "condition":"window_present", "query":{"windowHandleHash":"not-a-window"},
+                "timeoutMs":100, "intervalMs":50
+            }}
+        });
+        let result = runtime.run_tool("automation.step", &args);
+        let retry = runtime.run_tool("automation.step", &args);
+        assert_eq!(mock.finish().len(), 2);
+        assert_eq!(result["error"]["code"], "timeout");
+        assert_eq!(result["error"]["recoverable"], false);
+        let ev = &result["evidence"];
+        assert_eq!(ev["failedStep"], "observe.waitFor");
+        assert_eq!(ev["actionResult"]["evidence"]["dispatched"], true);
+        assert_eq!(ev["conditionVerified"], false);
+        assert_eq!(ev["stepsRun"], 3);
+        assert!(ev.get("screenshotResult").is_none());
+        assert_eq!(ev["idempotencyKeyConsumed"], true);
+        assert_eq!(retry["error"]["code"], "observation_cancelled");
+        assert_eq!(retry["evidence"]["priorFailure"]["actionDispatched"], true);
+        assert_eq!(retry["evidence"]["priorFailure"]["failedStep"], "observe.waitFor");
+        assert_eq!(retry["evidence"]["stepsRun"], 0);
+    }
+
     #[test]
     fn dom_find_direct_page_filters_match_before_querying_the_element() {
         let page = json!({"targetInfo": {

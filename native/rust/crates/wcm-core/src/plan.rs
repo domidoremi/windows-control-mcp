@@ -3,8 +3,9 @@ use std::collections::HashSet;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::catalog::DEFAULT_TOOL_NAMES;
+use crate::catalog::{DEFAULT_TOOL_NAMES, EXPECTED_WINDOW_SCHEMA};
 use crate::runtime::strip_response_control_args;
+use crate::schema_validation::validate_against_schema;
 use crate::types::JsonObject;
 
 pub const WORKFLOW_MAX_STEPS: usize = 20;
@@ -137,6 +138,7 @@ pub struct AutomationPlan {
     pub verify_preview: bool,
     pub verify_screenshot: bool,
     pub verify_minimized_strategy: String,
+    pub expected_window: Option<Value>,
     pub max_steps: usize,
     pub max_screenshots: usize,
     pub planned_steps: usize,
@@ -787,22 +789,19 @@ pub fn build_automation_plan_checked(
             ));
         }
     };
-    match verify_args.get("expected") {
-        None => {}
-        Some(Value::Object(obj)) if obj.is_empty() => {}
-        Some(Value::Object(_)) => {
-            return Err(AutomationPlanError::new(
-                "$.verify.expected",
-                "automation.step verify.expected assertions are not implemented; use observe.waitFor for explicit condition reads.",
-            ));
+    let expected_window = match verify_args.get("expected") {
+        None => None,
+        Some(Value::Object(obj)) if obj.is_empty() => None,
+        Some(expected) => {
+            if let Some(issue) = validate_against_schema(expected, &EXPECTED_WINDOW_SCHEMA, "$.verify.expected") {
+                return Err(AutomationPlanError::new(
+                    issue.path,
+                    "verify.expected requires window_present or window_absent, a non-empty window query and valid wait options.",
+                ));
+            }
+            Some(expected.clone())
         }
-        Some(_) => {
-            return Err(AutomationPlanError::new(
-                "$.verify.expected",
-                "automation.step verify.expected must be an empty object when provided.",
-            ));
-        }
-    }
+    };
     let budget_args = match args.get("budget") {
         None => JsonObject::new(),
         Some(Value::Object(obj)) => obj.clone(),
@@ -852,6 +851,9 @@ pub fn build_automation_plan_checked(
     if verify_preview {
         planned_tools.push("target.preview".to_string());
     }
+    if expected_window.is_some() {
+        planned_tools.push("observe.waitFor".to_string());
+    }
     if planned_screenshots > 0 {
         planned_tools.push("screenshot.capture".to_string());
     }
@@ -892,6 +894,7 @@ pub fn build_automation_plan_checked(
         verify_preview,
         verify_screenshot: want_screenshot,
         verify_minimized_strategy,
+        expected_window,
         max_steps,
         max_screenshots,
         planned_steps: planned_tools.len(),
@@ -1373,6 +1376,41 @@ mod tests {
             let err = build_workflow_plan_checked(invalid.as_object().unwrap()).unwrap_err();
             assert_eq!(err.input_path, expected_path, "{invalid}");
             assert!(build_workflow_plan(invalid.as_object().unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn automation_plan_binds_window_condition_to_id_and_step_budget() {
+        let mut args = json!({
+            "resolve":{"kind":"point","bounds":{"left":1,"top":1,"width":0,"height":0}},
+            "action":{"type":"click"},
+            "verify":{"screenshot":true,"expected":{
+                "condition":"window_present", "query":{"className":"Dialog", "processId":1.0},
+                "timeoutMs":50, "intervalMs":2000
+            }}
+        });
+        let build = |args: &Value| build_automation_plan_checked(args.as_object().unwrap());
+        let plan = build(&args).unwrap();
+        assert_eq!(plan.planned_tools, ["target.resolve", "action.click", "observe.waitFor", "screenshot.capture"]);
+        assert_eq!(plan.planned_steps, 4);
+        assert_eq!(plan.planned_screenshots, 1);
+        assert_eq!(plan.exceeded_budget_field(), None);
+        args["verify"]["expected"]["condition"] = json!("window_absent");
+        assert_ne!(build(&args).unwrap().current_plan_id, plan.current_plan_id);
+        args["budget"] = json!({"maxSteps":3});
+        assert_eq!(build(&args).unwrap().exceeded_budget_field(), Some("$.budget.maxSteps"));
+        for (key, value, path) in [
+            ("query", json!({"title":"Dialog"}), "query.title"),
+            ("query", json!({"className":" "}), "query.className"),
+            ("query", json!({"processId":1.5}), "query.processId"),
+            ("condition", json!("image_present"), "condition"),
+            ("timeoutMs", json!(30001), "timeoutMs"),
+            ("intervalMs", json!(49), "intervalMs"),
+            ("sessionId", json!("test"), "sessionId"),
+        ] {
+            let mut invalid = args.clone();
+            invalid["verify"]["expected"][key] = value;
+            assert_eq!(build(&invalid).unwrap_err().input_path, format!("$.verify.expected.{path}"));
         }
     }
 
