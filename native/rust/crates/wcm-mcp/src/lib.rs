@@ -1834,9 +1834,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn screenshot_image_is_capture_only_and_invalid_options_fail_before_capture() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        let tools = server.handle(json!(1), "tools/list", &json!({}));
+        let mut exporters = tools["result"]["tools"].as_array().unwrap().iter()
+            .filter(|tool| tool["inputSchema"]["properties"].get("includeImage").is_some());
+        let capture = exporters.next().unwrap();
+        assert_eq!(capture["name"], "screenshot.capture");
+        assert!(exporters.next().is_none());
+        let option = &capture["inputSchema"]["properties"]["includeImage"];
+        assert_eq!(option["type"], "boolean");
+        assert_eq!(option["default"], false);
+
+        for (image, pixels) in [(json!("true"), false), (Value::Null, false), (json!(true), true)] {
+            let response = server.handle(json!(2), "tools/call", &json!({
+                "name":"screenshot.capture", "arguments":{
+                    "windowHandleHash":"not-a-stdio-capture-window", "includeImage":image, "includePixels":pixels
+                }
+            }));
+            let reply = &response["result"];
+            assert_eq!(reply["isError"], true);
+            assert!(reply["content"].as_array().unwrap().iter().all(|block| block["type"] != "image"));
+            let failure = &reply["structuredContent"];
+            assert_eq!(failure["error"]["code"], "validation_failed", "{failure}");
+            let evidence = &failure["evidence"];
+            let path = &evidence["inputPath"];
+            assert!(path == "$.includeImage" || (pixels && path == "$.includePixels"), "{failure}");
+            assert_eq!(evidence["captureAttempted"], false);
+            assert_eq!(evidence["captureProduced"], false);
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn stdio_unknown_window_capture_reports_no_frame_or_file_in_standard_and_summary() {
+        assert_unknown_window_capture_failure("includePixels");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stdio_screenshot_image_unknown_window_returns_no_image_or_file() {
+        assert_unknown_window_capture_failure("includeImage");
+    }
+
+    #[cfg(windows)]
+    fn assert_unknown_window_capture_failure(option: &str) {
         let runtime_dir = WorkflowAuditDir::new();
         for level in ["standard", "summary"] {
             let mut env = runtime_dir.runtime_env();
@@ -1849,7 +1893,7 @@ mod tests {
                 "params": {
                     "name": "screenshot.capture",
                     "arguments": {
-                        "windowHandleHash": "not-a-stdio-capture-window", "includePixels": true,
+                        "windowHandleHash": "not-a-stdio-capture-window", (option): true,
                         "evidenceLevel": level,
                     },
                 },
@@ -1858,6 +1902,7 @@ mod tests {
             server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
             let response: Value = serde_json::from_slice(&output).unwrap();
             assert_eq!(response["result"]["isError"], json!(true));
+            assert!(response["result"]["content"].as_array().unwrap().iter().all(|block| block["type"] != "image"));
             let result = &response["result"]["structuredContent"];
             assert_eq!(result["ok"], json!(false));
             assert_eq!(result["evidenceLevel"], json!(level));

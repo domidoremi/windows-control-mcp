@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.21.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.22.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -68,6 +68,10 @@ Claude Desktop などの mcpServers クライアントは JSON で同じ実行�
    observe.waitFor で window_present または window_absent を待つ場合、query は titleContains、processId、className、processName、windowHandleHash のみを受け付けます。未知の項目は validation_failed になります。ハンドル未指定時、タイトル、プロセス ID、クラス名のいずれかが明らかに一致しないウィンドウは候補の上限 200 件に含めません。タイトルを読み取れず、他の条件でも除外できない候補がある場合、不在は確定できません。
 2. 識別子を screenshot.capture に渡し、通常は最初に minimizedStrategy: "report_only" を使用します。使用前に ok、error、フレームの信頼性を確認します。既定の要約では、保存した PNG のフルパスを summary.path に保持します。保存後にインライン読み取りが失敗した場合は、evidence.path と pngReadError を確認します。
    既定では同じランタイムのウィンドウと DOM の両方に、キャプチャ完了から 1 秒間の共通の待ち時間があります。budget_exceeded の場合は evidence.retryAfterMs ミリ秒以上待ってから、スクリーンショットだけを再試行します。evidence.degradedReason が screenshot_in_progress の場合、前の処理がまだ実行中のため残り時間は不明です。
+
+画像対応の MCP クライアントでは、選択した `windowHandleHash` または `targetId` と `includeImage: true` を指定して `screenshot.capture` を直接呼び出します。既定の要約レベルでも成功時はテキストのメタデータに続いて `image/png` ブロックを 1 件返します。使用前に `summary.captureReliable` と `summary.pngPlaceholder` を確認してください。JSON の出力予算に画像は含まれません。PNG はローカルにも保存されます。
+
+インライン形式は 1 つだけ指定できます。JSON 内の Base64 が必要な場合は、代わりに `includePixels: true` と `evidenceLevel: "standard"` を指定します。いずれもエンコード前の PNG は最大 16 MiB です。両方を省略するとメタデータのみを返します。画像ブロックは MCP の直接呼び出し専用で、ワークフロー内では使用できません。
 
 | タスク | 経路と既定の動作 |
 | --- | --- |
