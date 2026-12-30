@@ -3290,7 +3290,9 @@ fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::provide
     let process_id = query.get("processId").and_then(window_process_id);
     let list = match query.get("windowHandleHash").and_then(Value::as_str) {
         Some(hash) => window::window_list_by_hash(hash),
-        None => window::window_wait_candidates(query.get("titleContains").and_then(Value::as_str), process_id),
+        None => window::window_wait_candidates(
+            query.get("titleContains").and_then(Value::as_str), process_id, query.get("className").and_then(Value::as_str),
+        ),
     }.map_err(|mut error| {
         mark_window_wait_read(&mut error.payload);
         if let Some(pid) = process_id {

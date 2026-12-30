@@ -533,6 +533,30 @@ mod tests {
     }
 
     #[test]
+    fn window_list_accepts_class_names_and_rejects_invalid_values_before_enumeration() {
+        let tool = wcm_core::tool_by_name("window.list").unwrap();
+        for args in [
+            json!({"className": "#32770"}),
+            json!({"className": "Report Window", "processId": 42, "titleContains": "Report"}),
+        ] {
+            assert!(schema_validation::validate_mcp_tool_arguments(&tool, &args).is_none(), "{args}");
+        }
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        for value in [json!(""), json!(" \t "), json!(42), json!(false), Value::Null] {
+            let args = json!({"className": value});
+            let issue = schema_validation::validate_mcp_tool_arguments(&tool, &args).unwrap();
+            assert_eq!(issue.path, "$.className", "{args}");
+            let params = json!({"name": "window.list", "arguments": args});
+            let response = server.handle(json!(1), "tools/call", &params);
+            let failure = &response["result"]["structuredContent"];
+            assert_eq!(failure["error"]["code"], "validation_failed", "{args}");
+            assert_eq!(failure["evidence"]["inputPath"], "$.className");
+            assert_eq!(failure["evidence"]["windowEnumerationAttempted"], false);
+        }
+    }
+
+    #[test]
     fn stdio_window_list_rejects_invalid_limits_before_runtime() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);
