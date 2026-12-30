@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.15.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.16.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -118,6 +118,18 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 ```
 
 この参照を利用できる条件は `uia_present`、`uia_absent`、`uia_toggle_state` です。待機時のウィンドウハッシュは省略するか、開始時と同じ値を指定します。`eventFallbackMs` は `intervalMs` 以上に設定します。タイムアウト時は停止ステップが実行されないため、失敗時の応答に記録されたセッション ID で停止してください。
+
+### 同じウィンドウ内でターゲットを特定する
+
+上の例でボタンの ID を取得するには、待機と停止の間に次のステップを挿入します。特定だけが必要な場合は、待機をこのステップで置き換え、開始時の `includeUiaEvents` を省略できます。
+
+```json
+{"tool":"target.resolve","sessionFromStep":0,"arguments":{"kind":"uia","query":{"name":"Save","controlType":"Button"}}}
+```
+
+開始時に `windowHandleHash` または `hints.windowHandleHash` を指定します。特定時のウィンドウハッシュは省略するか、同じ値を指定します。DOM ターゲットではこの参照は使えません。
+
+4 ステップの例では、成功時の `summary.targetIds["2"]`（標準モードでは `data.targetIds["2"]`）を同じサーバープロセスで `target.preview` に渡します。観測を停止してもターゲットのキャッシュは消えません。プレビューはキャッシュだけを読み、再生時の ID は過去のものです。現在の状態が必要な場合は再度特定してください。
 
 ## 操作後のウィンドウ状態を確認する
 
