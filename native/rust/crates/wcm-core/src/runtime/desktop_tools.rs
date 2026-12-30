@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::Read;
+use std::time::Instant;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -702,7 +703,7 @@ impl Runtime {
         &self,
         tool: &ToolDefinition,
         started_at: i64,
-        now: i64,
+        now: Instant,
     ) -> Result<Option<ScreenshotReservation<'_>>, JsonObject> {
         if self
             .env
@@ -729,9 +730,13 @@ impl Runtime {
                 false,
             ));
         };
-        let last = state.last_screenshot_at;
         let in_flight = state.screenshot_in_flight;
-        if in_flight || (last > 0 && now.saturating_sub(last) < SCREENSHOT_MIN_INTERVAL_MS) {
+        // Floor elapsed milliseconds so the remaining wait rounds up.
+        let retry_after_ms = state.last_screenshot_completed
+            .map(|last| now.saturating_duration_since(last).as_millis())
+            .filter(|&elapsed| elapsed < SCREENSHOT_MIN_INTERVAL_MS as u128)
+            .map(|elapsed| SCREENSHOT_MIN_INTERVAL_MS - elapsed as i64);
+        if in_flight || retry_after_ms.is_some() {
             drop(state);
             let mut ev = JsonObject::new();
             ev.insert("provider".to_string(), json!("windows-rust"));
@@ -739,6 +744,8 @@ impl Runtime {
             ev.insert("nativeRuntime".to_string(), json!("rust"));
             if in_flight {
                 ev.insert("degradedReason".into(), json!("screenshot_in_progress"));
+            } else if let Some(ms) = retry_after_ms {
+                ev.insert("retryAfterMs".into(), json!(ms));
             }
             populate_non_capture_evidence(&mut ev);
             return Err(failure(
@@ -746,7 +753,11 @@ impl Runtime {
                 started_at,
                 "budget_exceeded",
                 "screenshot.capture is throttled to at most once per second.",
-                "Wait briefly before requesting another screenshot.",
+                if in_flight {
+                    "Wait for the active screenshot to finish before retrying."
+                } else {
+                    "Wait at least evidence.retryAfterMs milliseconds before retrying the screenshot."
+                },
                 ev,
                 true,
             ));
@@ -941,7 +952,7 @@ impl Runtime {
             );
         }
 
-        let reservation = match self.reserve_screenshot(tool, started_at, now_ms()) {
+        let reservation = match self.reserve_screenshot(tool, started_at, Instant::now()) {
             Ok(reservation) => reservation,
             Err(failure) => return failure,
         };
@@ -963,7 +974,7 @@ impl Runtime {
                         payload.insert("wokeFromMinimized".to_string(), json!(false));
                         payload.insert("minimizedWakeAttempted".to_string(), json!(false));
                         payload.insert("minimizedWakeApplied".to_string(), json!(false));
-                        self.set_last_screenshot_timestamp(now_ms());
+                        self.set_screenshot_time(now_ms(), Some(Instant::now()));
                         drop(reservation);
                         let payload = match prepare_screenshot_output(
                             payload, include_pixels.then_some(before_session), || File::open(&out_path),
@@ -1018,7 +1029,7 @@ impl Runtime {
             },
         ) {
             Ok(payload) => {
-                self.set_last_screenshot_timestamp(now_ms());
+                self.set_screenshot_time(now_ms(), Some(Instant::now()));
                 drop(reservation);
                 let payload = match prepare_screenshot_output(
                     payload, before_inline_capture, || File::open(&out_path), window::SessionSnapshot::capture,
@@ -1749,6 +1760,8 @@ mod tests {
 
     #[test]
     fn screenshot_reservation_blocks_both_routes_until_capture_finishes() {
+        use std::time::Duration;
+
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let tool = crate::catalog::tool_by_name("screenshot.capture").unwrap();
         let reserve = |now| runtime.reserve_screenshot(&tool, now_ms(), now);
@@ -1756,7 +1769,8 @@ mod tests {
             "dom-node",
             JsonObject::from_iter([("route".into(), json!("dom"))]),
         );
-        let held = reserve(1_000).unwrap().unwrap();
+        let start = Instant::now();
+        let held = reserve(start).unwrap().unwrap();
         assert!(runtime.state.try_read().is_ok());
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -1768,6 +1782,7 @@ mod tests {
                     assert_eq!(res["error"]["code"], "budget_exceeded");
                     let ev = &res["evidence"];
                     assert_eq!(ev["degradedReason"], "screenshot_in_progress");
+                    assert!(ev.get("retryAfterMs").is_none());
                     assert_eq!(ev["minIntervalMs"], 1_000);
                     for key in ["captureAttempted", "minimizedWakeAttempted", "dispatched"] {
                         assert_eq!(ev[key], false, "{args}/{key}");
@@ -1779,12 +1794,40 @@ mod tests {
         assert_eq!(runtime.last_screenshot_timestamp(), 0);
 
         // A failed capture can retry immediately. Only completion starts the cooldown.
-        let retry = reserve(1_000).unwrap().unwrap();
-        runtime.set_last_screenshot_timestamp(10_000);
+        let retry = reserve(start).unwrap().unwrap();
+        let completed = start + Duration::from_secs(9);
+        runtime.set_screenshot_time(10_000, Some(completed));
+        assert!(reserve(completed).err().unwrap()["evidence"].get("retryAfterMs").is_none());
         drop(retry);
-        let cooldown = reserve(10_999).err().unwrap();
-        assert_eq!(cooldown["error"]["code"], "budget_exceeded");
-        assert!(reserve(11_000).unwrap().is_some());
+        for (elapsed_us, wait_ms) in [(0, 1000), (1, 1000), (435_678, 565), (999_000, 1), (999_999, 1)] {
+            let cooldown = reserve(completed + Duration::from_micros(elapsed_us)).err().unwrap();
+            assert_eq!(cooldown["error"]["code"], "budget_exceeded");
+            assert_eq!(cooldown["evidence"]["retryAfterMs"], wait_ms);
+            assert_eq!(cooldown["evidence"]["captureAttempted"], false);
+        }
+        assert!(reserve(completed + Duration::from_millis(1_000)).unwrap().is_some());
+    }
+
+    #[test]
+    fn screenshot_cooldown_is_independent_of_wall_clock_changes() {
+        use std::time::Duration;
+
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("screenshot.capture").unwrap();
+        let reserve = |now| runtime.reserve_screenshot(&tool, now_ms(), now);
+        runtime.set_last_screenshot_timestamp(i64::MAX);
+        let completed = runtime.state.read().unwrap().last_screenshot_completed.unwrap();
+        assert_eq!(runtime.last_screenshot_timestamp(), i64::MAX);
+        assert_eq!(reserve(completed).err().unwrap()["evidence"]["retryAfterMs"], 1_000);
+        assert!(reserve(completed + Duration::from_secs(1)).unwrap().is_some());
+
+        // A large forward wall jump must not allow an early capture either.
+        runtime.set_screenshot_time(1, Some(completed));
+        assert_eq!(reserve(completed + Duration::from_millis(750)).err().unwrap()["evidence"]["retryAfterMs"], 250);
+        runtime.set_last_screenshot_timestamp(0);
+        assert!(reserve(completed).unwrap().is_some());
+        runtime.set_last_screenshot_timestamp(1);
+        assert!(reserve(Instant::now()).unwrap().is_some());
     }
 
     #[test]
@@ -1793,7 +1836,7 @@ mod tests {
 
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let tool = crate::catalog::tool_by_name("screenshot.capture").unwrap();
-        let reserve = || runtime.reserve_screenshot(&tool, now_ms(), 1_000);
+        let reserve = || runtime.reserve_screenshot(&tool, now_ms(), Instant::now());
         let held = reserve().unwrap().unwrap();
         let _ = catch_unwind(AssertUnwindSafe(move || {
             let _held = held;
@@ -1823,8 +1866,9 @@ mod tests {
         );
         let runtime = Runtime::new(env);
         let tool = crate::catalog::tool_by_name("screenshot.capture").unwrap();
-        runtime.set_last_screenshot_timestamp(1_000);
-        let result = runtime.reserve_screenshot(&tool, now_ms(), 1_001);
+        let completed = Instant::now();
+        runtime.set_screenshot_time(1_000, Some(completed));
+        let result = runtime.reserve_screenshot(&tool, now_ms(), completed);
         assert!(result.unwrap().is_none());
         assert!(!runtime.state.read().unwrap().screenshot_in_flight);
     }
@@ -1834,7 +1878,7 @@ mod tests {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         // Keep the throttle active even if the test process is suspended before dispatch.
         let initial_ts = i64::MAX;
-        runtime.set_last_screenshot_timestamp(initial_ts);
+        runtime.set_screenshot_time(initial_ts, Some(Instant::now() + std::time::Duration::from_secs(3600)));
 
         for (args, expected_path, expected_reason) in [
             (
@@ -1967,6 +2011,7 @@ mod tests {
             &json!({ "windowHandleHash": "valid-candidate-throttled" }),
         );
         assert_eq!(throttled["error"]["code"], json!("budget_exceeded"));
+        assert_eq!(throttled["evidence"]["retryAfterMs"], 1_000);
         assert_eq!(throttled["evidence"]["captureAttempted"], json!(false));
         assert_eq!(throttled["evidence"]["captureRoute"], json!("none"));
         assert_eq!(throttled["evidence"]["minimizedWakeAttempted"], json!(false));

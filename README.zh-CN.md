@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.16.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.16.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -66,6 +66,7 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
    按 processId、titleContains 或两者组合筛选时，如果搜索完整且只有一个匹配项，默认摘要就会返回 summary.windowHandleHash。截断后只显示一行不算唯一匹配。进程退出后，Windows 可能复用其 ID。
    用 observe.waitFor 等待 window_present 或 window_absent 时，query 只接受 titleContains、processId、className、processName 和 windowHandleHash，未知字段返回 validation_failed。未指定句柄时，标题明确不匹配的窗口不占用 200 个候选名额。若标题无法读取且其他条件也无法排除该窗口，则不能确认目标不存在。
 2. 将标识传给 screenshot.capture，通常先使用 minimizedStrategy: "report_only"。使用结果前检查 ok、error 和帧可靠性。默认摘要的 summary.path 保留已保存 PNG 的完整路径。保存后内联读取失败时，检查 evidence.path 和 pngReadError。
+   默认情况下，同一服务进程中的窗口和 DOM 截图共用 1 秒冷却期，从捕获完成时起算。若收到 budget_exceeded，至少等待 evidence.retryAfterMs 指示的毫秒数，再单独重试截图。若 evidence.degradedReason 为 screenshot_in_progress，前一次截图仍在进行，暂时无法给出剩余时间。
 
 | 任务 | 路径与默认行为 |
 | --- | --- |
