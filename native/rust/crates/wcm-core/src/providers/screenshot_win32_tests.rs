@@ -1774,6 +1774,7 @@ fn bound_file_stops_before_native_capture_fallback_or_output_without_overwriting
     let budget = FrameByteBudget::default();
     for matched in [Some(false), None] {
         let output = FileCaptureOutput {
+            region: None,
             path: &file.0, target_matches: &|| matched, defer_commit: false, pending_path: RefCell::new(None),
         };
         let early = capture_window_background(synthetic_target(), bounds, false, &output).err().unwrap();
@@ -1821,6 +1822,7 @@ fn bound_file_stops_before_native_capture_fallback_or_output_without_overwriting
 #[test]
 fn file_final_check_preserves_original_identity_failure_when_state_unavailable() {
     let output = FileCaptureOutput {
+        region: None,
         path: Path::new("controlled.png"),
         target_matches: &|| panic!("A failed target identity must not be sampled again"),
         defer_commit: true, pending_path: RefCell::new(None),
@@ -1851,6 +1853,7 @@ fn bound_file_final_check_preserves_written_png_or_original_failure_and_wake() {
     }).as_object().unwrap().clone();
     let always_matches = || Some(true);
     let output = FileCaptureOutput {
+        region: None,
         path: Path::new("controlled.png"), target_matches: &always_matches, defer_commit: true,
         pending_path: RefCell::new(None),
     };
@@ -1863,6 +1866,7 @@ fn bound_file_final_check_preserves_written_png_or_original_failure_and_wake() {
         } else { Ok(captured.clone()) };
         let never_matches = || Some(false);
         let output = FileCaptureOutput {
+            region: None,
             path: Path::new("controlled.png"), target_matches: &never_matches, defer_commit: true,
             pending_path: RefCell::new(None),
         };
@@ -1902,6 +1906,7 @@ fn deferred_file_output_preserves_original_until_final_identity_check() {
     let matched = Cell::new(Some(true));
     let matches = || matched.get();
     let output = FileCaptureOutput {
+        region: None,
         path: &file.0, target_matches: &matches, defer_commit: true, pending_path: RefCell::new(None),
     };
 
@@ -1932,6 +1937,7 @@ fn deferred_file_output_rejects_unavailable_final_minimized_state() {
     fs::write(&file.0, b"original").unwrap();
     let matches = || Some(true);
     let output = FileCaptureOutput {
+        region: None,
         path: &file.0, target_matches: &matches, defer_commit: true, pending_path: RefCell::new(None),
     };
 
@@ -1961,6 +1967,7 @@ fn deferred_file_output_replaces_target_only_after_final_identity_check() {
     fs::write(&file.0, b"original").unwrap();
     let matches = || Some(true);
     let output = FileCaptureOutput {
+        region: None,
         path: &file.0, target_matches: &matches, defer_commit: true, pending_path: RefCell::new(None),
     };
 
@@ -1983,6 +1990,7 @@ fn deferred_file_output_preserves_target_when_metadata_or_encoding_fails() {
     fs::write(&file.0, b"original").unwrap();
     let matches = || Some(true);
     let output = FileCaptureOutput {
+        region: None,
         path: &file.0, target_matches: &matches, defer_commit: true, pending_path: RefCell::new(None),
     };
 
@@ -2009,6 +2017,7 @@ fn deferred_file_output_preserves_locked_target_when_commit_fails() {
     fs::write(&file.0, b"original").unwrap();
     let matches = || Some(true);
     let output = FileCaptureOutput {
+        region: None,
         path: &file.0, target_matches: &matches, defer_commit: true, pending_path: RefCell::new(None),
     };
     let digest = output.write(2, 2, &[255; 16]).unwrap();
@@ -2783,6 +2792,125 @@ fn acknowledged_wgc_cleanup_is_retained_without_claiming_verified_resource_relea
     expected.insert("wgcCleanup".into(), json!(controlled_wgc_cleanup(false).payload()));
     assert_eq!(outcome.capture_progress, expected);
     assert_eq!(outcome.capture_progress["wgcCleanup"]["apiAcknowledged"], json!(true));
+}
+
+fn controlled_region_capture(
+    output: &FileCaptureOutput<'_>, fallback: bool,
+) -> Result<CaptureOutcome, ProviderError> {
+    let bounds = normalize_capture_bounds(-2, 30, 2, 33);
+    let budget = FrameByteBudget::default();
+    let rgba = (0u8..12).flat_map(|n| [n, 0, 0, 255]).collect();
+    if fallback {
+        write_print_window_frame(
+            output, PrintWindowFrame {
+                bounds, source_dimensions: (8, 6), rgba, all_black: false, worker: None,
+            }, false, Some("WGC unavailable".into()), controlled_wgc_cleanup(false).payload(), budget,
+        )
+    } else {
+        let frame = wgc::CapturedFrame { width: 4, height: 3, rgba, ..controlled_wgc_frame() };
+        // The frame, not the earlier window bounds, determines which pixels exist.
+        let stale_bounds = normalize_capture_bounds(-2, 30, 6, 36);
+        capture_window_background_from_wgc_result(
+            synthetic_target(), stale_bounds, output, Ok(frame), controlled_wgc_cleanup(false), budget,
+        )
+    }
+}
+
+#[test]
+fn screenshot_region_outputs_only_selected_rows_and_preserves_frame_evidence() {
+    let file = PrintFixturePng::new(format!("wcm-region-{}.png", crate::result::trace_id()));
+    let mut output = stable_output(&file.0);
+    let region = CaptureRegion { left: 1, top: 1, width: 3, height: 2 };
+    output.region = Some(region);
+    for fallback in [false, true] {
+        let outcome = controlled_region_capture(&output, fallback).unwrap();
+        let bytes = fs::read(&file.0).unwrap();
+        let image = crate::providers::vision::decode_png_bytes(&bytes).unwrap();
+        assert_eq!((image.width, image.height), (3, 2));
+        let expected: Vec<u8> = [5, 6, 7, 9, 10, 11].into_iter().flat_map(|n| [n, 0, 0, 255]).collect();
+        assert_eq!(image.rgba, expected);
+        assert_eq!((outcome.left, outcome.top, outcome.width, outcome.height), (-1, 31, 3, 2));
+        assert!(outcome.reliable);
+        let mut progress = outcome.capture_progress;
+        record_png_output(&mut progress, outcome.width, outcome.height);
+        assert_eq!(progress["pngDimensions"], json!({"width":3,"height":2}));
+        assert_eq!(progress["captureRegion"], json!(region));
+        assert_eq!(progress["captureFrameDimensions"], json!({"width":4,"height":3}));
+        assert_eq!(progress["captureFrameByteCount"], 48);
+        assert_eq!(progress["captureFrameByteBudget"], FrameByteBudget::default().max_bytes());
+        assert_eq!(progress["captureOutputDelivered"], true);
+        assert_eq!(progress["printWindowFallbackAttempted"], fallback);
+        if fallback {
+            assert_eq!(progress["printWindowSourceDimensions"], json!({"width":8,"height":6}));
+        }
+    }
+}
+
+#[test]
+fn screenshot_region_black_pixel_is_real_but_unreliable_without_changing_routes() {
+    let file = PrintFixturePng::new(format!("wcm-black-region-{}.png", crate::result::trace_id()));
+    let mut output = stable_output(&file.0);
+    output.region = Some(CaptureRegion { left: 0, top: 0, width: 1, height: 1 });
+    for fallback in [false, true] {
+        let mut outcome = controlled_region_capture(&output, fallback).unwrap();
+        assert_eq!(outcome.route, if fallback { "print-window" } else { "wgc-d3d11" });
+        assert!(!outcome.reliable);
+        assert_eq!(outcome.degraded_reason, Some("capture_region_black"));
+        record_png_output(&mut outcome.capture_progress, outcome.width, outcome.height);
+        assert_eq!(outcome.capture_progress["allBlackFrame"], true);
+        assert_eq!(outcome.capture_progress["pngPlaceholder"], false);
+        let image = crate::providers::vision::decode_png_bytes(&fs::read(&file.0).unwrap()).unwrap();
+        assert_eq!(image.rgba, [0, 0, 0, 255]);
+    }
+}
+
+#[test]
+fn screenshot_region_validates_stride_and_screen_origin_before_compacting() {
+    let region = CaptureRegion { left: 1, top: 1, width: 1, height: 1 };
+    let bounds = normalize_capture_bounds(0, 0, 2, 2);
+    for (frame, len) in [
+        (bounds, 15), (bounds, 17),
+        (NormalizedBounds { left: i32::MAX, ..bounds }, 16),
+        (NormalizedBounds { top: i32::MAX, ..bounds }, 16),
+    ] {
+        let mut pixels: Vec<u8> = (0..len).collect();
+        let original = pixels.clone();
+        assert!(region.crop(frame, &mut pixels).is_err());
+        assert_eq!(pixels, original);
+    }
+}
+
+#[test]
+fn screenshot_region_never_replaces_output_for_missing_or_out_of_bounds_pixels() {
+    let file = PrintFixturePng::new(format!("wcm-no-region-{}.png", crate::result::trace_id()));
+    fs::write(&file.0, b"original").unwrap();
+    let mut output = stable_output(&file.0);
+    for (left, top) in [(4, 0), (0, 3), (u32::MAX, 0), (0, u32::MAX)] {
+        output.region = Some(CaptureRegion { left, top, width: 1, height: 1 });
+        for fallback in [false, true] {
+            let err = controlled_region_capture(&output, fallback).err().unwrap();
+            assert_eq!(err.code, "validation_failed");
+            assert_eq!(err.payload["inputPath"], "$.region");
+            assert_eq!(err.payload["captureFrameDimensions"], json!({"width":4,"height":3}));
+            assert_eq!(err.payload["captureProduced"], true);
+            assert_eq!(err.payload["captureOutputCompleted"], false);
+            assert_eq!(err.payload["captureOutputDelivered"], false);
+            assert_eq!(err.payload["printWindowFallbackAttempted"], fallback);
+            assert!(output.staged_path().is_none());
+            assert_eq!(fs::read(&file.0).unwrap(), b"original");
+        }
+    }
+    output.region = Some(CaptureRegion { left: 0, top: 0, width: 1, height: 1 });
+    for reason in ["empty_window_bounds", "minimized_no_frame"] {
+        let mut progress = JsonObject::new();
+        mark_capture_not_attempted(&mut progress);
+        let err = write_placeholder_png(&output, &mut progress, reason).unwrap_err();
+        assert_eq!(err.payload["degradedReason"], "capture_region_no_frame");
+        assert_eq!(err.payload["captureProduced"], false);
+        assert_eq!(err.payload["captureOutputCompleted"], false);
+        assert_eq!(err.payload["captureOutputDelivered"], false);
+        assert_eq!(fs::read(&file.0).unwrap(), b"original");
+    }
 }
 
 #[test]
