@@ -72,6 +72,48 @@ fn object_schema(properties: Value, required: &[&str]) -> JsonObject {
     schema
 }
 
+fn observation_start_schema(properties: Value) -> JsonObject {
+    let mut schema = object_schema(properties, &[]);
+    schema.insert("if".into(), json!({
+        "required":["includeUiaEvents"], "properties":{"includeUiaEvents":{"const":true}},
+        "not":{
+            "required":["hints"],
+            "properties":{"hints":{"type":"object", "required":["windowHandleHash"]}}
+        }
+    }));
+    schema.insert("then".into(), json!({"required":["windowHandleHash"]}));
+    schema
+}
+
+fn observation_session_schema(mut properties: Value) -> JsonObject {
+    properties["sessionId"] = json!({
+        "type": "string", "minLength": 1, "pattern": "\\S"
+    });
+    object_schema(properties, &["sessionId"])
+}
+
+fn observation_read_schema(properties: Value) -> JsonObject {
+    let supports_frames = properties.get("includeFrameDiff").is_some();
+    let mut schema = observation_session_schema(properties);
+    let refresh = json!({"required":["refresh"], "properties":{"refresh":{"const":true}}});
+    let live_read = json!({"properties":{"cachedOnly":{"const":false}}});
+    if supports_frames {
+        // Match the runtime's error paths: a live read rules out cachedOnly, and
+        // background_wake is valid only when a frame was explicitly requested.
+        schema.insert("if".into(), json!({
+            "required":["includeFrameDiff"], "properties":{"includeFrameDiff":{"const":true}}
+        }));
+        schema.insert("else".into(), json!({
+            "properties":{"minimizedStrategy":{"const":"report_only"}},
+            "if":refresh, "then":live_read
+        }));
+    } else {
+        schema.insert("if".into(), refresh);
+    }
+    schema.insert("then".into(), live_read);
+    schema
+}
+
 fn bounds_schema() -> Value {
     json!({
         "type": "object",
@@ -327,7 +369,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             risk: ToolRisk::Observe,
             default_visible: true,
             enable_env: None,
-            input_schema: object_schema(
+            input_schema: observation_start_schema(
                 json!({
                     "requestKey": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "\\S", "description": "Optional per-runtime idempotency key. Repeating the same key with equivalent parameters reuses the original result while its session or tracked native cleanup remains. If cleanup is unconfirmed and no retry lease is available, the key remains bound until its TTL expires. Keys do not survive runtime restart." },
                     "ttlMs": { "type": "integer", "minimum": 1000, "maximum": 1800000, "default": 300000, "description": "Includes initial enumeration and registration. Expiry during registration or at storage returns timeout with sessionStored=false and any native cleanup diagnostics. registrationOutcomeUnconfirmed=true means the registration reply was unavailable." },
@@ -339,7 +381,6 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     },
                     "includeWindowSummary": { "type": "boolean", "default": true }
                 }),
-                &[],
             ),
         },
         ToolDefinition {
@@ -351,9 +392,8 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             risk: ToolRisk::Observe,
             default_visible: true,
             enable_env: None,
-            input_schema: object_schema(
+            input_schema: observation_read_schema(
                 json!({
-                    "sessionId": { "type": "string" },
                     "refresh": { "type": "boolean", "default": false },
                     "cachedOnly": { "type": "boolean", "default": false, "description": "Read the stored window summary and eventCursor without draining native signals. Requires refresh=false and includeFrameDiff=false. The snapshot may be stale." },
                     "includeFrameDiff": { "type": "boolean", "default": false, "description": "Compare consecutive frame hashes for the same window and capture route. For the same target, PrintWindow and untimed WGC frames preserve WGC time ordering. Discard older WGC compositions before any route reset (older_wgc_composition). Recheck the session after enumeration, before entering capture or wake. Losing the session later does not cancel an admitted capture. Check the handle, thread and process before and after capture. Identity loss fails the sample with visualTargetIdentityPhase. A route switch or concurrent baseline identity change establishes a new baseline with visualChangeObserved=null. Older samples discarded after a newer frame report stale_observation and baselineUnchanged=true even on capture failure. Check windowRefreshApplied separately. Recorded samples remain in evidence.frameObservation even if native event collection subsequently fails." },
@@ -363,7 +403,6 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     },
                     "windowHandleHash": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Nonblank explicit frame target. Omit to use the session window hint." }
                 }),
-                &["sessionId"],
             ),
         },
         ToolDefinition {
@@ -375,15 +414,13 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             risk: ToolRisk::Observe,
             default_visible: true,
             enable_env: None,
-            input_schema: object_schema(
+            input_schema: observation_read_schema(
                 json!({
-                    "sessionId": { "type": "string" },
                     "cursor": { "type": "integer", "minimum": 0, "default": 0 },
                     "cachedOnly": { "type": "boolean", "default": false, "description": "Read retained events without draining native signals. Requires refresh=false. After a drain failure retry the original cursor, not nextCursor." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 },
                     "refresh": { "type": "boolean", "default": false }
                 }),
-                &["sessionId"],
             ),
         },
         ToolDefinition {
@@ -395,10 +432,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             risk: ToolRisk::Observe,
             default_visible: true,
             enable_env: None,
-            input_schema: object_schema(
-                json!({ "sessionId": { "type": "string" } }),
-                &["sessionId"],
-            ),
+            input_schema: observation_session_schema(json!({})),
         },
         ToolDefinition {
             name: "observe.waitFor",

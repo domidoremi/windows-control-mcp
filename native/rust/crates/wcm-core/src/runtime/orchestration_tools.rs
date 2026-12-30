@@ -1100,15 +1100,38 @@ impl Runtime {
                     &arguments, &enabled.input_schema, &path,
                 ) {
                     let mut ev = step_evidence(&issue.path);
+                    let message = match super::observation_schema_message(&step.tool, &issue, &path) {
+                        Some(reason) => format!("Workflow step {index}: {reason} No steps ran."),
+                        None => format!("Workflow step {index} ({}) does not match its input schema. No steps ran.", step.tool),
+                    };
                     ev.insert("validationReason".into(), json!(issue.reason));
                     ev.insert("expected".into(), issue.expected);
                     ev.insert("actual".into(), json!(issue.actual));
                     return failure(
                         tool, started_at, "validation_failed",
-                        format!("Workflow step {index} ({}) does not match its input schema. No steps ran.", step.tool),
+                        message,
                         "Check inputPath against the step arguments after recoveryPatches, then preview the corrected workflow.",
                         ev, false,
                     );
+                }
+                // A bound session's hints are known after patching. Do not inspect live
+                // sessions during preflight when the caller supplies a literal sessionId.
+                if step.tool == "observe.snapshot"
+                    && arguments["includeFrameDiff"] == true
+                    && let Some(source) = step.session_from_step
+                    && !step.arguments.contains_key("windowHandleHash")
+                {
+                    let start = &plan.steps[source].arguments;
+                    if !start.contains_key("windowHandleHash")
+                        && start.get("hints").and_then(|h| h.get("windowHandleHash")).is_none()
+                    {
+                        return failure(
+                            tool, started_at, "validation_failed",
+                            format!("Workflow step {index} requests a frame without a target window. No steps ran."),
+                            "Set windowHandleHash on observe.snapshot or the referenced observe.start, or omit includeFrameDiff.",
+                            step_evidence(&format!("{path}.windowHandleHash")), false,
+                        );
+                    }
                 }
                 if step.tool == "automation.step"
                     && let Err((code, field, message)) = check_nested_automation(&step.arguments)
@@ -1700,6 +1723,64 @@ mod tests {
         assert_eq!(result["ok"], true);
         assert_eq!(result["evidence"]["stepsRun"], 2);
         assert_eq!(enabled.state.read().unwrap().targets.len(), 1);
+    }
+
+    #[test]
+    fn workflow_observation_preflight_checks_patched_reads_before_creating_sessions() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-observation-preflight");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let runtime = Runtime::new(env);
+        let start = json!({"tool":"observe.start", "arguments":{"includeWindowSummary":false}});
+        let snapshot = json!({"tool":"observe.snapshot", "sessionFromStep":0});
+        let events = json!({"tool":"observe.events", "sessionFromStep":0});
+        let stop = json!({"tool":"observe.stop"});
+        for (step, patch, field) in [
+            (&stop, json!({"sessionId":"  "}), "sessionId"),
+            (&snapshot, json!({"refresh":true,"cachedOnly":true}), "cachedOnly"),
+            (&events, json!({"refresh":true,"cachedOnly":true}), "cachedOnly"),
+            (&snapshot, json!({"cachedOnly":true,"includeFrameDiff":true}), "cachedOnly"),
+            (&snapshot, json!({"minimizedStrategy":"background_wake"}), "minimizedStrategy"),
+            (&snapshot, json!({"includeFrameDiff":true}), "windowHandleHash"),
+            (&start, json!({"includeUiaEvents":true,"hints":{}}), "windowHandleHash"),
+        ] {
+            for preview in [true, false] {
+                let args = json!({
+                    "steps":[start, step], "idempotencyKey":"preflight-reads", "dryRun":preview,
+                    "recoveryPatches":[{"stepIndex":1,"arguments":patch}]
+                });
+                let rejected = runtime.run_tool("workflow.run", &args);
+                assert_eq!(rejected["error"]["code"], "validation_failed", "{args}");
+                let ev = &rejected["evidence"];
+                assert_eq!(ev["inputPath"], format!("$.steps[1].arguments.{field}"));
+                assert_eq!(ev["failedStepIndex"], 1);
+                assert_eq!(ev["stepsRun"], 0);
+                assert_eq!(ev["dispatched"], false);
+            }
+        }
+        for hint in [json!({"windowHandleHash":"fixture"}), json!({"hints":{"windowHandleHash":"fixture"}})] {
+            let mut plan = json!({
+                "dryRun":true, "steps":[start, snapshot],
+                "recoveryPatches":[{"stepIndex":0,"arguments":hint}]
+            });
+            plan["steps"][0]["arguments"]["includeUiaEvents"] = json!(true);
+            plan["steps"][1]["arguments"] = json!({"includeFrameDiff":true,"minimizedStrategy":"background_wake"});
+            assert_eq!(runtime.run_tool("workflow.run", &plan)["ok"], true, "{plan}");
+        }
+        for read in [
+            json!({"tool":"observe.snapshot", "sessionFromStep":0,
+                   "arguments":{"includeFrameDiff":true,"windowHandleHash":"fixture"}}),
+            json!({"tool":"observe.snapshot", "arguments":{"includeFrameDiff":true,"sessionId":"external"}}),
+        ] {
+            let plan = json!({"dryRun":true, "steps":[start, read]});
+            assert_eq!(runtime.run_tool("workflow.run", &plan)["ok"], true, "{plan}");
+        }
+        let state = runtime.state.read().unwrap();
+        assert!(state.sessions.is_empty());
+        assert!(state.in_flight_plans.is_empty());
+        assert!(state.cached_plans.is_empty());
+        assert!(!dir.path().exists());
     }
 
     #[test]

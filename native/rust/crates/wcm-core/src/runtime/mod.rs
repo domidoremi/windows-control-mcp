@@ -4,6 +4,8 @@ mod isolation_tools;
 mod orchestration_tools;
 mod target_tools;
 
+pub use core_tools::observation_schema_message;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, RwLock, Weak};
