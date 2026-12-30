@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.14.2](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.15.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -102,6 +102,22 @@ With `workflow.run` enabled (off by default), set `sessionFromStep` to the zero-
 `dryRun: true` previews `data.sessionBindings`. On execution, `evidence.stepReceipts` includes read cursors (`eventCursor` or `nextCursor`), not the full event list. Schedule `observe.stop` explicitly. A failure skips later steps, including stop. Use `evidence.observationSessionIds` (or `evidence.priorFailure.observationSessionIds` on a refused retry) to stop any remaining sessions. IDs are historical; replay does not reopen sessions.
 
 Preflight checks the steps after recovery patches, before any step runs. Do not combine `cachedOnly: true` with `refresh: true` or `includeFrameDiff: true`. A frame comparison using `sessionFromStep` requires a `windowHandleHash` on the snapshot or its referenced start (including `hints.windowHandleHash`). Only frame comparisons allow `background_wake`.
+
+### Wait for a control in the session window
+
+Replace `<windowHandleHash>` with a value from `window.list` and adjust the button name. A bound wait reuses the UIA subscription. Signals trigger a fresh read without consuming events. If the subscription fails, the workflow stops instead of switching to polling.
+
+```json
+{
+  "steps": [
+    {"tool":"observe.start","arguments":{"includeUiaEvents":true,"windowHandleHash":"<windowHandleHash>","includeWindowSummary":false}},
+    {"tool":"observe.waitFor","sessionFromStep":0,"arguments":{"condition":"uia_present","query":{"name":"Save","controlType":"Button"},"timeoutMs":5000}},
+    {"tool":"observe.stop","sessionFromStep":0}
+  ]
+}
+```
+
+Only `uia_present`, `uia_absent` and `uia_toggle_state` support this binding. Omit the window hash on the wait or match the start window. Set `eventFallbackMs` at least as high as `intervalMs`. A timeout skips the stop step; use the session ID from the failure receipt to stop it.
 
 ## Check a window after an action
 

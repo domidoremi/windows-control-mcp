@@ -255,6 +255,13 @@ struct WaitCondition<'a> {
     channel_threshold: u8,
 }
 
+pub(super) const WAIT_INTERVAL_MS: u64 = 200;
+pub(super) const WAIT_EVENT_FALLBACK_MS: u64 = 2000;
+
+pub(super) fn native_wait_condition(condition: &str) -> bool {
+    matches!(condition, "uia_present" | "uia_absent" | "uia_toggle_state")
+}
+
 impl Runtime {
     pub(super) fn health(&self, tool: &ToolDefinition, started_at: i64) -> JsonObject {
         let visible: Vec<&str> = iter_visible_tools(&self.env).map(|t| t.name).collect();
@@ -1777,7 +1784,7 @@ impl Runtime {
             Ok(value) => value,
             Err(failure) => return failure,
         };
-        let interval_ms = match self.wait_integer_argument(tool, started_at, args, "intervalMs", 200, 50..=2000) {
+        let interval_ms = match self.wait_integer_argument(tool, started_at, args, "intervalMs", WAIT_INTERVAL_MS, 50..=2000) {
             Ok(value) => value,
             Err(failure) => return failure,
         };
@@ -1856,7 +1863,7 @@ impl Runtime {
                 );
             }
         }
-        if matches!(condition, "uia_present" | "uia_absent" | "uia_toggle_state")
+        if native_wait_condition(condition)
             && let Some(raw) = args.get("query")
             && let Some(issue) = crate::schema_validation::validate_against_schema(
                 raw, &crate::catalog::UIA_QUERY_SCHEMA, "$.query",
@@ -1949,7 +1956,7 @@ impl Runtime {
             started_at,
             args,
             "eventFallbackMs",
-            2000,
+            WAIT_EVENT_FALLBACK_MS,
             50..=10000,
         )?;
         let mut pacer = WaitPacer::polling(interval_ms);
@@ -1965,7 +1972,7 @@ impl Runtime {
                 "Native wait requires a nonempty sessionId.",
             ));
         };
-        if !matches!(condition, "uia_present" | "uia_absent" | "uia_toggle_state") {
+        if !native_wait_condition(condition) {
             return Err(self.wait_validation_failure(
                 tool,
                 started_at,

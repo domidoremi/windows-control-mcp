@@ -1116,22 +1116,22 @@ impl Runtime {
                 }
                 // A bound session's hints are known after patching. Do not inspect live
                 // sessions during preflight when the caller supplies a literal sessionId.
-                if step.tool == "observe.snapshot"
-                    && arguments["includeFrameDiff"] == true
-                    && let Some(source) = step.session_from_step
-                    && !step.arguments.contains_key("windowHandleHash")
+                if let Some(source) = step.session_from_step
+                    && let Err((field, message)) = check_bound_observation(
+                        &step.tool, &arguments, &plan.steps[source].arguments,
+                    )
                 {
-                    let start = &plan.steps[source].arguments;
-                    if !start.contains_key("windowHandleHash")
-                        && start.get("hints").and_then(|h| h.get("windowHandleHash")).is_none()
-                    {
-                        return failure(
-                            tool, started_at, "validation_failed",
-                            format!("Workflow step {index} requests a frame without a target window. No steps ran."),
-                            "Set windowHandleHash on observe.snapshot or the referenced observe.start, or omit includeFrameDiff.",
-                            step_evidence(&format!("{path}.windowHandleHash")), false,
-                        );
-                    }
+                    let input_path = if field == "sessionFromStep" {
+                        format!("$.steps[{index}].sessionFromStep")
+                    } else {
+                        format!("{path}.{field}")
+                    };
+                    return failure(
+                        tool, started_at, "validation_failed",
+                        format!("Workflow step {index}: {message} No steps ran."),
+                        "Check the step and the referenced observe.start after recoveryPatches, then preview again.",
+                        step_evidence(&input_path), false,
+                    );
                 }
                 if step.tool == "automation.step"
                     && let Err((code, field, message)) = check_nested_automation(&step.arguments)
@@ -1224,14 +1224,15 @@ impl Runtime {
         let mut exec_dispatched = false;
         let mut side_effect_observed = false;
         for (idx, mut step) in steps.into_iter().enumerate() {
-            // Only a successful start in this execution can supply the required sessionId.
-            if let Some(source) = step.session_from_step
-                && let Some(id) = resource_ids.get("observationSessionIds")
-                    .and_then(|ids| ids.get(source.to_string()))
-            {
-                step.arguments.insert("sessionId".into(), id.clone());
-            }
-            let step_res = self.run_tool(&step.tool, &Value::Object(step.arguments));
+            let step_res = match bind_observation_session(&mut step, &resource_ids) {
+                Ok(()) => self.run_tool(&step.tool, &Value::Object(step.arguments)),
+                Err(source) => failure(
+                    tool, started_at, "internal_error",
+                    format!("No session ID from observe.start at step {source}."),
+                    "Inspect stepReceipts before retrying.",
+                    skipped_plan_evidence(plan_id), false,
+                ),
+            };
             let ok = step_res.get("ok") == Some(&json!(true));
             side_effect_observed |= workflow_step_may_have_side_effect(&step.tool, &step_res);
             if step.tool == "exec.run" && step_res["evidence"]["dispatched"] == true {
@@ -1347,6 +1348,56 @@ impl Runtime {
         ev.insert("auditId".into(), audit_id);
         success(tool, started_at, data, ev)
     }
+}
+
+// Never silently downgrade a bound wait to unscoped polling if a receipt lacks its ID.
+fn bind_observation_session(step: &mut WorkflowStep, ids: &JsonObject) -> Result<(), usize> {
+    let Some(source) = step.session_from_step else { return Ok(()) };
+    let id = ids.get("observationSessionIds")
+        .and_then(|sessions| sessions.get(source.to_string()))
+        .and_then(Value::as_str).filter(|id| !id.trim().is_empty())
+        .ok_or(source)?;
+    step.arguments.insert("sessionId".into(), json!(id));
+    Ok(())
+}
+
+// Both steps already passed schema validation. Direct start hashes override hints,
+// just as they do when the native subscription is registered.
+fn check_bound_observation(
+    tool: &str, args: &Value, start: &JsonObject,
+) -> Result<(), (&'static str, &'static str)> {
+    use super::core_tools::{WAIT_EVENT_FALLBACK_MS, WAIT_INTERVAL_MS, native_wait_condition};
+
+    let window = start.get("windowHandleHash")
+        .or_else(|| start.get("hints")?.get("windowHandleHash"))
+        .and_then(Value::as_str).map(str::trim);
+    if tool == "observe.snapshot" && args["includeFrameDiff"] == true
+        && args.get("windowHandleHash").is_none() && window.is_none()
+    {
+        return Err(("windowHandleHash", "Set windowHandleHash on observe.snapshot or the referenced observe.start, or omit includeFrameDiff."));
+    }
+    if tool != "observe.waitFor" {
+        return Ok(());
+    }
+    if !native_wait_condition(args["condition"].as_str().unwrap_or_default()) {
+        return Err(("condition", "A bound wait requires uia_present, uia_absent or uia_toggle_state."));
+    }
+    let Some(window) = window.filter(|_| start.get("includeUiaEvents") == Some(&Value::Bool(true))) else {
+        return Err(("sessionFromStep", "Reference an observe.start with includeUiaEvents=true and a target window."));
+    };
+    for (field, selected) in [("windowHandleHash", &args["windowHandleHash"]),
+                              ("query.windowHandleHash", &args["query"]["windowHandleHash"])] {
+        if selected.as_str().is_some_and(|hash| !hash.trim().eq_ignore_ascii_case(window)) {
+            return Err((field, "Omit the window hash or use the window from the referenced observe.start."));
+        }
+    }
+    // JSON Schema accepts integral floats as integers, as does the wait runtime.
+    let interval = args["intervalMs"].as_f64().unwrap_or(WAIT_INTERVAL_MS as f64);
+    let fallback = args["eventFallbackMs"].as_f64().unwrap_or(WAIT_EVENT_FALLBACK_MS as f64);
+    if fallback < interval {
+        return Err(("eventFallbackMs", "eventFallbackMs must be at least intervalMs for native UIA waiting."));
+    }
+    Ok(())
 }
 
 // Only static plan checks belong here. A preceding step may still create a replay receipt.
@@ -1723,6 +1774,74 @@ mod tests {
         assert_eq!(result["ok"], true);
         assert_eq!(result["evidence"]["stepsRun"], 2);
         assert_eq!(enabled.state.read().unwrap().targets.len(), 1);
+    }
+
+    #[test]
+    fn workflow_native_wait_binds_only_the_requested_start_receipt() {
+        let mut step = WorkflowStep {
+            tool: "observe.waitFor".to_string(), arguments: JsonObject::new(), session_from_step: Some(1),
+        };
+        let mut ids = JsonObject::new();
+        assert_eq!(bind_observation_session(&mut step, &ids), Err(1));
+        for missing in [Value::Null, json!("  "), json!(1)] {
+            ids.insert("observationSessionIds".into(), json!({"0":"other", "1":missing}));
+            assert_eq!(bind_observation_session(&mut step, &ids), Err(1));
+            assert!(!step.arguments.contains_key("sessionId"));
+        }
+        ids.insert("observationSessionIds".into(), json!({"0":"other", "1":"selected"}));
+        bind_observation_session(&mut step, &ids).unwrap();
+        assert_eq!(step.arguments["sessionId"], "selected");
+    }
+
+    #[test]
+    fn workflow_native_wait_validates_the_patched_subscription_before_running() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-native-wait");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let runtime = Runtime::new(env);
+        let plan = json!({"dryRun":true,"steps":[
+            {"tool":"observe.start", "arguments":{"includeUiaEvents":true,"includeWindowSummary":false,
+                "hints":{"windowHandleHash":" Fixture "}}},
+            {"tool":"observe.waitFor", "sessionFromStep":0, "arguments":{"condition":"uia_present"}},
+            {"tool":"observe.stop", "sessionFromStep":0}
+        ]});
+        for arguments in [
+            json!({"condition":"uia_present", "windowHandleHash":"FIXTURE", "query":{"name":"Save"}}),
+            json!({"condition":"uia_absent", "query":{"windowHandleHash":" fixture "},
+                   "intervalMs":200.0, "eventFallbackMs":200.0}),
+            json!({"condition":"uia_toggle_state", "expectedToggleState":"off", "query":{"automationId":"box"}}),
+        ] {
+            let mut preview = plan.clone();
+            preview["steps"][1]["arguments"] = arguments;
+            let result = runtime.run_tool("workflow.run", &preview);
+            assert_eq!(result["ok"], true, "{result:?}");
+            assert_eq!(result["data"]["sessionBindings"], json!({"1":0,"2":0}));
+        }
+        for (index, patch, field) in [
+            (0, json!({"includeUiaEvents":false}), "sessionFromStep"),
+            (1, json!({"condition":"window_present","query":{"titleContains":"Fixture"}}), "arguments.condition"),
+            (1, json!({"condition":"uia_toggle_state"}), "arguments.expectedToggleState"),
+            (1, json!({"windowHandleHash":" "}), "arguments.windowHandleHash"),
+            (1, json!({"windowHandleHash":"other"}), "arguments.windowHandleHash"),
+            (1, json!({"windowHandleHash":"fixture", "query":{"windowHandleHash":"other"}}), "arguments.query.windowHandleHash"),
+            (1, json!({"eventFallbackMs":199}), "arguments.eventFallbackMs"),
+            (1, json!({"intervalMs":850.0, "eventFallbackMs":849.0}), "arguments.eventFallbackMs"),
+            (1, json!({"sessionId":"other"}), "arguments.sessionId"),
+        ] {
+            for dry_run in [true, false] {
+                let mut args = plan.clone();
+                args["dryRun"] = json!(dry_run);
+                args["recoveryPatches"] = json!([{"stepIndex":index,"arguments":patch}]);
+                let result = runtime.run_tool("workflow.run", &args);
+                assert_eq!(result["error"]["code"], "validation_failed", "{args}");
+                assert_eq!(result["evidence"]["inputPath"], format!("$.steps[1].{field}"));
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert_eq!(result["evidence"]["dispatched"], false);
+            }
+        }
+        assert!(runtime.state.read().unwrap().sessions.is_empty());
+        assert!(!dir.path().exists());
     }
 
     #[test]
