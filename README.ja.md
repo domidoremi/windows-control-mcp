@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.14.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.14.2](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -100,6 +100,8 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 ```
 
 `dryRun: true` で `data.sessionBindings` に参照関係が表示されます。実行時の `evidence.stepReceipts` には読み取りカーソル（`eventCursor` または `nextCursor`）が含まれ、イベント一覧は含まれません。`observe.stop` は明示的に指定します。途中で失敗すると停止を含む後続のステップは実行されません。`evidence.observationSessionIds`（再試行が拒否された場合は `evidence.priorFailure.observationSessionIds`）を使って残りのセッションを停止してください。ID は履歴であり、リプレイでセッションは再作成されません。
+
+復旧パッチ適用後、最初のステップを実行する前に引数を検証します。`cachedOnly: true` は `refresh: true` または `includeFrameDiff: true` と併用できません。`sessionFromStep` でフレームを比較する場合、スナップショットまたは参照先の開始ステップに `windowHandleHash` を指定します（開始時は `hints.windowHandleHash` も使用可能）。`background_wake` はフレーム比較時のみ使用できます。
 
 ## 操作後のウィンドウ状態を確認する
 

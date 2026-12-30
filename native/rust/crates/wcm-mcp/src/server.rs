@@ -188,11 +188,13 @@ impl<'a> Server<'a> {
         let raw = if let Some(tool) = visible_mcp_tool_by_name(name, self.runtime.env())
             && let Some(issue) = validate_against_schema(arguments, &tool.input_schema, "$")
         {
+            let message = wcm_core::runtime::observation_schema_message(name, &issue, "$")
+                .unwrap_or_else(|| "MCP tool arguments do not match the published input schema.".into());
             failure(
                 tool,
                 now_ms(),
                 "validation_failed",
-                "MCP tool arguments do not match the published input schema.",
+                message,
                 "Fix the reported input path and retry the tool call.",
                 validation_failure_evidence(tool, arguments, &issue),
                 false,

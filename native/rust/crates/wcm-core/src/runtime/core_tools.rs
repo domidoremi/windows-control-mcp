@@ -16,6 +16,31 @@ use crate::types::{JsonObject, ToolDefinition};
 
 use super::{ObservationSession, Runtime, SessionStoreFailure};
 
+const NATIVE_START_WINDOW_REQUIRED: &str =
+    "observe.start(includeUiaEvents=true) requires windowHandleHash.";
+const SNAPSHOT_CACHE_REQUIREMENTS: &str =
+    "observe.snapshot.cachedOnly must be boolean and requires refresh=false and includeFrameDiff=false when true.";
+const EVENTS_CACHE_REQUIREMENTS: &str =
+    "observe.events.cachedOnly must be boolean and cannot be true with refresh=true.";
+const SNAPSHOT_WAKE_REQUIREMENTS: &str =
+    "observe.snapshot.minimizedStrategy must be report_only or background_wake. Background wake requires includeFrameDiff=true.";
+
+/// Preserve runtime diagnostics when MCP or workflow preflight rejects a call first.
+pub fn observation_schema_message(
+    name: &str, issue: &crate::schema_validation::SchemaValidationIssue, root: &str,
+) -> Option<String> {
+    let message = match (name, issue.path.strip_prefix(root)?, issue.reason.as_str()) {
+        ("observe.snapshot" | "observe.events" | "observe.stop", ".sessionId", _) =>
+            return Some(format!("{name} requires a non-empty string sessionId.")),
+        ("observe.start", ".windowHandleHash", "required") => NATIVE_START_WINDOW_REQUIRED,
+        ("observe.snapshot", ".cachedOnly", "const") => SNAPSHOT_CACHE_REQUIREMENTS,
+        ("observe.events", ".cachedOnly", "const") => EVENTS_CACHE_REQUIREMENTS,
+        ("observe.snapshot", ".minimizedStrategy", "const") => SNAPSHOT_WAKE_REQUIREMENTS,
+        _ => return None,
+    };
+    Some(message.into())
+}
+
 const NATIVE_CLEANUP_CAPACITY_NEXT_ACTION: &str = concat!(
     "Stop an active UIA observation by its sessionId, or retry observe.stop for a known pending sessionId. ",
     "If no sessionId is available, wait until native cleanup releases a capacity slot; an in-flight start completing may retain its slot.",
@@ -565,7 +590,7 @@ impl Runtime {
                 tool,
                 started_at,
                 "$.windowHandleHash",
-                "observe.start(includeUiaEvents=true) requires windowHandleHash.",
+                NATIVE_START_WINDOW_REQUIRED,
             );
         }
         if let Some(hash) = &uia_hash {
@@ -1167,7 +1192,7 @@ impl Runtime {
             Some(Value::Bool(true)) if !refresh && !include_frame_diff => true,
             _ => return self.observe_read_validation_failure(
                 tool, started_at, "$.cachedOnly",
-                "observe.snapshot.cachedOnly must be boolean and requires refresh=false and includeFrameDiff=false when true.",
+                SNAPSHOT_CACHE_REQUIREMENTS,
             ),
         };
         let minimized_strategy = match args.get("minimizedStrategy") {
@@ -1179,7 +1204,7 @@ impl Runtime {
             Some(_) => {
                 return self.observe_read_validation_failure(
                     tool, started_at, "$.minimizedStrategy",
-                    "observe.snapshot.minimizedStrategy must be report_only or background_wake. Background wake requires includeFrameDiff=true.",
+                    SNAPSHOT_WAKE_REQUIREMENTS,
                 );
             }
         };
@@ -1441,7 +1466,7 @@ impl Runtime {
             Some(Value::Bool(true)) if !refresh => true,
             _ => return self.observe_read_validation_failure(
                 tool, started_at, "$.cachedOnly",
-                "observe.events.cachedOnly must be boolean and cannot be true with refresh=true.",
+                EVENTS_CACHE_REQUIREMENTS,
             ),
         };
         // Keep a page for failure receipts, not a copy of all events and windows.
