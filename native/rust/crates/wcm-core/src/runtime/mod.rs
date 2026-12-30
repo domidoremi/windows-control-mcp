@@ -9,6 +9,7 @@ pub use core_tools::observation_schema_message;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -138,6 +139,7 @@ struct RuntimeState {
     cached_plans: HashMap<String, CachedPlan>,
     cached_plan_order: Vec<String>,
     last_screenshot_at: i64,
+    last_screenshot_completed: Option<Instant>,
     screenshot_in_flight: bool,
 }
 
@@ -486,8 +488,21 @@ impl Runtime {
     }
 
     pub fn set_last_screenshot_timestamp(&self, timestamp: i64) {
+        // Translate an externally supplied wall timestamp once. Even a future
+        // timestamp must not block the runtime for more than one interval.
+        let age_ms = now_ms().saturating_sub(timestamp).max(0);
+        let completed = if timestamp > 0 && age_ms < SCREENSHOT_MIN_INTERVAL_MS {
+            Instant::now().checked_sub(Duration::from_millis(age_ms as u64))
+        } else {
+            None
+        };
+        self.set_screenshot_time(timestamp, completed);
+    }
+
+    fn set_screenshot_time(&self, timestamp: i64, completed: Option<Instant>) {
         if let Ok(mut guard) = self.state.write() {
             guard.last_screenshot_at = timestamp;
+            guard.last_screenshot_completed = completed;
         }
     }
 
