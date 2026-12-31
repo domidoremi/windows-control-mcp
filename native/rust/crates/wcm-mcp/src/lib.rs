@@ -3314,6 +3314,8 @@ mod tests {
             json!({"condition":"uia_present", "query":query}),
             json!({"condition":"uia_absent", "query":query}),
             json!({"condition":"uia_disabled", "query":query}),
+            json!({"condition":"uia_onscreen", "query":query}),
+            json!({"condition":"uia_offscreen", "query":query}),
             json!({"condition":"uia_toggle_state", "query":query, "expectedToggleState":"off"}),
             json!({"condition":"uia_toggle_state", "query":query, "expectedToggleState":"on"}),
             json!({"condition":"uia_toggle_state", "query":query, "expectedToggleState":"indeterminate"}),
@@ -3332,6 +3334,8 @@ mod tests {
 
         let mut invalid = vec![
             (toggle, "expectedToggleState"),
+            (json!({"condition":"uia_offscreen", "query":{"name":"Save"}}), "query.windowHandleHash"),
+            (json!({"condition":"uia_onscreen", "query":{"windowHandleHash":"w"}}), "query"),
             (json!({"condition":"uia_absent", "query":{"windowHandleHash":"w"}}), "query"),
             (json!({"condition":"uia_present", "query":{"automationId":"save"}}), "query.windowHandleHash"),
             (json!({"condition":"uia_absent", "query":query, "expectedToggleState":"off"}), "expectedToggleState"),

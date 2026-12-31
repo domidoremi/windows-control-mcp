@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.45.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.46.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -238,9 +238,11 @@ Replace `<windowHandleHash>` with a value from `window.list` and adjust the butt
 }
 ```
 
-Only `uia_present`, `uia_absent`, `uia_toggle_state`, `uia_enabled` and `uia_disabled` support this binding. Omit the window hash on the wait or match the start window. Set `eventFallbackMs` at least as high as `intervalMs`. If the wait fails, `alwaysRun: true` still attempts to stop the session. Check `evidence.observationStops` for the outcome.
+Only `uia_present`, `uia_absent`, `uia_toggle_state`, `uia_enabled`, `uia_disabled`, `uia_onscreen` and `uia_offscreen` support this binding. Omit the window hash on the wait or match the start window. Set `eventFallbackMs` at least as high as `intervalMs`. If the wait fails, `alwaysRun: true` still attempts to stop the session. Check `evidence.observationStops` for the outcome.
 
 If Save is visible before it becomes available, replace the wait step’s `condition` with `uia_enabled`. Use `uia_disabled` for the reverse. Both require a window (or native session) and a control selector such as `automationId` or `nameExact`. Without a session, `observe.waitFor` polls the window. A missing control keeps the wait pending; an unreadable property fails the wait. Inspect `evidence.isEnabled` and `evidence.enabledObservation`. A match confirms the sampled state only, not a click or a successful save.
+
+After scrolling a form, use `uia_onscreen` to wait for the same selector to report `IsOffscreen=false`, or `uia_offscreen` for `true`. Both use the same scope and selector rules as `uia_enabled`. Inspect `evidence.isOffscreen` and `evidence.offscreenObservation`. Neither wait scrolls the control into view. A missing control stays pending, and an onscreen reading does not guarantee an unobstructed or clickable control.
 
 ### Resolve a target in the same window
 
@@ -287,7 +289,7 @@ To wait for a control, set `verify.expected` as shown below. Replace the hash wi
 
 Use `uia_present` to wait for a matching control or `uia_absent` to wait until a complete search finds no match. Losing the window or failing to read the tree does not confirm absence. For example, use `uia_absent` with the progress indicator's `automationId` to wait for it to disappear.
 
-Use `uia_disabled` for a disabled control, or `uia_toggle_state` with `expectedToggleState` set to `on`, `off` or `indeterminate`. All five UIA conditions require `query.windowHandleHash` and a control selector. These checks poll without a session, input, capture or wake. A missing control does not count as disabled.
+Use `uia_disabled` for a disabled control, or `uia_toggle_state` with `expectedToggleState` set to `on`, `off` or `indeterminate`. `uia_onscreen` and `uia_offscreen` also work here. All seven UIA conditions require `query.windowHandleHash` and a control selector. These checks poll without a session, input, capture or wake. A missing control does not count as disabled.
 
 The wait uses one of the four steps, after the action and optional preview, before an optional screenshot. A timeout stops the screenshot. Check `evidence.conditionResult` and `actionResult` separately. `conditionVerified: true` confirms what was observed, not which action caused it. Replay returns the historical result. If the action may have run, retry only `observe.waitFor` with the same condition arguments.
 

@@ -1451,13 +1451,23 @@ mod imp {
         identity_lost: bool,
     }
 
+    impl StateProperty {
+        fn control_flag(self) -> Option<(UIA_PROPERTY_ID, &'static str)> {
+            match self {
+                Self::Enabled => Some((UIA_IsEnabledPropertyId, "IsEnabled")),
+                Self::Offscreen => Some((UIA_IsOffscreenPropertyId, "IsOffscreen")),
+                Self::Toggle => None,
+            }
+        }
+    }
+
     #[derive(Default)]
     struct StateObservation {
         property: StateProperty,
         read_attempted: bool,
         read_completed: bool,
         raw_state: Option<i32>,
-        enabled: Option<bool>,
+        flag: Option<bool>,
         hresult: Option<i32>,
         error: Option<String>,
     }
@@ -1470,13 +1480,13 @@ mod imp {
             uia_error("provider_unavailable", message, self.property.action())
         }
 
-        fn complete_enabled(&mut self, result: windows::core::Result<VARIANT>) -> Result<(), ProviderError> {
+        fn complete_flag(&mut self, name: &str, result: windows::core::Result<VARIANT>) -> Result<(), ProviderError> {
             self.read_attempted = true;
-            let value = result.map_err(|error| self.failed("GetCurrentPropertyValueEx(IsEnabled)", error))?;
-            self.enabled = strict_bool(value);
-            if self.enabled.is_none() {
-                let message = "UIA IsEnabled is unsupported or did not return a boolean.";
-                self.error = Some(message.into());
+            let value = result.map_err(|error| self.failed(&format!("GetCurrentPropertyValueEx({name})"), error))?;
+            self.flag = strict_bool(value);
+            if self.flag.is_none() {
+                let message = format!("UIA {name} is unsupported or did not return a boolean.");
+                self.error = Some(message.clone());
                 return Err(uia_error("provider_unavailable", message, self.property.action()));
             }
             self.read_completed = true;
@@ -1568,9 +1578,9 @@ mod imp {
                 payload.insert("targetResolved".into(), json!(true));
                 payload.insert("latencyMs".into(), json!(latency_ms));
                 outcome.insert_evidence(payload);
-                if matches!(observation.property, StateProperty::Enabled) {
-                    return observation.complete_enabled(unsafe {
-                        resolved.element.GetCurrentPropertyValueEx(UIA_IsEnabledPropertyId, true)
+                if let Some((id, name)) = observation.property.control_flag() {
+                    return observation.complete_flag(name, unsafe {
+                        resolved.element.GetCurrentPropertyValueEx(id, true)
                     });
                 }
                 let pattern = unsafe {
@@ -1650,13 +1660,13 @@ mod imp {
                 json!(observation.raw_state.and_then(|raw| toggle_state_name(ToggleState(raw)))),
                 json!(observation.raw_state),
             ),
-            StateProperty::Enabled => {
+            StateProperty::Enabled | StateProperty::Offscreen => {
                 // Replace the best-effort target summary with this sample, including null on failure.
-                let enabled = json!(observation.enabled);
+                let flag = json!(observation.flag);
                 if let Some(target) = payload.get_mut("target").and_then(Value::as_object_mut) {
-                    target.insert("isEnabled".into(), enabled.clone());
+                    target.insert(property.field().into(), flag.clone());
                 }
-                (enabled.clone(), enabled)
+                (flag.clone(), flag)
             }
         };
         payload.insert("ok".into(), json!(state_read));
@@ -2587,47 +2597,72 @@ mod imp {
 
         #[test]
         fn enabled_reader_requires_a_real_boolean_and_never_uses_the_target_default() {
-            for enabled in [false, true] {
-                let mut observation = StateObservation { property: StateProperty::Enabled, ..Default::default() };
-                observation.complete_enabled(Ok(VARIANT::from(enabled))).unwrap();
+            assert_flag_reader(StateProperty::Enabled, "isEnabled", "enabledObservation", "read_enabled");
+        }
+
+        #[test]
+        fn offscreen_reader_requires_a_real_boolean_and_revokes_stale_samples() {
+            assert_eq!(StateProperty::Offscreen.control_flag(), Some((UIA_IsOffscreenPropertyId, "IsOffscreen")));
+            assert_flag_reader(StateProperty::Offscreen, "isOffscreen", "offscreenObservation", "read_offscreen");
+        }
+
+        fn assert_flag_reader(property: StateProperty, field: &str, key: &str, action: &str) {
+            let (_, name) = property.control_flag().unwrap();
+            for flag in [false, true] {
+                let mut observation = StateObservation { property, ..Default::default() };
+                observation.complete_flag(name, Ok(VARIANT::from(flag))).unwrap();
                 let mut sample = state_payload(true);
-                sample.get_mut("target").unwrap()["isEnabled"] = json!(!enabled);
+                sample.get_mut("target").unwrap()[field] = json!(!flag);
                 let payload = finish_state_read(Ok(sample), &observation, 11).unwrap();
-                assert_eq!(payload["isEnabled"], enabled);
-                assert_eq!(payload["target"]["isEnabled"], enabled);
-                assert_eq!(payload["enabledObservation"]["rawState"], enabled);
-                assert_eq!(payload["enabledObservation"]["readCompleted"], true);
+                assert_eq!(payload["action"], action);
+                assert_eq!(payload[field], flag);
+                assert_eq!(payload["target"][field], flag);
+                assert_eq!(payload[key]["method"], format!("IUIAutomationElement.GetCurrentPropertyValueEx({name}, true)"));
+                assert_eq!(payload[key]["rawState"], flag);
+                assert_eq!(payload[key]["readCompleted"], true);
                 assert!(!payload.contains_key("toggleState"));
                 assert_state_read_only(&payload);
 
                 let lost = finish_state_read(Ok(state_payload(false)), &observation, 12).unwrap_err();
                 assert_eq!(lost.code, "stale_target");
                 assert!(!lost.payload.contains_key("target"));
-                assert_eq!(lost.payload["isEnabled"], Value::Null);
-                assert_eq!(lost.payload["enabledObservation"]["rawState"], enabled);
+                assert_eq!(lost.payload[field], Value::Null);
+                assert_eq!(lost.payload[key]["rawState"], flag);
                 assert_eq!(lost.payload["observationCompleted"], false);
             }
         }
 
         #[test]
         fn enabled_reader_rejects_missing_non_boolean_and_failed_readbacks() {
+            assert_flag_read_failures(StateProperty::Enabled, "isEnabled", "enabledObservation");
+        }
+
+        #[test]
+        fn offscreen_reader_rejects_missing_non_boolean_and_failed_readbacks() {
+            assert_flag_read_failures(StateProperty::Offscreen, "isOffscreen", "offscreenObservation");
+        }
+
+        fn assert_flag_read_failures(property: StateProperty, field: &str, key: &str) {
+            let (_, name) = property.control_flag().unwrap();
             let hresult = windows::core::HRESULT(-2_147_467_259);
             for result in [Ok(VARIANT::default()), Ok(VARIANT::from(0i32)), Ok(VARIANT::from(1i32)),
                            Err(windows::core::Error::from_hresult(hresult))] {
                 let failed = result.is_err();
-                let mut observation = StateObservation { property: StateProperty::Enabled, ..Default::default() };
-                let mut err = observation.complete_enabled(result).unwrap_err();
+                let mut observation = StateObservation { property, ..Default::default() };
+                let mut err = observation.complete_flag(name, result).unwrap_err();
                 err.payload.extend(state_payload(true));
-                err.payload.get_mut("target").unwrap()["isEnabled"] = json!(false);
+                err.payload.get_mut("target").unwrap()[field] = json!(false);
                 let err = finish_state_read(Err(err), &observation, 9).unwrap_err();
                 assert_eq!(err.code, "provider_unavailable");
                 let payload = err.payload;
-                assert_eq!(payload["isEnabled"], Value::Null);
-                assert_eq!(payload["target"]["isEnabled"], Value::Null);
+                assert_eq!(payload[field], Value::Null);
+                assert_eq!(payload["target"][field], Value::Null);
                 assert_eq!(payload["observationCompleted"], false);
-                assert_eq!(payload["enabledObservation"]["readAttempted"], true);
-                assert_eq!(payload["enabledObservation"]["readCompleted"], false);
-                assert_eq!(payload["enabledObservation"]["hresult"], json!(failed.then_some(hresult.0)));
+                assert_eq!(payload[key]["readAttempted"], true);
+                assert_eq!(payload[key]["readCompleted"], false);
+                assert_eq!(payload[key]["rawState"], Value::Null);
+                assert_eq!(payload[key]["hresult"], json!(failed.then_some(hresult.0)));
+                assert!(payload[key]["error"].as_str().unwrap().contains(name));
                 assert_state_read_only(&payload);
             }
         }
@@ -3734,6 +3769,7 @@ pub(crate) enum StateProperty {
     #[default]
     Toggle,
     Enabled,
+    Offscreen,
 }
 
 impl StateProperty {
@@ -3741,6 +3777,7 @@ impl StateProperty {
         match self {
             Self::Toggle => "read_toggle_state",
             Self::Enabled => "read_enabled",
+            Self::Offscreen => "read_offscreen",
         }
     }
 
@@ -3748,6 +3785,7 @@ impl StateProperty {
         match self {
             Self::Toggle => "IUIAutomationTogglePattern.CurrentToggleState",
             Self::Enabled => "IUIAutomationElement.GetCurrentPropertyValueEx(IsEnabled, true)",
+            Self::Offscreen => "IUIAutomationElement.GetCurrentPropertyValueEx(IsOffscreen, true)",
         }
     }
 
@@ -3755,6 +3793,7 @@ impl StateProperty {
         match self {
             Self::Toggle => "toggleState",
             Self::Enabled => "isEnabled",
+            Self::Offscreen => "isOffscreen",
         }
     }
 
@@ -3762,6 +3801,7 @@ impl StateProperty {
         match self {
             Self::Toggle => "toggleStateObservation",
             Self::Enabled => "enabledObservation",
+            Self::Offscreen => "offscreenObservation",
         }
     }
 }

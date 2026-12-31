@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.45.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.46.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -238,9 +238,11 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 }
 ```
 
-仅 `uia_present`、`uia_absent`、`uia_toggle_state`、`uia_enabled` 和 `uia_disabled` 支持这种绑定。等待步骤可省略窗口哈希；如果指定，须与启动步骤一致。`eventFallbackMs` 不能小于 `intervalMs`。等待失败时，`alwaysRun: true` 仍会尝试停止会话。可在 `evidence.observationStops` 中查看结果。
+仅 `uia_present`、`uia_absent`、`uia_toggle_state`、`uia_enabled`、`uia_disabled`、`uia_onscreen` 和 `uia_offscreen` 支持这种绑定。等待步骤可省略窗口哈希；如果指定，须与启动步骤一致。`eventFallbackMs` 不能小于 `intervalMs`。等待失败时，`alwaysRun: true` 仍会尝试停止会话。可在 `evidence.observationStops` 中查看结果。
 
 如果“保存”按钮已经出现但暂时不能点击，将示例中等待步骤的 `condition` 改为 `uia_enabled`。等待按钮被禁用时用 `uia_disabled`。这两个条件都需要指定窗口或原生会话，并提供 `automationId`、`nameExact` 等控件选择器。不使用会话时，`observe.waitFor` 轮询指定窗口。暂未找到控件会继续等待，属性读不到会返回错误。可在 `evidence.isEnabled` 和 `evidence.enabledObservation` 中查看读数。匹配只确认采样时的状态，不代表执行过点击或保存成功。
+
+滚动表单后，可用 `uia_onscreen` 等待目标控件报告 `IsOffscreen=false`，或用 `uia_offscreen` 等待 `true`。窗口范围与选择器要求同 `uia_enabled`。读数见 `evidence.isOffscreen` 和 `evidence.offscreenObservation`。等待本身不会滚动页面。找不到控件时会继续等待，报告在屏内也不代表控件未被遮挡或可以点击。
 
 ### 在同一窗口中定位目标
 
@@ -287,7 +289,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 使用 `uia_present` 等待匹配的控件出现，或用 `uia_absent` 等待完整搜索确认无匹配项。例如，可用进度条的 `automationId` 配合 `uia_absent` 等待进度条消失。窗口丢失或控件树读取失败不能证明控件已消失。
 
-要等待控件禁用，使用 `uia_disabled`；要等待开关状态，使用 `uia_toggle_state`，并指定 `expectedToggleState` 为 `on`、`off` 或 `indeterminate`。五种 UIA 条件都要求 `query.windowHandleHash` 和控件选择器。检查只做轮询，不使用会话、不派发输入、不截图、不唤醒窗口。找不到控件不算禁用。
+要等待控件禁用，使用 `uia_disabled`；要等待开关状态，使用 `uia_toggle_state`，并指定 `expectedToggleState` 为 `on`、`off` 或 `indeterminate`。也可用 `uia_onscreen` 或 `uia_offscreen` 检查控件是否离屏。七种 UIA 条件都要求 `query.windowHandleHash` 和控件选择器。检查只做轮询，不使用会话、不派发输入、不截图、不唤醒窗口。找不到控件不算禁用。
 
 等待占用四步预算中的一步，在动作和可选预览之后、可选截图之前执行。超时会跳过截图。分别检查 `evidence.conditionResult` 和 `actionResult`。`conditionVerified: true` 只确认观察时的状态，不能证明该状态由本次动作引起。重放返回历史结果。如果动作可能已派发，仅使用相同的条件参数重试 `observe.waitFor`。
 

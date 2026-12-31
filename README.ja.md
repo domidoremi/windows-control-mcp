@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.45.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.46.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -238,9 +238,11 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 }
 ```
 
-この参照を利用できる条件は `uia_present`、`uia_absent`、`uia_toggle_state`、`uia_enabled`、`uia_disabled` です。待機時のウィンドウハッシュは省略するか、開始時と同じ値を指定します。`eventFallbackMs` は `intervalMs` 以上に設定します。待機に失敗しても `alwaysRun: true` によりセッションの停止を試みます。結果は `evidence.observationStops` で確認できます。
+この参照を利用できる条件は `uia_present`、`uia_absent`、`uia_toggle_state`、`uia_enabled`、`uia_disabled`、`uia_onscreen`、`uia_offscreen` です。待機時のウィンドウハッシュは省略するか、開始時と同じ値を指定します。`eventFallbackMs` は `intervalMs` 以上に設定します。待機に失敗しても `alwaysRun: true` によりセッションの停止を試みます。結果は `evidence.observationStops` で確認できます。
 
 「保存」ボタンが表示されてもまだ使えない場合は、待機ステップの `condition` を `uia_enabled` に変更します。無効になるまで待つ場合は `uia_disabled` を指定します。どちらもウィンドウまたはネイティブセッションと、`automationId` や `nameExact` などのコントロールセレクターが必要です。セッションがない場合、`observe.waitFor` は対象ウィンドウをポーリングします。コントロールが見つからない場合は待機を続け、プロパティを取得できない場合はエラーを返します。読み取り結果は `evidence.isEnabled` と `evidence.enabledObservation` に残ります。一致は取得時の状態だけを示し、クリックの実行や保存の成功は確認しません。
+
+フォームをスクロールした後は、`uia_onscreen` で対象の `IsOffscreen=false` を、`uia_offscreen` で `true` を待ちます。ウィンドウとセレクターの指定方法は `uia_enabled` と同じです。結果は `evidence.isOffscreen` と `evidence.offscreenObservation` で確認できます。待機自体はスクロールしません。対象が見つからない場合は待機を続けます。画面内という判定は、他のウィンドウに隠れていないことやクリックできることを保証しません。
 
 ### 同じウィンドウ内でターゲットを特定する
 
@@ -287,7 +289,7 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 
 一致するコントロールの出現を待つには `uia_present`、検索が完了して一致がないことを確認するには `uia_absent` を指定します。例えば、進捗バーの `automationId` と `uia_absent` を組み合わせると、バーが消えるまで待機できます。対象ウィンドウの消失やツリーの読み取り失敗は不在の証明になりません。
 
-無効になるのを待つ場合は `uia_disabled`、トグル状態を待つ場合は `uia_toggle_state` と `expectedToggleState`（`on`、`off`、`indeterminate`）を指定します。5 つの UIA 条件はいずれも `query.windowHandleHash` とコントロールのセレクターが必要です。セッションを使わずにポーリングし、入力、画面取得、ウィンドウの復帰は行いません。見つからないコントロールを無効とは判定しません。
+無効になるのを待つ場合は `uia_disabled`、トグル状態を待つ場合は `uia_toggle_state` と `expectedToggleState`（`on`、`off`、`indeterminate`）を指定します。`uia_onscreen` と `uia_offscreen` も指定できます。7 つの UIA 条件はいずれも `query.windowHandleHash` とコントロールのセレクターが必要です。セッションを使わずにポーリングし、入力、画面取得、ウィンドウの復帰は行いません。見つからないコントロールを無効とは判定しません。
 
 待機は最大 4 ステップのうち 1 ステップを使い、操作と任意のプレビューの後、任意の画面取得の前に実行されます。タイムアウトすると画面取得は行いません。`evidence.conditionResult` と `actionResult` は別々に確認してください。`conditionVerified: true` は観測時の状態を示し、操作との因果関係は証明しません。再生時は過去の結果を返します。操作が送信された可能性がある場合、同じ条件で `observe.waitFor` のみを再試行します。
 
