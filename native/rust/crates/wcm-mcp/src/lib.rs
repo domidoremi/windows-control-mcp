@@ -554,26 +554,31 @@ mod tests {
     }
 
     #[test]
-    fn window_list_accepts_class_names_and_rejects_invalid_values_before_enumeration() {
+    fn window_list_accepts_class_and_process_names_and_rejects_invalid_values_before_enumeration() {
         let tool = wcm_core::tool_by_name("window.list").unwrap();
         for args in [
             json!({"className": "#32770"}),
             json!({"className": "Report Window", "processId": 42, "titleContains": "Report"}),
+            json!({"processName": " Report Editor "}),
+            json!({"className": "Report Window", "processName": "Editor", "processId": 42, "titleContains": "Report"}),
         ] {
             assert!(schema_validation::validate_mcp_tool_arguments(&tool, &args).is_none(), "{args}");
         }
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);
-        for value in [json!(""), json!(" \t "), json!(42), json!(false), Value::Null] {
-            let args = json!({"className": value});
-            let issue = schema_validation::validate_mcp_tool_arguments(&tool, &args).unwrap();
-            assert_eq!(issue.path, "$.className", "{args}");
-            let params = json!({"name": "window.list", "arguments": args});
-            let response = server.handle(json!(1), "tools/call", &params);
-            let failure = &response["result"]["structuredContent"];
-            assert_eq!(failure["error"]["code"], "validation_failed", "{args}");
-            assert_eq!(failure["evidence"]["inputPath"], "$.className");
-            assert_eq!(failure["evidence"]["windowEnumerationAttempted"], false);
+        for field in ["className", "processName"] {
+            let path = format!("$.{field}");
+            for value in [json!(""), json!(" \t "), json!(42), json!(false), Value::Null] {
+                let args = json!({(field): value});
+                let issue = schema_validation::validate_mcp_tool_arguments(&tool, &args).unwrap();
+                assert_eq!(issue.path, path, "{args}");
+                let params = json!({"name": "window.list", "arguments": args});
+                let response = server.handle(json!(1), "tools/call", &params);
+                let failure = &response["result"]["structuredContent"];
+                assert_eq!(failure["error"]["code"], "validation_failed", "{args}");
+                assert_eq!(failure["evidence"]["inputPath"], path);
+                assert_eq!(failure["evidence"]["windowEnumerationAttempted"], false);
+            }
         }
     }
 
@@ -2446,7 +2451,7 @@ mod tests {
         assert_eq!(preview(&args)["error"]["code"], "validation_failed");
         for filter in [
             json!({"processId":42}), json!({"titleContains":"Report"}),
-            json!({"titleExact":"Report"}), json!({"className":"#32770"}),
+            json!({"titleExact":"Report"}), json!({"processName":"Editor"}), json!({"className":"#32770"}),
         ] {
             args["steps"][0]["arguments"] = filter;
             let plan = preview(&args);
@@ -2454,6 +2459,11 @@ mod tests {
             assert_eq!(plan["data"]["windowBindings"], json!({"1":0}));
             assert_eq!(plan["data"]["sessionBindings"], json!({"2":1, "3":1}));
         }
+        let mut blank = args.clone();
+        blank["steps"][0]["arguments"] = json!({"processName":" \t "});
+        let rejected = preview(&blank);
+        assert_eq!(rejected["error"]["code"], "validation_failed");
+        assert_eq!(rejected["evidence"]["inputPath"], "$.steps[0].arguments.processName");
         for field in ["requestKey", "windowHandleHash"] {
             let mut conflict = args.clone();
             conflict["steps"][1]["arguments"][field] = json!("fixture");

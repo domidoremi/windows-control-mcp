@@ -3366,6 +3366,7 @@ fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::provide
         Some(hash) => window::window_list_by_hash(hash),
         None => window::window_wait_candidates(
             window::TitleFilter::from_query(query), process_id, query.get("className").and_then(Value::as_str),
+            query.get("processName").and_then(Value::as_str),
         ),
     }.map_err(|mut error| {
         mark_window_wait_read(&mut error.payload);
