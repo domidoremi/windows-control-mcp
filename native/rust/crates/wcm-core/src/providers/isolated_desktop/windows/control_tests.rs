@@ -239,6 +239,12 @@ fn owned_desktop_native_capture_and_semantic_probe() {
             let button = found["target"].as_object().ok_or_else(|| {
                 ProviderError::unavailable("Controlled UIA query did not return a target.")
             })?;
+            if discovered["isEnabled"] != true || discovered["isOffscreen"].as_bool().is_none()
+                || button.get("isEnabled") != discovered.get("isEnabled")
+                || button.get("isOffscreen") != discovered.get("isOffscreen")
+            {
+                return Err(ProviderError::new("verification_failed", "Button state differed from discovery.", listed));
+            }
             let exact = runtime.run_tool("target.resolve", &json!({
                 "kind":"uia", "windowHandleHash":hash, "timeoutMs":1_000,
                 "query":{"controlType":"Button", "nameExact":"Commit marker"},

@@ -714,7 +714,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "target.list",
             title: "List UIA Controls",
-            description: "List UIA descendants of a specific window without reading Value, caching targets or performing actions. Use evidenceLevel=standard for data.controls. Pass nextOffset as offset for the next page. Each call scans the live tree again; positions can change. searchComplete describes the scan, not skipped rows. Call target.resolve with kind=uia, the same windowHandleHash and the selected control's runtimeIdHash in query.runtimeIdHash.",
+            description: "List UIA descendants of a specific window without reading Value, caching targets or performing actions. Use evidenceLevel=standard for data.controls. isEnabled and isOffscreen are snapshots; null means unknown. Neither proves an action can succeed. Pass nextOffset as offset for the next page. Each call scans the live tree again; positions can change. searchComplete describes the scan, not skipped rows. Call target.resolve with kind=uia, the same windowHandleHash and the selected control's runtimeIdHash in query.runtimeIdHash.",
             capability: "target.list",
             provider: "windows-rust",
             risk: ToolRisk::Read,
@@ -743,7 +743,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "target.resolve",
             title: "Resolve Target",
-            description: "Resolve UIA, DOM, OCR, image, guarded point, or window-region targets with evidence. Optional sessionId scopes non-DOM resolution to the explicit windowHandleHash hint of a live observation session; any supplied windowHandleHash must match. It does not consume observation events or extend the session TTL.",
+            description: "Resolve UIA, DOM, OCR, image, guarded point, or window-region targets with evidence. UIA isEnabled and isOffscreen are null if unreadable or unsupported. Optional sessionId scopes non-DOM resolution to the explicit windowHandleHash hint of a live observation session; any supplied windowHandleHash must match. It does not consume observation events or extend the session TTL.",
             capability: "target.resolve",
             provider: "resolver",
             risk: ToolRisk::Observe,

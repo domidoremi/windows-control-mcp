@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.36.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.37.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -129,6 +129,8 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 如果 `target.resolve` 返回 `stale_target` 且 `uiaFailureStage="target_readback"`，表示搜索命中后，回读时某个筛选条件已不匹配或无法确认。用 `evidenceLevel="standard"` 查看 `evidence.mismatchedSelector`。重新调用同一窗口的 `target.list`，确认控件后再定位。
 
 `target.list` 必须显式指定窗口，只列出其后代控件，不读取 UIA `Value`、不执行动作、不缓存目标或生成 `targetId`。可选的 `controlType` 按完整名称匹配，忽略 ASCII 大小写。`limit` 范围为 1–50（默认 20），`timeoutMs` 范围为 50–5000（默认 1000）。
+
+查看 `target.list` 每一行或 `target.resolve` 返回的 UIA 目标中的 `isEnabled`（是否启用）和 `isOffscreen`（是否离屏）。`null` 表示无法读到有效的布尔值。这两个字段只反映读取时的状态，`target.preview` 返回缓存值。需要等待控件启用时，用 `observe.waitFor` 并指定 `condition="uia_enabled"`。
 
 `offset` 范围为 0–1998（默认 0），先按 `controlType` 筛选，再按广度优先顺序跳过指定数量的匹配控件。只有 `data.truncationReason="result_limit"` 表示已确认还有匹配项，并返回 `data.nextOffset`。例如，若该值为 20，保留同一窗口和筛选条件，请求下一页：`{"windowHandleHash":"<windowHandleHash>","controlType":"Button","offset":20,"evidenceLevel":"standard"}`。
 

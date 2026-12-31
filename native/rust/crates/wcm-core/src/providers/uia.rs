@@ -32,11 +32,11 @@ mod imp {
         UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
         UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
         UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
-        UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId,
+        UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
         UIA_IsSelectionItemPatternAvailablePropertyId,
         UIA_ListControlTypeId, UIA_ListItemControlTypeId,
         UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
-        UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
+        UIA_PROPERTY_ID, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
         UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
         UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
         UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
@@ -230,6 +230,24 @@ mod imp {
         patterns
     }
 
+    // Unsupported properties can be reserved COM objects. Do not coerce them or
+    // accept UIA defaults as observations of a disabled or on-screen control.
+    fn strict_bool(value: VARIANT) -> Option<bool> {
+        if value.vt() != VT_BOOL {
+            return None;
+        }
+        bool::try_from(&value).ok()
+    }
+
+    const CONTROL_FLAGS: [(&str, UIA_PROPERTY_ID); 2] = [
+        ("isEnabled", UIA_IsEnabledPropertyId),
+        ("isOffscreen", UIA_IsOffscreenPropertyId),
+    ];
+
+    fn control_flag(el: &IUIAutomationElement, property: UIA_PROPERTY_ID) -> Option<bool> {
+        unsafe { el.GetCurrentPropertyValueEx(property, true) }.ok().and_then(strict_bool)
+    }
+
     fn element_to_target(
         el: &IUIAutomationElement,
         window_handle_hash: Option<&str>,
@@ -250,8 +268,6 @@ mod imp {
             .ok();
         query.check_properties(&automation_id, ctrl_type, &class_name)?;
         let rect = unsafe { el.CurrentBoundingRectangle() }.unwrap_or_default();
-        let is_enabled = unsafe { el.CurrentIsEnabled() }.is_ok_and(|b| b.as_bool());
-        let is_offscreen = unsafe { el.CurrentIsOffscreen() }.is_ok_and(|b| b.as_bool());
         let runtime_id_hash = element_runtime_id_hash(el)?;
 
         let mut target = JsonObject::new();
@@ -273,8 +289,9 @@ mod imp {
             "bounds".to_string(),
             Value::Object(bounds_object(rect.left, rect.top, rect.right, rect.bottom)),
         );
-        target.insert("isEnabled".to_string(), json!(is_enabled));
-        target.insert("isOffscreen".to_string(), json!(is_offscreen));
+        for (key, property) in CONTROL_FLAGS {
+            target.insert(key.into(), json!(control_flag(el, property)));
+        }
         target.insert("supportedPatterns".to_string(), json!(patterns));
         Ok(target)
     }
@@ -1120,7 +1137,7 @@ mod imp {
     }
 
     impl ControlPage<'_> {
-        // Only read labels and identities for returned rows. The next matching type alone
+        // Only read labels, states and identities for returned rows. The next matching type alone
         // proves that another page exists, subject to the traversal deadline.
         fn visit(&mut self, kind: &str, read: impl FnOnce() -> Result<Option<Value>, ProviderError>)
             -> Result<bool, ProviderError>
@@ -1170,6 +1187,11 @@ mod imp {
                     Err(_) => { row.insert(format!("{key}Unavailable"), json!(true)); }
                 }
             }
+        }
+        for (key, property) in CONTROL_FLAGS {
+            let Some(flag) = budget.read(key, || Ok(control_flag(el, property)))?
+            else { return Ok(None) };
+            row.insert(key.into(), json!(flag));
         }
         Ok(Some(Value::Object(row)))
     }
@@ -1279,10 +1301,7 @@ mod imp {
         fn complete_enabled(&mut self, result: windows::core::Result<VARIANT>) -> Result<(), ProviderError> {
             self.read_attempted = true;
             let value = result.map_err(|error| self.failed("GetCurrentPropertyValueEx(IsEnabled)", error))?;
-            // Unsupported properties can be reserved COM objects. Never coerce them to false.
-            if value.vt() == VT_BOOL {
-                self.enabled = bool::try_from(&value).ok();
-            }
+            self.enabled = strict_bool(value);
             if self.enabled.is_none() {
                 let message = "UIA IsEnabled is unsupported or did not return a boolean.";
                 self.error = Some(message.into());
@@ -2161,6 +2180,16 @@ mod imp {
             let g2 = ComGuard::init().unwrap();
             drop(g2);
             drop(g1);
+        }
+
+        #[test]
+        fn uia_control_flags_preserve_false_and_report_unknown_without_coercion() {
+            for enabled in [true, false] {
+                assert_eq!(strict_bool(VARIANT::from(enabled)), Some(enabled));
+            }
+            for value in [VARIANT::default(), VARIANT::from(0i32), VARIANT::from(1i32), VARIANT::from("false")] {
+                assert_eq!(strict_bool(value), None);
+            }
         }
 
         #[test]

@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.36.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.37.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -129,6 +129,8 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 `target.resolve` が `stale_target` と `uiaFailureStage="target_readback"` を返した場合、検索後の再取得時に指定条件の一致を確認できませんでした。`evidenceLevel="standard"` で `evidence.mismatchedSelector` を確認し、同じウィンドウで `target.list` を再実行して目的のコントロールを選び直してください。
 
 `target.list` はウィンドウの明示指定が必須で、その子孫コントロールだけを列挙します。UIA の `Value` の読み取り、操作、ターゲットのキャッシュ、`targetId` の発行は行いません。省略可能な `controlType` は ASCII の大文字と小文字を区別せずに完全一致で照合します。`limit` は 1–50（既定値 20）、`timeoutMs` は 50–5000（既定値 1000）です。
+
+`target.list` の各行と `target.resolve` の UIA ターゲットで、`isEnabled`（有効）と `isOffscreen`（画面外）を確認できます。`null` は真偽値を取得できなかったことを示します。どちらも読み取り時点の状態で、`target.preview` はキャッシュ値を返します。有効になるまで待つには、`observe.waitFor` に `condition="uia_enabled"` を指定します。
 
 `offset`（0–1998、既定値 0）は、`controlType` で絞り込んだ後、一致するコントロールを幅優先順に指定件数だけスキップします。`data.truncationReason="result_limit"` の場合のみ、次の一致が確認され、`data.nextOffset` が返ります。値が 20 なら、同じウィンドウと絞り込み条件で次のページを取得します。例：`{"windowHandleHash":"<windowHandleHash>","controlType":"Button","offset":20,"evidenceLevel":"standard"}`。
 

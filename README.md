@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.36.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.37.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -129,6 +129,8 @@ Call each tool separately with `evidenceLevel: "standard"` to see the full rows.
 If `target.resolve` returns `stale_target` with `uiaFailureStage="target_readback"`, a selected property no longer matched or could not be confirmed after the search. Check `evidence.mismatchedSelector` with `evidenceLevel="standard"`. Run `target.list` again in the same window and confirm the intended control before retrying.
 
 `target.list` requires an explicit window and lists only its descendants. It never reads UIA `Value`, performs actions, caches targets or issues a `targetId`. The optional `controlType` filter matches exactly, ignoring ASCII case. `limit` accepts 1–50 (default 20); `timeoutMs` accepts 50–5000 (default 1000).
+
+Check `isEnabled` and `isOffscreen` in each `target.list` row or resolved UIA target. `null` means the property could not be read as a boolean. These are snapshots: `target.preview` returns cached values. To wait for an enabled control, use `observe.waitFor` with `condition="uia_enabled"`.
 
 `offset` (0–1998, default 0) skips matching controls in breadth-first order after `controlType` filtering. Only `data.truncationReason="result_limit"` confirms another match and returns `data.nextOffset`. If it is 20, request the next page with the same window and filter: `{"windowHandleHash":"<windowHandleHash>","controlType":"Button","offset":20,"evidenceLevel":"standard"}`.
 
