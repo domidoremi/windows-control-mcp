@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.48.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.49.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -362,7 +362,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 - observe.events 的 missedEvents 表示从请求游标（默认 0）起已被淘汰的事件数，droppedEvents 表示会话缓冲区累计淘汰数。missedEvents 大于 0 时，先刷新快照再依赖增量变化，使用 nextCursor 续读。
 - 原生事件读取失败时，使用原游标和 cachedOnly=true、refresh=false 重试 observe.events。该模式只读已缓存事件，不取走待处理的原生信号。使用 standard 证据级别读取原始事件，读完该页后再推进游标。
 - 只查看缓存窗口、保留待处理的 UIA 信号时，调用 observe.snapshot，设置 cachedOnly=true 和 evidenceLevel=standard。省略 refresh 和 includeFrameDiff 或将两者设为 false。使用 knownWindows 前先检查 stalenessMs 和 windowSummaryComplete。默认情况下，仅设 refresh=false 仍会取走原生信号。
-- WINDOWS_CONTROL_MCP_PROFILE 默认 manual；capabilities.list 传入 includeHidden=true 可查看其他开关。
+- `WINDOWS_CONTROL_MCP_PROFILE` 默认是 `manual`。向 `capabilities.list` 传入 `{"includeHidden":true}`，在 `summary.optionalTools["workflow.run"]` 等条目中查看工具当前是否可见（`enabled`）和开关名称（`enableEnv`）。查询不会启用任何工具。
 - 浏览器 DOM 目标使用 WINDOWS_CONTROL_MCP_DOM_CDP_URL。系统输入需要明确授权的 intrusive 路径，失败后不会重放。
 - dom.find 和 DOM 类型的 target.resolve 在定位时同时检查全部非空页面条件。pageId 精确匹配，pageUrl 和 pageTitle 区分大小写、按子串匹配。直连页面 WebSocket 只检查当前连接的页面，不切换标签页。条件不符返回 dom_page_not_found；无法通过 Target.getTargetInfo 确认页面时返回 dom_page_info_unavailable，可改用本机 HTTP 端点的 /json/list。两者均不查询元素。直连时若未指定页面条件，返回的 direct 是占位符，不是可用于筛选的页面 ID。
 - target.resolve 和 automation.step.resolve 可选用来自有效 observe.start 会话的 sessionId。会话必须带有明确的 windowHandleHash 提示；非 DOM 解析使用该提示，在路由或存储前拒绝冲突的显式哈希，且不会读取事件或延长会话 TTL。DOM 目标不支持 sessionId。会话缺失或过期返回 target_not_found；会话没有窗口提示返回 validation_failed。

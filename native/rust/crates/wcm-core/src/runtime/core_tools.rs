@@ -401,6 +401,9 @@ impl Runtime {
         data.insert("tools".to_string(), json!(tools));
         data.insert("defaultTools".to_string(), json!(DEFAULT_TOOL_NAMES));
         data.insert("hiddenTools".to_string(), json!(hidden_for_response));
+        if include_hidden {
+            data.insert("optionalTools".into(), Value::Object(crate::catalog::optional_tool_states(&self.env)));
+        }
         data.insert(
             "capabilities".to_string(),
             Value::Array(
