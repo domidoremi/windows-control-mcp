@@ -226,6 +226,13 @@ pub(crate) fn resolve_window_hash<'a>(
         }
         selected = Some(hash);
     }
+    if kind == "dom" && args.contains_key("sessionId") {
+        return Err(ResolveWindowError {
+            field: "sessionId",
+            reason: "target_resolve_session_kind_unsupported",
+            message: "target.resolve.sessionId cannot scope DOM targets; use pageId, pageUrl, or pageTitle.",
+        });
+    }
     Ok(selected)
 }
 

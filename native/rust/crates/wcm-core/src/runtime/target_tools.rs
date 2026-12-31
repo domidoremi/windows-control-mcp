@@ -222,16 +222,6 @@ impl Runtime {
             );
         }
         if let Some(session_id) = session_id {
-            if kind == "dom" {
-                return self.target_resolve_validation_failure(
-                    tool,
-                    started_at,
-                    kind,
-                    "$.sessionId",
-                    "target_resolve_session_kind_unsupported",
-                    "target.resolve.sessionId cannot scope DOM targets; use pageId, pageUrl, or pageTitle.",
-                );
-            }
             let Some(hint) = self.with_live_session(&session_id, |session| {
                 session.hints.get("windowHandleHash").and_then(Value::as_str)
                     .map(str::trim).filter(|hash| !hash.is_empty()).map(str::to_owned)

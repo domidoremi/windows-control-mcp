@@ -2339,7 +2339,7 @@ mod tests {
         let args = json!({"steps":[{"tool":"health"}], "idempotencyKey":"health-once"});
         let executed = runtime.run_tool("workflow.run", &args);
         let failed = runtime.run_tool("workflow.run", &json!({
-            "steps":[{"tool":"target.resolve", "arguments":{"kind":"point"}}]
+            "steps":[{"tool":"target.preview", "arguments":{"targetId":"point:missing"}}]
         }));
         std::fs::remove_dir(&log).unwrap();
         let replay = runtime.run_tool("workflow.run", &args);
@@ -2347,7 +2347,8 @@ mod tests {
         assert_eq!(executed["ok"], true);
         assert_eq!(executed["data"]["auditId"], "");
         assert_eq!(executed["evidence"]["auditRecorded"], false);
-        assert_eq!(failed["error"]["code"], "validation_failed");
+        assert_eq!(failed["error"]["code"], "target_not_found");
+        assert_eq!(failed["evidence"]["stepsRun"], 1);
         assert_eq!(failed["evidence"]["failedStepIndex"], 0);
         assert_eq!(failed["evidence"]["auditRecorded"], false);
         assert!(failed["evidence"].get("auditId").is_none());

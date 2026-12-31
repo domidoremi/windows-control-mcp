@@ -1171,11 +1171,15 @@ impl Runtime {
                 }
                 // A bound session's hints are known after patching. Do not inspect live
                 // sessions during preflight when the caller supplies a literal sessionId.
-                if let Some(source) = step.session_from_step
-                    && let Err((field, message)) = check_bound_observation(
-                        step, &plan.steps[source],
-                    )
-                {
+                let source = step.session_from_step.map(|source| &plan.steps[source]);
+                let validation = if step.tool == "target.resolve" {
+                    check_workflow_resolution(&step.arguments, source)
+                } else if let Some(source) = source {
+                    check_bound_observation(step, source)
+                } else {
+                    Ok(())
+                };
+                if let Err((field, message)) = validation {
                     let input_path = if field == "sessionFromStep" {
                         format!("$.steps[{index}].sessionFromStep")
                     } else {
@@ -1184,7 +1188,7 @@ impl Runtime {
                     return failure(
                         tool, started_at, "validation_failed",
                         format!("Workflow step {index}: {message} No steps ran."),
-                        "Check the step and the referenced observe.start after recoveryPatches, then preview again.",
+                        "Correct the step at inputPath after recoveryPatches, then preview again.",
                         step_evidence(&input_path), false,
                     );
                 }
@@ -1479,8 +1483,49 @@ fn bind_observation_session(step: &mut WorkflowStep, ids: &JsonObject) -> Result
     Ok(())
 }
 
-// Both steps already passed schema validation. Direct start hashes override hints,
-// just as they do when the native subscription is registered.
+// As with native subscription registration, direct start hashes override hints.
+fn start_window(source: &WorkflowStep) -> Option<&str> {
+    let start = &source.arguments;
+    start.get("windowHandleHash")
+        .or_else(|| start.get("hints")?.get("windowHandleHash"))
+        .and_then(Value::as_str).map(str::trim)
+}
+
+fn check_workflow_resolution(
+    args: &JsonObject, source: Option<&WorkflowStep>,
+) -> Result<(), (String, String)> {
+    let invalid = |field: &str, message: &str| Err((field.to_owned(), message.to_owned()));
+    let kind = args["kind"].as_str().unwrap_or_default();
+    if kind == "dom" && source.is_some() {
+        return invalid("kind", "DOM targets use page selectors, not an observation session.");
+    }
+    let selected = crate::plan::resolve_window_hash(kind, args)
+        .map_err(|err| (err.field.to_owned(), err.message.to_owned()))?;
+    if let Some(source) = source {
+        let window = start_window(source);
+        if window.is_none() && source.window_from_step.is_none() {
+            return invalid("sessionFromStep", "Set windowFromStep or a windowHandleHash on the referenced observe.start or its hints.");
+        }
+        if selected.zip(window).is_some_and(|(hash, window)| !hash.eq_ignore_ascii_case(window)) {
+            let field = if args.get("windowHandleHash").is_some() { "windowHandleHash" } else { "query.windowHandleHash" };
+            return invalid(field, "Omit the window hash or use the window from the referenced observe.start.");
+        }
+    }
+    let bounds = args.get("bounds").map(|value| {
+        crate::plan::parse_validated_bounds(value, "bounds", kind == "window-region")
+    }).transpose()?;
+    let guard = args.get("guardBounds").map(|value| {
+        crate::plan::parse_validated_bounds(value, "guardBounds", false)
+    }).transpose()?;
+    match (bounds, guard) {
+        (None, _) if matches!(kind, "point" | "window-region") =>
+            invalid("bounds", "Point and window-region targets require bounds."),
+        (Some((bounds, _)), Some((guard, _))) if !bounds.within(&guard) =>
+            invalid("bounds", "target.resolve bounds must lie within guardBounds."),
+        _ => Ok(()),
+    }
+}
+
 fn check_bound_observation(
     step: &WorkflowStep, source: &WorkflowStep,
 ) -> Result<(), (String, String)> {
@@ -1490,38 +1535,8 @@ fn check_bound_observation(
     let args = &step.arguments;
     let invalid = |field: &str, message: &str| Err((field.to_owned(), message.to_owned()));
     let start = &source.arguments;
-    let window = start.get("windowHandleHash")
-        .or_else(|| start.get("hints")?.get("windowHandleHash"))
-        .and_then(Value::as_str).map(str::trim);
-    // Planning already excluded literal window selectors on dynamic consumers.
+    let window = start_window(source);
     let scoped = window.is_some() || source.window_from_step.is_some();
-    if tool == "target.resolve" {
-        let kind = args["kind"].as_str().unwrap_or_default();
-        if kind == "dom" {
-            return invalid("kind", "DOM targets use page selectors, not an observation session.");
-        }
-        if !scoped {
-            return invalid("sessionFromStep", "Set windowFromStep or a windowHandleHash on the referenced observe.start or its hints.");
-        }
-        let selected = crate::plan::resolve_window_hash(kind, args)
-            .map_err(|err| (err.field.to_owned(), err.message.to_owned()))?;
-        if selected.zip(window).is_some_and(|(hash, window)| !hash.eq_ignore_ascii_case(window)) {
-            let field = if args.get("windowHandleHash").is_some() { "windowHandleHash" } else { "query.windowHandleHash" };
-            return invalid(field, "Omit the window hash or use the window from the referenced observe.start.");
-        }
-        if let Some(bounds) = args.get("bounds") {
-            let (bounds, _) = crate::plan::parse_validated_bounds(bounds, "bounds", kind == "window-region")?;
-            if let Some(guard) = args.get("guardBounds") {
-                let (guard, _) = crate::plan::parse_validated_bounds(guard, "guardBounds", false)?;
-                if !bounds.within(&guard) {
-                    return invalid("bounds", "target.resolve bounds must lie within guardBounds.");
-                }
-            }
-        } else if matches!(kind, "point" | "window-region") {
-            return invalid("bounds", "Point and window-region targets require bounds.");
-        }
-        return Ok(());
-    }
     if tool == "observe.snapshot" && args.get("includeFrameDiff") == Some(&Value::Bool(true))
         && args.get("windowHandleHash").is_none() && !scoped
     {
@@ -2021,6 +2036,63 @@ mod tests {
     }
 
     #[test]
+    fn workflow_preflights_unbound_resolution_before_resources_and_idempotency() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-target-preflight");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let runtime = Runtime::new(env);
+        let mut plan = json!({"idempotencyKey":"point-preflight", "steps":[
+            {"tool":"observe.start", "arguments":{"includeWindowSummary":false}},
+            {"tool":"target.resolve", "arguments":{"kind":"point"}},
+            {"tool":"observe.stop", "sessionFromStep":0}
+        ]});
+        let point = json!({"left":-5,"top":2,"width":0,"height":0});
+        for (patch, field) in [
+            (json!(null), "bounds"),
+            (json!({"kind":"window-region"}), "bounds"),
+            (json!({"kind":"window-region","bounds":point}), "bounds.width"),
+            (json!({"sessionId":"external"}), "bounds"),
+            (json!({"bounds":point,"guardBounds":{"left":0,"top":0,"width":8,"height":8}}), "bounds"),
+            (json!({"kind":"uia","windowHandleHash":"a","query":{"windowHandleHash":"b"}}), "windowHandleHash"),
+            (json!({"kind":"dom","sessionId":"external"}), "sessionId"),
+        ] {
+            for dry_run in [true, false] {
+                let mut args = plan.clone();
+                args["dryRun"] = json!(dry_run);
+                if !patch.is_null() {
+                    args["recoveryPatches"] = json!([{"stepIndex":1,"arguments":patch}]);
+                }
+                let result = runtime.run_tool("workflow.run", &args);
+                assert_eq!(result["error"]["code"], "validation_failed", "{args}");
+                let ev = &result["evidence"];
+                assert_eq!(ev["inputPath"], format!("$.steps[1].arguments.{field}"), "{args}");
+                assert_eq!(ev["failedStepIndex"], 1);
+                assert_eq!(ev["stepsRun"], 0);
+                assert_eq!(ev["dispatched"], false);
+            }
+        }
+        // A preview validates literal scopes without requiring an existing session.
+        let mut preview = plan.clone();
+        preview["dryRun"] = json!(true);
+        preview["steps"][1]["arguments"] = json!({"kind":"point","bounds":point,"sessionId":"external"});
+        assert_eq!(runtime.run_tool("workflow.run", &preview)["ok"], true);
+        {
+            let state = runtime.state.read().unwrap();
+            assert!(state.sessions.is_empty());
+            assert!(state.in_flight_plans.is_empty());
+            assert!(state.cached_plans.is_empty());
+        }
+        assert!(!dir.path().exists());
+        plan["recoveryPatches"] = json!([{"stepIndex":1,"arguments":{"bounds":point}}]);
+        let fixed = runtime.run_tool("workflow.run", &plan);
+        assert_eq!(fixed["ok"], true, "{fixed:?}");
+        assert_eq!(fixed["data"]["stepsRun"], 3);
+        assert!(fixed["data"]["targetIds"]["1"].is_string());
+        assert_eq!(runtime.run_tool("workflow.run", &plan)["data"]["replayed"], true);
+    }
+
+    #[test]
     fn workflow_window_binding_requires_the_unique_hash_and_updates_only_its_consumers() {
         let start = |source| WorkflowStep {
             tool: "observe.start".into(), arguments: JsonObject::new(),
@@ -2402,6 +2474,8 @@ mod tests {
             (json!({"verify":{"region":region}}), "verify.region", "validation_failed"),
             (json!({"verify":{"expected":{"condition":"window_present","query":{"titleExact":"A","titleContains":"A"}}}}),
                 "verify.expected.query.titleExact", "validation_failed"),
+            (json!({"resolve":{"kind":"dom","sessionId":"external"}}),
+                "resolve.sessionId", "validation_failed"),
             (json!({"resolve":{"kind":"dom"},"verify":{"screenshot":true,"region":region}}),
                 "verify.region", "validation_failed"),
             (json!({"verify":{"screenshot":true,"region":{"left":0,"top":0,"width":0,"height":3}}}),
