@@ -2803,6 +2803,7 @@ mod tests {
         assert_eq!(binding["type"], "integer");
         assert_eq!(binding["minimum"], 0);
         assert_eq!(binding["maximum"], 18);
+        assert!(binding["description"].as_str().unwrap().contains("non-DOM target.resolve"));
 
         let preview = |args: &Value| {
             let params = json!({"name":"workflow.run", "arguments":args});
@@ -2842,6 +2843,35 @@ mod tests {
         assert_eq!(patched["ok"], true, "{patched}");
         assert_eq!(patched["data"]["windowBindings"], json!({"1":0}));
         assert_eq!(patched["data"]["sessionBindings"], json!({"2":1, "3":1}));
+        let mut direct = json!({"dryRun":true,"evidenceLevel":"standard","steps":[
+            {"tool":"window.list","arguments":{"titleExact":"Report"}},
+            {"tool":"target.resolve","windowFromStep":0,"arguments":{"kind":"uia","query":{"automationId":"save"}}}
+        ]});
+        for source in [direct["steps"][0].clone(), json!({"tool":"observe.waitFor","arguments":{
+            "condition":"window_present","query":{"className":"Dialog"}
+        }})] {
+            direct["steps"][0] = source;
+            let result = preview(&direct);
+            assert_eq!(result["ok"], true, "{result}");
+            assert_eq!(result["data"]["windowBindings"], json!({"1":0}));
+            assert!(result["data"].get("sessionBindings").is_none());
+            assert!(result["data"].get("targetIds").is_none());
+        }
+        for (patch, field) in [
+            (json!({"sessionId":"other"}), "sessionId"),
+            (json!({"windowHandleHash":"other"}), "windowHandleHash"),
+            (json!({"query":{"windowHandleHash":"other"}}), "query.windowHandleHash"),
+            (json!({"kind":"dom"}), "kind"),
+            (json!({"kind":"point"}), "bounds"),
+        ] {
+            direct["recoveryPatches"] = json!([{"stepIndex":1,"arguments":patch}]);
+            let result = preview(&direct);
+            assert_eq!(result["error"]["code"], "validation_failed", "{result}");
+            assert_eq!(result["evidence"]["inputPath"], format!("$.steps[1].arguments.{field}"));
+        }
+        direct.as_object_mut().unwrap().remove("recoveryPatches");
+        direct["steps"][1]["sessionFromStep"] = json!(0);
+        assert_eq!(preview(&direct)["evidence"]["inputPath"], "$.steps[1].windowFromStep");
         let mut blank = args.clone();
         blank["steps"][0]["arguments"] = json!({"processName":" \t "});
         let rejected = preview(&blank);

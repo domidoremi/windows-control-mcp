@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.47.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.48.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -211,6 +211,22 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 ```
 
 单独等待 `window_present` 时，找到一个确定匹配即可成功。使用 `windowFromStep` 时，如果匹配不唯一或搜索不完整，工作流会在等待步骤停止，不会继续轮询到只剩一个窗口。请查看等待回执的 `windowBindingSatisfied` 和 `result.evidence.searchComplete`。仅完整搜索会返回 `result.evidence.windowMatchCount`。
+
+### 不创建会话，直接定位控件
+
+只需定位一次“保存”按钮时，可用下面两步 `workflow.run`。替换进程名和自动化 ID。预览会返回 `windowBindings: {"1":0}`。将 `dryRun` 改为 `false` 执行，成功后把 `data.targetIds["1"]` 传给同一服务进程中的 `target.preview`。
+
+```json
+{
+  "dryRun":true,
+  "steps":[
+    {"tool":"window.list","arguments":{"processName":"Editor"}},
+    {"tool":"target.resolve","windowFromStep":0,"arguments":{"kind":"uia","query":{"automationId":"save"}}}
+  ]
+}
+```
+
+第 0 步必须完整搜索且只匹配一个窗口，也可用条件为 `window_present` 的 `observe.waitFor` 作为来源。直接绑定窗口的 `target.resolve` 不支持 DOM，须省略 `sessionFromStep`、`sessionId`、`windowHandleHash` 和 `query.windowHandleHash`。
 
 ### 不创建会话，直接等待控件
 

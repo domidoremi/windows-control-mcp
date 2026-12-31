@@ -1244,14 +1244,23 @@ fn check_workflow_wait_binding(hash: &str, fixture: &Fixture) {
     direct["replayOnly"] = json!(true);
     let historical = runtime.run_tool("workflow.run", &direct);
     let after_replay = reads();
-    // The session workflow below resolves the same control and may replace this cache entry.
+    // Later workflows resolve the same control and may replace this cache entry.
     let cached = runtime.run_tool("target.preview", &json!({"targetId":waited["data"]["targetIds"]["1"]}));
 
-    // This workflow never receives the fixture's hash. Check it on the registered subscription.
+    // Neither workflow receives the fixture's hash. Confirm the binding on the cached
+    // target and on a separate native subscription.
     let pid = std::process::id();
+    let source = json!({"tool":"observe.waitFor","arguments":{"condition":"window_present","timeoutMs":3000,
+        "query":{"processId":pid,"className":format!("WcmNativeUiaEvents_{pid}")}}});
+    let before_resolve = reads();
+    let resolved = runtime.run_tool("workflow.run", &json!({"steps":[source,
+        {"tool":"target.resolve","windowFromStep":0,"arguments":{
+            "kind":"uia","query":{"nameExact":"uia-event-initial"},"timeoutMs":3000}}
+    ]}));
+    let after_resolve = reads();
+    let resolved_preview = runtime.run_tool("target.preview", &json!({"targetId":resolved["data"]["targetIds"]["1"]}));
     let mut plan = json!({"idempotencyKey":"wait-for-fixture", "steps":[
-        {"tool":"observe.waitFor","arguments":{"condition":"window_present","timeoutMs":3000,
-            "query":{"processId":pid,"className":format!("WcmNativeUiaEvents_{pid}")}}},
+        source,
         {"tool":"observe.start","windowFromStep":0,"arguments":{
             "includeWindowSummary":false,"includeUiaEvents":true,"ttlMs":10000}},
         {"tool":"observe.waitFor","sessionFromStep":1,"arguments":{
@@ -1291,6 +1300,15 @@ fn check_workflow_wait_binding(hash: &str, fixture: &Fixture) {
     assert_eq!(cached["ok"], true, "{cached:?}");
     assert_eq!(cached["data"]["cacheOnly"], true);
     assert_eq!(cached["data"]["target"]["windowHandleHash"], hash);
+
+    assert_eq!(resolved["ok"], true, "{resolved:?}");
+    assert_eq!(resolved["data"]["stepsRun"], 2);
+    assert!(resolved["data"].get("observationSessionIds").is_none());
+    assert_eq!(resolved["evidence"]["stepReceipts"]["1"]["windowFromStep"], 0);
+    assert!(after_resolve > before_resolve);
+    assert_eq!(resolved_preview["ok"], true, "{resolved_preview:?}");
+    assert_eq!(resolved_preview["data"]["cacheOnly"], true);
+    assert_eq!(resolved_preview["data"]["target"]["windowHandleHash"], hash);
 
     assert_eq!(result["ok"], true, "{result:?}");
     assert_eq!(result["data"]["stepsRun"], 4);
