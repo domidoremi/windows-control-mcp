@@ -1431,6 +1431,14 @@ pub(crate) fn tool_by_name_ref(name: &str) -> Option<&'static ToolDefinition> {
     TOOL_CATALOG.iter().find(|tool| tool.name == name)
 }
 
+/// Parse an explicit profile name without applying runtime overrides or defaults.
+pub fn parse_automation_profile(raw: &str) -> Option<&'static str> {
+    if raw.eq_ignore_ascii_case("full-auto") {
+        return Some("dev-auto");
+    }
+    AUTOMATION_PROFILE_NAMES.iter().copied().find(|name| raw.eq_ignore_ascii_case(name))
+}
+
 pub fn resolve_automation_profile(env: &RuntimeEnv) -> &'static str {
     if env
         .get("WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO")
@@ -1438,22 +1446,9 @@ pub fn resolve_automation_profile(env: &RuntimeEnv) -> &'static str {
     {
         return "dev-auto";
     }
-    let Some(raw) = env.get("WINDOWS_CONTROL_MCP_PROFILE") else {
-        return "manual";
-    };
-    let lower = raw.to_ascii_lowercase();
-    if lower.is_empty() {
-        return "manual";
-    }
-    if lower == "full-auto" {
-        return "dev-auto";
-    }
-    for &profile in AUTOMATION_PROFILE_NAMES {
-        if lower == profile {
-            return profile;
-        }
-    }
-    "manual"
+    env.get("WINDOWS_CONTROL_MCP_PROFILE")
+        .and_then(|raw| parse_automation_profile(raw))
+        .unwrap_or("manual")
 }
 
 pub fn is_trusted_full_auto(env: &RuntimeEnv) -> bool {

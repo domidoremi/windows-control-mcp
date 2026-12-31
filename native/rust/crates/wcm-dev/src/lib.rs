@@ -506,7 +506,11 @@ mod tests {
         Ok(())
     }
 
-    fn check_binary_entry(mut entry: Value) -> Result<ClientConfigCheckResult, String> {
+    fn check_binary_entry(entry: Value) -> Result<ClientConfigCheckResult, String> {
+        check_binary_profile(entry, None)
+    }
+
+    fn check_binary_profile(mut entry: Value, expected: Option<&str>) -> Result<ClientConfigCheckResult, String> {
         let temp = make_temp_dir("client-binary")?;
         let binary = temp.join("server.exe");
         fs::write(&binary, b"fixture").map_err(|e| e.to_string())?;
@@ -516,10 +520,13 @@ mod tests {
         fs::write(&config, body.to_string()).map_err(|e| e.to_string())?;
         let result = check_client_config(ClientConfigOptions {
             root: Some(temp.clone()),
-            config_path: Some(config),
+            config_path: Some(config.clone()),
             entrypoint_path: Some(binary),
+            expected_profile: expected.map(str::to_owned),
+            strict: true,
             ..Default::default()
         });
+        assert_eq!(fs::read_to_string(&config).map_err(|e| e.to_string())?, body.to_string());
         fs::remove_dir_all(&temp).map_err(|e| e.to_string())?;
         Ok(result)
     }
@@ -749,6 +756,50 @@ mod tests {
     }
 
     #[test]
+    fn client_expected_profile_matches_runtime_and_uses_installable_names() -> Result<(), String> {
+        for (actual, expected, canonical) in [
+            ("INPUT-AUTO", "Input-Auto", "input-auto"),
+            ("dev-auto", "FULL-AUTO", "dev-auto"),
+            ("full-auto", "DEV-AUTO", "dev-auto"),
+        ] {
+            let entry = json!({"env":{"WINDOWS_CONTROL_MCP_PROFILE":actual}});
+            let matched = check_binary_profile(entry, Some(expected))?;
+            assert!(matched.ok && matched.next_actions.is_empty(), "{:?}", matched.issues);
+            assert_eq!(matched.expected_entry["env"]["WINDOWS_CONTROL_MCP_PROFILE"], canonical);
+
+            let mismatch = check_binary_profile(json!({}), Some(expected))?;
+            assert!(!mismatch.ok);
+            assert_eq!(mismatch.config_status, "entry-invalid");
+            assert_eq!(mismatch.issues[0].code, "profile_mismatch");
+            assert_eq!(mismatch.issues[0].details.as_ref().unwrap()["expected"], canonical);
+            assert!(mismatch.next_actions[0].command.contains(&format!("--profile '{canonical}'")));
+        }
+        let overridden = check_binary_profile(json!({"env":{
+            "WINDOWS_CONTROL_MCP_PROFILE":"manual", "WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO":"1"
+        }}), Some("MANUAL"))?;
+        assert_eq!(overridden.issues[0].code, "profile_mismatch");
+        assert_eq!(overridden.automation_profile.as_deref(), Some("dev-auto"));
+        Ok(())
+    }
+
+    #[test]
+    fn client_expected_profile_invalid_does_not_blame_or_reinstall_the_entry() -> Result<(), String> {
+        for expected in ["unknown", " manual ", ""] {
+            let checked = check_binary_profile(json!({}), Some(expected))?;
+            assert!(!checked.ok && checked.has_windows_control_mcp);
+            assert_eq!(checked.config_status, "configured");
+            assert_eq!(checked.issue_count, 1);
+            assert_eq!(checked.issues[0].code, "expected_profile_invalid");
+            assert_eq!(checked.expected_entry["env"], json!({}));
+            assert!(checked.next_actions.is_empty());
+        }
+        let invalid = check_binary_profile(json!({"args":[1]}), Some("unknown"))?;
+        assert_eq!(invalid.config_status, "entry-invalid");
+        assert!(invalid.next_actions.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn client_profile_diagnostics_keep_invalid_input_separate_from_fallback() -> Result<(), String> {
         for profile in ["", "Unknown-Profile"] {
             let checked = check_binary_entry(json!({"env": {"WINDOWS_CONTROL_MCP_PROFILE": profile}}))?;
@@ -787,11 +838,12 @@ mod tests {
             client: "codex".to_owned(),
             config_path: Some(toml_path.clone()),
             entrypoint_path: None,
-            expected_profile: Some("desktop-auto".to_owned()),
+            expected_profile: Some("DESKTOP-AUTO".to_owned()),
             strict: true,
         });
         assert!(checked.ok, "unexpected issues: {:?}", checked.issues);
         assert_eq!(checked.client_target.config_format, "codex-toml");
+        assert_eq!(checked.expected_entry["env"]["WINDOWS_CONTROL_MCP_PROFILE"], "desktop-auto");
         assert_eq!(checked.automation_profile.as_deref(), Some("desktop-auto"));
         assert_eq!(checked.observed_entry.unwrap()["trustedFullAuto"], true);
         assert_eq!(fs::read_to_string(&toml_path).map_err(|e| e.to_string())?, toml_body);
