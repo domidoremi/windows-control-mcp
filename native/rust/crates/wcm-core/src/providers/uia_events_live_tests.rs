@@ -1222,14 +1222,32 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
     });
 }
 
-fn check_workflow_wait_binding(hash: &str) {
+fn check_workflow_wait_binding(hash: &str, fixture: &Fixture) {
     let dir = std::env::temp_dir().join(format!("wcm-workflow-window-{}", crate::trace_id()));
     std::fs::create_dir(&dir).unwrap();
     let mut env = RuntimeEnv::new();
     env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
     env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
     let runtime = Runtime::new(env);
-    // The workflow never receives the fixture's hash. Check it on the registered subscription.
+    // Only window.list receives the hash. The wait has neither a session nor its own window selector.
+    let mut direct = json!({"idempotencyKey":"list-then-wait", "dryRun":true, "steps":[
+        {"tool":"window.list","arguments":{"windowHandleHash":hash}},
+        {"tool":"observe.waitFor","windowFromStep":0,"arguments":{
+            "condition":"uia_present","query":{"nameExact":"uia-event-initial"},"timeoutMs":3000}}
+    ]});
+    let reads = || fixture.state.name_reads.load(Ordering::Acquire);
+    let planned = runtime.run_tool("workflow.run", &direct);
+    direct["dryRun"] = json!(false);
+    let before_wait = reads();
+    let waited = runtime.run_tool("workflow.run", &direct);
+    let after_wait = reads();
+    direct["replayOnly"] = json!(true);
+    let historical = runtime.run_tool("workflow.run", &direct);
+    let after_replay = reads();
+    // The session workflow below resolves the same control and may replace this cache entry.
+    let cached = runtime.run_tool("target.preview", &json!({"targetId":waited["data"]["targetIds"]["1"]}));
+
+    // This workflow never receives the fixture's hash. Check it on the registered subscription.
     let pid = std::process::id();
     let mut plan = json!({"idempotencyKey":"wait-for-fixture", "steps":[
         {"tool":"observe.waitFor","arguments":{"condition":"window_present","timeoutMs":3000,
@@ -1252,6 +1270,28 @@ fn check_workflow_wait_binding(hash: &str) {
         std::fs::remove_file(audit).unwrap();
     }
     std::fs::remove_dir(&dir).unwrap();
+    assert_eq!(planned["ok"], true, "{planned:?}");
+    assert_eq!(planned["data"]["windowBindings"], json!({"1":0}));
+    assert_eq!(planned["evidence"]["stepsRun"], 0);
+    assert_eq!(waited["ok"], true, "{waited:?}");
+    assert_eq!(waited["data"]["stepsRun"], 2);
+    assert!(waited["data"].get("observationSessionIds").is_none());
+    let receipts = &waited["evidence"]["stepReceipts"];
+    assert_eq!(receipts["0"]["windowsCount"], 1);
+    assert_eq!(receipts["0"]["windowBindingSatisfied"], true);
+    assert_eq!(receipts["1"]["windowFromStep"], 0);
+    assert_eq!(receipts["1"]["result"]["evidence"]["conditionVerified"], true);
+    assert!(after_wait > before_wait);
+    let direct_id = waited["data"]["targetIds"]["1"].as_str().unwrap();
+    assert_eq!(historical["ok"], true, "{historical:?}");
+    assert_eq!(historical["data"]["replayed"], true);
+    assert_eq!(historical["data"]["targetIds"], json!({"1":direct_id}));
+    assert_eq!(historical["evidence"]["stepsRun"], 0);
+    assert_eq!(after_replay, after_wait);
+    assert_eq!(cached["ok"], true, "{cached:?}");
+    assert_eq!(cached["data"]["cacheOnly"], true);
+    assert_eq!(cached["data"]["target"]["windowHandleHash"], hash);
+
     assert_eq!(result["ok"], true, "{result:?}");
     assert_eq!(result["data"]["stepsRun"], 4);
     let receipts = &result["evidence"]["stepReceipts"];
@@ -1267,7 +1307,9 @@ fn check_workflow_wait_binding(hash: &str) {
     assert_eq!(result["data"]["targetIds"], json!({"2":id}));
     assert_eq!(replay["data"]["targetIds"], json!({"2":id}));
     assert_eq!(replay["evidence"]["stepsRun"], 0);
-    assert!(!log.unwrap().contains(id));
+    let log = log.unwrap();
+    assert!(!log.contains(id));
+    assert!(!log.contains(direct_id));
     let preview = runtime.run_tool("target.preview", &json!({"targetId":id}));
     assert_eq!(preview["ok"], true);
     assert_eq!(preview["data"]["cacheOnly"], true);
@@ -1299,7 +1341,7 @@ fn native_wait_rechecks_expected_state_preserves_events_and_cancels_with_its_ses
         assert_eq!(absent["data"]["observationCompleted"], true);
         assert!(absent["data"].get("windowHandleHash").is_none());
     }
-    check_workflow_wait_binding(&hash);
+    check_workflow_wait_binding(&hash, &fixture);
     let start = runtime.run_tool(
         "observe.start",
         &json!({

@@ -1604,7 +1604,7 @@ fn check_workflow_visual(step: &WorkflowStep) -> Result<(), (String, String)> {
         if !session.as_str().is_some_and(|id| !id.trim().is_empty()) {
             return Err((format!("{prefix}sessionId"), "The session ID must be a non-empty string.".into()));
         }
-    } else if window.is_none() && step.session_from_step.is_none() {
+    } else if window.is_none() && step.session_from_step.is_none() && step.window_from_step.is_none() {
         return Err((format!("{prefix}windowHandleHash"), "Supply a windowHandleHash for this visual query.".into()));
     }
     let empty = JsonObject::new();
@@ -2204,7 +2204,10 @@ mod tests {
             tool: tool.into(), arguments: JsonObject::new(),
             session_from_step: None, window_from_step: Some(source), always_run: false,
         };
-        let mut pending = [consumer("observe.start", 0), consumer("screenshot.capture", 1), consumer("screenshot.capture", 0)];
+        let mut pending = [
+            consumer("observe.start", 0), consumer("screenshot.capture", 1), consumer("screenshot.capture", 0),
+            consumer("observe.waitFor", 0), consumer("observe.waitFor", 1),
+        ];
         let page = json!({"windows":[{"windowHandleHash":"first"}],"truncated":true});
         assert_eq!(bind_observation_windows(2, "window.list", &page, &mut pending), None);
         assert_eq!(bind_observation_windows(0, "window.list", &page, &mut pending), Some(false));
@@ -2214,6 +2217,7 @@ mod tests {
         assert_eq!(pending[0].arguments["windowHandleHash"], "selected");
         assert!(pending[1].arguments.is_empty());
         assert_eq!(pending[2].arguments["windowHandleHash"], "selected");
+        assert_eq!(pending[3].arguments["windowHandleHash"], "selected");
 
         let wait = json!({"condition":"window_present", "windowHandleHash":"echo", "searchComplete":true,
             "windowMatchCount":1, "window":{"windowHandleHash":"matched"}});
@@ -2226,9 +2230,11 @@ mod tests {
             ambiguous[field] = value;
             assert_eq!(bind_observation_windows(1, "observe.waitFor", &ambiguous, &mut pending), Some(false));
             assert!(pending[1].arguments.is_empty());
+            assert!(pending[4].arguments.is_empty());
         }
         assert_eq!(bind_observation_windows(1, "observe.waitFor", &wait, &mut pending), Some(true));
         assert_eq!(pending[1].arguments["windowHandleHash"], "matched");
+        assert_eq!(pending[4].arguments["windowHandleHash"], "matched");
         assert_eq!(pending[0].arguments["windowHandleHash"], "selected");
     }
 

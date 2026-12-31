@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.46.2](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.47.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -209,6 +209,22 @@ If the window may open later, replace the first step with this wait. The session
 ```
 
 An unbound `window_present` needs only one definite hit. With `windowFromStep`, an ambiguous or incomplete result stops the workflow at the wait; it does not keep polling for uniqueness. Check `windowBindingSatisfied` and `result.evidence.searchComplete` in the wait receipt. Only a complete search reports `result.evidence.windowMatchCount`.
+
+### Wait for a control without starting a session
+
+Use this `workflow.run` preview to check that the second step will poll the window found by the first. Replace the process ID, title and automation ID, then set `dryRun` to `false` to wait for Save to become enabled.
+
+```json
+{
+  "dryRun": true, "evidenceLevel": "standard",
+  "steps": [
+    {"tool":"observe.waitFor","arguments":{"condition":"window_present","query":{"processId":42,"titleExact":"Report"}}},
+    {"tool":"observe.waitFor","windowFromStep":0,"arguments":{"condition":"uia_enabled","query":{"automationId":"save"}}}
+  ]
+}
+```
+
+The source must be a filtered `window.list` starting at offset zero or a `window_present` wait. Only a complete search with one match advances. The bound `observe.waitFor` accepts UIA, text, image and `frame_changed` conditions. Omit `windowHandleHash` (including in `query`), `sessionId` and `sessionFromStep`. For native event notifications, use the session workflow above.
 
 ### Capture the matching window
 

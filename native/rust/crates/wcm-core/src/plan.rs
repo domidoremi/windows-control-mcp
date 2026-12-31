@@ -1105,8 +1105,11 @@ pub fn build_workflow_plan_checked(
             None => None,
             Some(value) => {
                 let path = format!("$.steps[{step_idx}].windowFromStep");
-                if !matches!(tool.as_str(), "observe.start" | "screenshot.capture") {
-                    return Err(WorkflowPlanError::new(path, "Only observe.start and screenshot.capture accept windowFromStep."));
+                if !matches!(tool.as_str(), "observe.start" | "observe.waitFor" | "screenshot.capture") {
+                    return Err(WorkflowPlanError::new(path, "Only observe.start, observe.waitFor and screenshot.capture accept windowFromStep."));
+                }
+                if session_from_step.is_some() {
+                    return Err(WorkflowPlanError::new(path, "Choose windowFromStep for polling or sessionFromStep for a native session, not both."));
                 }
                 let Some(index) = integral_json_i64(value, 0..=(step_idx as i64 - 1)) else {
                     return Err(WorkflowPlanError::new(
@@ -1228,6 +1231,20 @@ pub fn build_workflow_plan_checked(
                     format!("$.steps[{index}].arguments.targetId"),
                     "Omit targetId when windowFromStep selects the capture window.",
                 ));
+            }
+            if step.tool == "observe.waitFor" {
+                if step.arguments.contains_key("sessionId") {
+                    return Err(WorkflowPlanError::new(
+                        format!("$.steps[{index}].arguments.sessionId"),
+                        "Omit sessionId when windowFromStep selects the polling window.",
+                    ));
+                }
+                if matches!(step.arguments.get("condition").and_then(Value::as_str), Some("window_present" | "window_absent")) {
+                    return Err(WorkflowPlanError::new(
+                        format!("$.steps[{index}].arguments.condition"),
+                        "Use windowFromStep for a UIA, text, image or frame wait, not a window search.",
+                    ));
+                }
             }
             if step.arguments.contains_key("requestKey") {
                 return Err(WorkflowPlanError::new(
@@ -1524,7 +1541,8 @@ mod tests {
             assert_eq!(from(index).unwrap_err().input_path, "$.steps[2].windowFromStep");
         }
         let start = json!({"tool":"observe.start","windowFromStep":0});
-        for consumer in [&start, &json!({"tool":"screenshot.capture","windowFromStep":0})] {
+        let wait = json!({"tool":"observe.waitFor","windowFromStep":0,"arguments":{"condition":"frame_changed"}});
+        for consumer in [&start, &wait, &json!({"tool":"screenshot.capture","windowFromStep":0})] {
             let page = |offset: Value| plan(json!({"steps":[list, consumer],
                 "recoveryPatches":[{"stepIndex":0,"arguments":{"processId":42,"offset":offset}}]
             }));

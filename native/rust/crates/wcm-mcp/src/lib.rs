@@ -2738,6 +2738,60 @@ mod tests {
     }
 
     #[test]
+    fn workflow_window_polling_preflights_the_effective_query_without_a_session() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let preview = |args: &Value| {
+            let params = json!({"name":"workflow.run", "arguments":args});
+            let mut response = server.handle(json!(1), "tools/call", &params);
+            let result = response["result"]["structuredContent"].take();
+            assert_eq!(result["evidence"]["stepsRun"], 0, "{result}");
+            assert_eq!(result["evidence"]["dispatched"], false);
+            result
+        };
+        let mut args = json!({"dryRun":true,"evidenceLevel":"standard","steps":[
+            {"tool":"window.list","arguments":{"titleExact":"Report"}},
+            {"tool":"observe.waitFor","windowFromStep":0}
+        ]});
+        for source in [args["steps"][0].clone(), json!({"tool":"observe.waitFor","arguments":{
+            "condition":"window_present","query":{"processId":42,"titleExact":"Report"}
+        }})] {
+            args["steps"][0] = source;
+            for query in [
+                json!({"condition":"text_present","query":{"text":"OK"}}),
+                json!({"condition":"image_present","query":{"templatePath":"missing.png"}}),
+                json!({"condition":"frame_changed","query":{"region":{"left":0,"top":0,"width":8,"height":8}}}),
+                json!({"condition":"uia_enabled","query":{"automationId":"save"}}),
+            ] {
+                args["steps"][1]["arguments"] = query;
+                let result = preview(&args);
+                assert_eq!(result["ok"], true, "{result}");
+                assert_eq!(result["data"]["windowBindings"], json!({"1":0}));
+                assert!(result["data"].get("sessionBindings").is_none());
+            }
+        }
+        for (patch, field) in [
+            (json!({"sessionId":"other"}), "sessionId"),
+            (json!({"windowHandleHash":"other"}), "windowHandleHash"),
+            (json!({"query":{"windowHandleHash":"other","automationId":"save"}}), "query.windowHandleHash"),
+            (json!({"condition":"window_present"}), "condition"),
+            (json!({"condition":"window_absent"}), "condition"),
+            (json!({"condition":"image_absent","query":{"templatePath":" "}}), "query.templatePath"),
+            (json!({"condition":"frame_changed","query":{"region":null}}), "query.region"),
+        ] {
+            let mut patched = args.clone();
+            patched["recoveryPatches"] = json!([{"stepIndex":1,"arguments":patch}]);
+            let failure = preview(&patched);
+            assert_eq!(failure["error"]["code"], "validation_failed", "{failure}");
+            assert_eq!(failure["evidence"]["inputPath"], format!("$.steps[1].arguments.{field}"), "{failure}");
+        }
+        args["steps"][1]["sessionFromStep"] = json!(0);
+        assert_eq!(preview(&args)["evidence"]["inputPath"], "$.steps[1].windowFromStep");
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
     fn workflow_previews_filtered_window_bindings_and_rejects_conflicting_scopes() {
         let audit_dir = WorkflowAuditDir::new();
         let runtime = Runtime::new(audit_dir.runtime_env());

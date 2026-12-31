@@ -1297,7 +1297,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                                 "arguments": { "type": "object" },
                                 "windowFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,
-                                    "description": "For observe.start or screenshot.capture: reference an earlier filtered window.list with offset=0 or observe.waitFor with condition=window_present (zero-based index). Execution stops at that step unless the search is complete with exactly one match. Omit window hashes on bound steps and their sessionFromStep consumers. Omit requestKey on the start and targetId on the capture. Preview shows windowBindings without selecting a window."
+                                    "description": "For observe.start, screenshot.capture or polling observe.waitFor (UIA, text, image or frame_changed; omit sessionId and sessionFromStep): reference an earlier filtered window.list with offset=0 or observe.waitFor with condition=window_present (zero-based index). Execution stops at that step unless the search is complete with exactly one match. Omit window hashes on bound steps and their sessionFromStep consumers. Omit requestKey on the start and targetId on the capture. Preview shows windowBindings without selecting a window."
                                 },
                                 "sessionFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,
