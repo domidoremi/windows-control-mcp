@@ -1217,6 +1217,14 @@ impl Runtime {
                         ev, false,
                     );
                 }
+                if let Err((field, message)) = check_workflow_image(step) {
+                    return failure(
+                        tool, started_at, "validation_failed",
+                        format!("Workflow step {index}: {message} No steps ran."),
+                        "Correct the image query at inputPath and preview the workflow again.",
+                        step_evidence(&format!("{path}.{field}")), false,
+                    );
+                }
                 continue;
             }
             let mut ev = step_evidence(&format!("$.steps[{index}].tool"));
@@ -1530,6 +1538,43 @@ fn check_workflow_resolution(
             invalid("bounds", "target.resolve bounds must lie within guardBounds."),
         _ => Ok(()),
     }
+}
+
+fn check_workflow_image(step: &WorkflowStep) -> Result<(), (String, String)> {
+    let args = &step.arguments;
+    let (args, prefix) = match step.tool.as_str() {
+        "target.resolve" if args["kind"] == "image" => (args, ""),
+        "automation.step" => {
+            let Some(resolve) = args.get("resolve").and_then(Value::as_object) else { return Ok(()) };
+            if resolve.get("kind").and_then(Value::as_str) != Some("image") { return Ok(()) }
+            (resolve, "resolve.")
+        }
+        "observe.waitFor" if matches!(args["condition"].as_str(), Some("image_present" | "image_absent")) => {
+            if args.contains_key("sessionId") {
+                return Err(("sessionId".into(), "Image waits require a window hash, not a UIA session.".into()));
+            }
+            if args.get("query").is_some_and(|query| query.get("processId").is_some()) {
+                return Err(("query.processId".into(), "Only window waits support query.processId.".into()));
+            }
+            (args, "")
+        }
+        _ => return Ok(()),
+    };
+    let window = crate::plan::resolve_window_hash("image", args)
+        .map_err(|err| (format!("{prefix}{}", err.field), err.message.to_owned()))?;
+    if let Some(session) = args.get("sessionId") {
+        if !session.as_str().is_some_and(|id| !id.trim().is_empty()) {
+            return Err((format!("{prefix}sessionId"), "The session ID must be a non-empty string.".into()));
+        }
+    } else if window.is_none() && step.session_from_step.is_none() {
+        return Err((format!("{prefix}windowHandleHash"), "Supply a windowHandleHash for image matching.".into()));
+    }
+    let empty = JsonObject::new();
+    let query = args.get("query").and_then(Value::as_object).unwrap_or(&empty);
+    crate::providers::vision::check_image_query(query).map_err(|err| {
+        let path = err.payload["inputPath"].as_str().unwrap_or("$.query");
+        (format!("{prefix}{}", path.trim_start_matches("$.")), err.message)
+    })
 }
 
 fn check_bound_observation(
@@ -2462,6 +2507,63 @@ mod tests {
         }
         let stopped = runtime.run_tool("observe.stop", &json!({"sessionId":ids["0"]}));
         assert_eq!(stopped["data"]["stopped"], true);
+        assert!(runtime.state.read().unwrap().sessions.is_empty());
+    }
+
+    #[test]
+    fn workflow_image_preflight_blocks_invalid_queries_before_session_creation() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-image-preflight");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let runtime = Runtime::new(env);
+        for (tool, args, field) in [
+            ("target.resolve", json!({"kind":"image","windowHandleHash":"w"}), "query"),
+            ("target.resolve", json!({"kind":"image","query":{"templatePath":"fake.png"}}), "windowHandleHash"),
+            ("target.resolve", json!({"kind":"image","query":{"windowHandleHash":"w",
+                "region":{"left":0,"top":0,"width":0,"height":1},"templateBase64":false}}), "query.region.width"),
+            ("observe.waitFor", json!({"condition":"image_absent","windowHandleHash":"w",
+                "query":{"templatePath":"fake.png","templateBase64":" "}}), "query.templateBase64"),
+            ("observe.waitFor", json!({"condition":"image_present","windowHandleHash":"w",
+                "query":{"windowHandleHash":"other"}}), "windowHandleHash"),
+            ("observe.waitFor", json!({"condition":"image_present","sessionId":"s"}), "sessionId"),
+            ("observe.waitFor", json!({"condition":"image_present","query":{"processId":1}}), "query.processId"),
+            ("automation.step", json!({"resolve":{"kind":"image","sessionId":" "}}), "resolve.sessionId"),
+            ("automation.step", json!({"resolve":{"kind":"image","windowHandleHash":"w",
+                "query":{"templatePath":3}}}), "resolve.query.templatePath"),
+        ] {
+            let result = runtime.run_tool("workflow.run", &json!({"idempotencyKey":"image-test", "steps":[
+                {"tool":"observe.start", "arguments":{"includeWindowSummary":false}},
+                {"tool":tool, "arguments":args},
+            ]}));
+            assert_eq!(result["error"]["code"], "validation_failed", "{result:?}");
+            let ev = &result["evidence"];
+            assert_eq!(ev["inputPath"], format!("$.steps[1].arguments.{field}"), "{result:?}");
+            assert_eq!(ev["stepsRun"], 0);
+            assert_eq!(ev["dispatched"], false);
+            assert!(!dir.path().exists());
+            let state = runtime.state.read().unwrap();
+            assert!(state.sessions.is_empty());
+            assert!(state.in_flight_plans.is_empty());
+            assert!(state.cached_plans.is_empty());
+        }
+    }
+
+    #[test]
+    fn workflow_image_preview_accepts_scoped_queries_without_loading_templates() {
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        let runtime = Runtime::new(env);
+        let result = runtime.run_tool("workflow.run", &json!({"dryRun":true,"steps":[
+            {"tool":"observe.start","arguments":{"windowHandleHash":"w"}},
+            {"tool":"target.resolve","sessionFromStep":0,"arguments":{"kind":"image","query":{
+                "templatePath":"missing.png","region":{"left":0,"top":0,"width":u32::MAX,"height":1}}}},
+            {"tool":"automation.step","arguments":{"resolve":{"kind":"image","sessionId":"synthetic",
+                "query":{"templateBase64":"not decoded","templatePath":null}}}},
+            {"tool":"observe.waitFor","arguments":{"condition":"image_present","windowHandleHash":"W",
+                "query":{"windowHandleHash":"w","templatePath":"missing.png"}}}
+        ]}));
+        assert_eq!(result["ok"], true, "{result:?}");
         assert!(runtime.state.read().unwrap().sessions.is_empty());
     }
 

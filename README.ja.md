@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.37.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.37.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -139,6 +139,8 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 保護されたコントロールや保護状態が不明な場合は、`labelsOmitted` に `name` と `automationId` を省略した理由が入ります。128 文字を超えるラベルは `namePreview` または `automationIdPreview` として先頭部分だけを返すため、完全一致のセレクターには使えません。
 
 ## ワークフロー内で観測セッションを使う
+
+`workflow.run` は実行前に、パッチ適用後の `target.resolve`、`automation.step.resolve`、`observe.waitFor` の画像クエリを検査します。空でない `templateBase64`（指定時に優先）または `templatePath` が必要です。`region` の `left`、`top`、`width`、`height` は符号なし 32 ビット整数で、幅と高さは正の値にします。プレビューではファイルの読み取り、PNG の内容、キャプチャ領域にテンプレートが収まるかは検査しません。
 
 `workflow.run`（既定では無効）を有効にし、`sessionFromStep` に先行する `observe.start` のステップ番号（0 始まり）を指定します。次の例ではウィンドウを更新せずに新しいセッションのキャッシュを読み取り、セッションを解放します。再試行にはワークフローの `idempotencyKey` を使い、参照先の開始ステップでは `requestKey`、参照するステップでは `arguments.sessionId` を省略します。
 

@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.37.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.37.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -139,6 +139,8 @@ Each call rescans the live UIA tree, so rows can repeat or be missed if the UI c
 For protected controls or unknown protection status, `labelsOmitted` explains why `name` and `automationId` are absent. Labels longer than 128 characters appear as `namePreview` or `automationIdPreview`; do not use these prefixes as exact selectors.
 
 ## Use an observation session within a workflow
+
+Before starting any step, `workflow.run` checks the patched image queries in `target.resolve`, `automation.step.resolve` and `observe.waitFor`. Use a nonempty `templateBase64` (takes precedence if present) or `templatePath`. In `region`, use unsigned 32-bit integers for `left`, `top`, `width` and `height`, with positive dimensions. A successful preview does not check file access, PNG contents or whether the template fits the captured frame.
 
 With `workflow.run` enabled (off by default), set `sessionFromStep` to the zero-based index of an earlier `observe.start`. This example reads the new session without refreshing windows, then releases it. Use the workflow's `idempotencyKey` for retries. Omit `requestKey` on the referenced start and `arguments.sessionId` on the consuming steps.
 
