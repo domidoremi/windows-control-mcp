@@ -4,7 +4,7 @@ pub(crate) const MAX_LIST_OFFSET: usize = MAX_TRAVERSAL_NODES - 2;
 
 #[cfg(windows)]
 mod imp {
-    use super::MAX_TRAVERSAL_NODES;
+    use super::{MAX_TRAVERSAL_NODES, StateProperty};
     use std::collections::VecDeque;
     use std::time::{Duration, Instant};
 
@@ -32,7 +32,8 @@ mod imp {
         UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
         UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
         UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
-        UIA_InvokePatternId, UIA_IsPasswordPropertyId, UIA_IsSelectionItemPatternAvailablePropertyId,
+        UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId,
+        UIA_IsSelectionItemPatternAvailablePropertyId,
         UIA_ListControlTypeId, UIA_ListItemControlTypeId,
         UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
         UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
@@ -1251,26 +1252,44 @@ mod imp {
     }
 
     #[derive(Default)]
-    pub(crate) struct ToggleStateReader {
+    pub(crate) struct StateReader {
         binding: Option<(String, VisualTarget)>,
         identity_lost: bool,
     }
 
     #[derive(Default)]
-    struct ToggleStateObservation {
+    struct StateObservation {
+        property: StateProperty,
         read_attempted: bool,
         read_completed: bool,
         raw_state: Option<i32>,
+        enabled: Option<bool>,
         hresult: Option<i32>,
         error: Option<String>,
     }
 
-    impl ToggleStateObservation {
+    impl StateObservation {
         fn failed(&mut self, operation: &str, error: windows::core::Error) -> ProviderError {
             self.hresult = Some(error.code().0);
             let message = format!("{operation} failed: {error}");
             self.error = Some(message.clone());
-            uia_error("provider_unavailable", message, "read_toggle_state")
+            uia_error("provider_unavailable", message, self.property.action())
+        }
+
+        fn complete_enabled(&mut self, result: windows::core::Result<VARIANT>) -> Result<(), ProviderError> {
+            self.read_attempted = true;
+            let value = result.map_err(|error| self.failed("GetCurrentPropertyValueEx(IsEnabled)", error))?;
+            // Unsupported properties can be reserved COM objects. Never coerce them to false.
+            if value.vt() == VT_BOOL {
+                self.enabled = bool::try_from(&value).ok();
+            }
+            if self.enabled.is_none() {
+                let message = "UIA IsEnabled is unsupported or did not return a boolean.";
+                self.error = Some(message.into());
+                return Err(uia_error("provider_unavailable", message, self.property.action()));
+            }
+            self.read_completed = true;
+            Ok(())
         }
 
         fn complete(&mut self, result: windows::core::Result<ToggleState>) -> Result<(), ProviderError> {
@@ -1281,13 +1300,13 @@ mod imp {
             if toggle_state_name(state).is_none() {
                 let message = format!("CurrentToggleState returned an unknown state: {}.", state.0);
                 self.error = Some(message.clone());
-                return Err(uia_error("provider_unavailable", message, "read_toggle_state"));
+                return Err(uia_error("provider_unavailable", message, self.property.action()));
             }
             Ok(())
         }
     }
 
-    impl ToggleStateReader {
+    impl StateReader {
         fn bind_or_match(&mut self, hash: &str) -> bool {
             if self.identity_lost {
                 return false;
@@ -1322,14 +1341,14 @@ mod imp {
 
         fn read_sample(
             &mut self, query: &JsonObject, timeout_ms: u64, payload: &mut JsonObject,
-            observation: &mut ToggleStateObservation,
+            observation: &mut StateObservation,
         ) -> Result<(), ProviderError> {
             let query = UiaQuery::from_object(query)?;
             payload.insert("requestedIndex".into(), json!(query.index));
             let Some(hash) = query.window_handle_hash else {
                 let mut error = uia_error(
-                    "validation_failed", "ToggleState observation requires query.windowHandleHash.",
-                    "read_toggle_state",
+                    "validation_failed", "UIA state observation requires query.windowHandleHash.",
+                    observation.property.action(),
                 );
                 error.payload.insert("inputPath".into(), json!("$.query.windowHandleHash"));
                 return Err(error);
@@ -1339,8 +1358,8 @@ mod imp {
             payload.insert("uiaStateIdentityMatched".into(), json!(matched));
             if !matched {
                 return Err(uia_error(
-                    "stale_target", "The original ToggleState window identity is unavailable or changed.",
-                    "read_toggle_state",
+                    "stale_target", "The original UIA window identity is unavailable or changed.",
+                    observation.property.action(),
                 ));
             }
             let result = (|| {
@@ -1354,6 +1373,11 @@ mod imp {
                 payload.insert("targetResolved".into(), json!(true));
                 payload.insert("latencyMs".into(), json!(latency_ms));
                 outcome.insert_evidence(payload);
+                if matches!(observation.property, StateProperty::Enabled) {
+                    return observation.complete_enabled(unsafe {
+                        resolved.element.GetCurrentPropertyValueEx(UIA_IsEnabledPropertyId, true)
+                    });
+                }
                 let pattern = unsafe {
                     resolved
                         .element
@@ -1370,7 +1394,7 @@ mod imp {
         }
 
         pub(crate) fn read(
-            &mut self, query: &JsonObject, timeout_ms: u64,
+            &mut self, property: StateProperty, query: &JsonObject, timeout_ms: u64,
         ) -> Result<JsonObject, ProviderError> {
             let started = Instant::now();
             let before = crate::providers::window::SessionSnapshot::capture();
@@ -1382,7 +1406,7 @@ mod imp {
             for key in ["uiaInitializationAttempted", "uiaSearchAttempted", "targetResolved", "searchComplete"] {
                 payload.insert(key.into(), json!(false));
             }
-            let mut observation = ToggleStateObservation::default();
+            let mut observation = StateObservation { property, ..Default::default() };
             let result = self.read_sample(query, timeout_ms, &mut payload, &mut observation);
             let result = match result {
                 Ok(()) => Ok(payload),
@@ -1392,7 +1416,7 @@ mod imp {
                     Err(error)
                 }
             };
-            let mut result = finish_toggle_state_read(result, &observation, started.elapsed().as_millis() as u64);
+            let mut result = finish_state_read(result, &observation, started.elapsed().as_millis() as u64);
             let payload = match &mut result {
                 Ok(payload) => payload,
                 Err(error) => &mut error.payload,
@@ -1404,8 +1428,8 @@ mod imp {
         }
     }
 
-    fn finish_toggle_state_read(
-        mut result: Result<JsonObject, ProviderError>, observation: &ToggleStateObservation, elapsed_ms: u64,
+    fn finish_state_read(
+        mut result: Result<JsonObject, ProviderError>, observation: &StateObservation, elapsed_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
         let identity_failed = match &result {
             Ok(payload) => payload,
@@ -1421,8 +1445,8 @@ mod imp {
                 }
             };
             let error = uia_error(
-                "stale_target", "The original ToggleState window identity is unavailable or changed.",
-                "read_toggle_state",
+                "stale_target", "The original UIA window identity is unavailable or changed.",
+                observation.property.action(),
             );
             payload.extend(error.payload);
             payload.remove("target");
@@ -1440,14 +1464,28 @@ mod imp {
             Ok(payload) => payload,
             Err(error) => &mut error.payload,
         };
-        let state = observation.raw_state.and_then(|raw| toggle_state_name(ToggleState(raw)));
+        let property = observation.property;
+        let (state, raw_state) = match property {
+            StateProperty::Toggle => (
+                json!(observation.raw_state.and_then(|raw| toggle_state_name(ToggleState(raw)))),
+                json!(observation.raw_state),
+            ),
+            StateProperty::Enabled => {
+                // Replace the best-effort target summary with this sample, including null on failure.
+                let enabled = json!(observation.enabled);
+                if let Some(target) = payload.get_mut("target").and_then(Value::as_object_mut) {
+                    target.insert("isEnabled".into(), enabled.clone());
+                }
+                (enabled.clone(), enabled)
+            }
+        };
         payload.insert("ok".into(), json!(state_read));
-        payload.insert("toggleState".into(), if state_read { json!(state) } else { Value::Null });
-        payload.insert("toggleStateObservation".into(), json!({
-            "method": "IUIAutomationTogglePattern.CurrentToggleState",
+        payload.insert(property.field().into(), if state_read { state } else { Value::Null });
+        payload.insert(property.observation().into(), json!({
+            "method": property.method(),
             "readAttempted": observation.read_attempted,
             "readCompleted": observation.read_completed,
-            "rawState": observation.raw_state,
+            "rawState": raw_state,
             "hresult": observation.hresult,
             "error": read_error,
             "elapsedMs": elapsed_ms,
@@ -1456,7 +1494,7 @@ mod imp {
         payload.insert("observationStatus".into(), json!(
             if state_read { "state_read" } else if not_found { "not_found" } else { "unavailable" }
         ));
-        super::mark_toggle_read_only(payload);
+        super::mark_state_read_only(payload, property);
         result
     }
 
@@ -2333,7 +2371,7 @@ mod imp {
             assert_eq!(toggle_state_name(ToggleState_Indeterminate), Some("indeterminate"));
         }
 
-        fn toggle_state_payload(identity_matched: bool) -> JsonObject {
+        fn state_payload(identity_matched: bool) -> JsonObject {
             let mut payload = JsonObject::new();
             payload.insert("uiaStateIdentityScope".into(), json!("top_level_handle_thread_process_snapshots"));
             payload.insert("uiaStateIdentityPhase".into(), json!("after_read"));
@@ -2345,7 +2383,7 @@ mod imp {
             payload
         }
 
-        fn assert_toggle_state_read_only(payload: &JsonObject) {
+        fn assert_state_read_only(payload: &JsonObject) {
             for key in [
                 "dispatched", "verified", "captureAttempted", "captureProduced", "captureReliable",
                 "captureFrameReadbackCompleted", "captureOutputDelivered", "printWindowFallbackAttempted",
@@ -2358,14 +2396,61 @@ mod imp {
         }
 
         #[test]
+        fn enabled_reader_requires_a_real_boolean_and_never_uses_the_target_default() {
+            for enabled in [false, true] {
+                let mut observation = StateObservation { property: StateProperty::Enabled, ..Default::default() };
+                observation.complete_enabled(Ok(VARIANT::from(enabled))).unwrap();
+                let mut sample = state_payload(true);
+                sample.get_mut("target").unwrap()["isEnabled"] = json!(!enabled);
+                let payload = finish_state_read(Ok(sample), &observation, 11).unwrap();
+                assert_eq!(payload["isEnabled"], enabled);
+                assert_eq!(payload["target"]["isEnabled"], enabled);
+                assert_eq!(payload["enabledObservation"]["rawState"], enabled);
+                assert_eq!(payload["enabledObservation"]["readCompleted"], true);
+                assert!(!payload.contains_key("toggleState"));
+                assert_state_read_only(&payload);
+
+                let lost = finish_state_read(Ok(state_payload(false)), &observation, 12).unwrap_err();
+                assert_eq!(lost.code, "stale_target");
+                assert!(!lost.payload.contains_key("target"));
+                assert_eq!(lost.payload["isEnabled"], Value::Null);
+                assert_eq!(lost.payload["enabledObservation"]["rawState"], enabled);
+                assert_eq!(lost.payload["observationCompleted"], false);
+            }
+        }
+
+        #[test]
+        fn enabled_reader_rejects_missing_non_boolean_and_failed_readbacks() {
+            let hresult = windows::core::HRESULT(-2_147_467_259);
+            for result in [Ok(VARIANT::default()), Ok(VARIANT::from(0i32)), Ok(VARIANT::from(1i32)),
+                           Err(windows::core::Error::from_hresult(hresult))] {
+                let failed = result.is_err();
+                let mut observation = StateObservation { property: StateProperty::Enabled, ..Default::default() };
+                let mut err = observation.complete_enabled(result).unwrap_err();
+                err.payload.extend(state_payload(true));
+                err.payload.get_mut("target").unwrap()["isEnabled"] = json!(false);
+                let err = finish_state_read(Err(err), &observation, 9).unwrap_err();
+                assert_eq!(err.code, "provider_unavailable");
+                let payload = err.payload;
+                assert_eq!(payload["isEnabled"], Value::Null);
+                assert_eq!(payload["target"]["isEnabled"], Value::Null);
+                assert_eq!(payload["observationCompleted"], false);
+                assert_eq!(payload["enabledObservation"]["readAttempted"], true);
+                assert_eq!(payload["enabledObservation"]["readCompleted"], false);
+                assert_eq!(payload["enabledObservation"]["hresult"], json!(failed.then_some(hresult.0)));
+                assert_state_read_only(&payload);
+            }
+        }
+
+        #[test]
         fn toggle_state_reader_preserves_three_valid_states_and_read_only_boundary() {
             for (state, expected) in [
                 (ToggleState_Off, "off"), (ToggleState_On, "on"),
                 (ToggleState_Indeterminate, "indeterminate"),
             ] {
-                let mut observation = ToggleStateObservation::default();
+                let mut observation = StateObservation::default();
                 observation.complete(Ok(state)).unwrap();
-                let payload = finish_toggle_state_read(Ok(toggle_state_payload(true)), &observation, 11).unwrap();
+                let payload = finish_state_read(Ok(state_payload(true)), &observation, 11).unwrap();
                 assert_eq!(payload["toggleState"], json!(expected));
                 assert_eq!(payload["observationCompleted"], json!(true));
                 assert_eq!(payload["observationStatus"], json!("state_read"));
@@ -2376,16 +2461,16 @@ mod imp {
                 }));
                 assert_eq!(payload["requestedIndex"], json!(2));
                 assert_eq!(payload["uiaSearchTiming"]["elapsedMs"], json!(7));
-                assert_toggle_state_read_only(&payload);
+                assert_state_read_only(&payload);
             }
         }
 
         #[test]
         fn toggle_state_reader_rejects_unknown_state_and_retains_raw_readback() {
-            let mut observation = ToggleStateObservation::default();
+            let mut observation = StateObservation::default();
             let mut error = observation.complete(Ok(ToggleState(99))).unwrap_err();
-            error.payload.extend(toggle_state_payload(true));
-            let error = finish_toggle_state_read(Err(error), &observation, 11).unwrap_err();
+            error.payload.extend(state_payload(true));
+            let error = finish_state_read(Err(error), &observation, 11).unwrap_err();
             assert_eq!(error.code, "provider_unavailable");
             assert_eq!(error.payload["toggleState"], Value::Null);
             assert_eq!(error.payload["toggleStateObservation"]["rawState"], json!(99));
@@ -2395,22 +2480,22 @@ mod imp {
             assert!(error.payload["toggleStateObservation"]["error"].as_str().unwrap().contains("unknown state"));
             assert_eq!(error.payload["observationCompleted"], json!(false));
             assert_eq!(error.payload["observationStatus"], json!("unavailable"));
-            assert_toggle_state_read_only(&error.payload);
+            assert_state_read_only(&error.payload);
         }
 
         #[test]
         fn toggle_state_reader_retains_pattern_and_property_hresult_failures() {
             let hresult = windows::core::HRESULT(-2_147_467_259);
             for property_read in [false, true] {
-                let mut observation = ToggleStateObservation::default();
+                let mut observation = StateObservation::default();
                 let failure = windows::core::Error::from_hresult(hresult);
                 let mut error = if property_read {
                     observation.complete(Err(failure)).unwrap_err()
                 } else {
                     observation.failed("GetCurrentPatternAs(IUIAutomationTogglePattern)", failure)
                 };
-                error.payload.extend(toggle_state_payload(true));
-                let error = finish_toggle_state_read(Err(error), &observation, 11).unwrap_err();
+                error.payload.extend(state_payload(true));
+                let error = finish_state_read(Err(error), &observation, 11).unwrap_err();
                 assert_eq!(error.payload["toggleState"], Value::Null);
                 assert_eq!(error.payload["toggleStateObservation"]["hresult"], json!(hresult.0));
                 assert_eq!(error.payload["toggleStateObservation"]["readAttempted"], json!(property_read));
@@ -2419,16 +2504,16 @@ mod imp {
                 assert!(error.payload["toggleStateObservation"]["error"].as_str().unwrap().contains(
                     if property_read { "CurrentToggleState" } else { "GetCurrentPatternAs" }
                 ));
-                assert_toggle_state_read_only(&error.payload);
+                assert_state_read_only(&error.payload);
             }
         }
 
         #[test]
         fn toggle_state_reader_identity_loss_revokes_target_and_success_without_erasing_readback() {
-            let mut observation = ToggleStateObservation::default();
+            let mut observation = StateObservation::default();
             observation.complete(Ok(ToggleState_On)).unwrap();
             for operation_failed in [false, true] {
-                let payload = toggle_state_payload(false);
+                let payload = state_payload(false);
                 let result = if operation_failed {
                     let mut error = uia_error("timeout", "Synthetic search timeout.", "find");
                     error.payload.extend(payload);
@@ -2436,7 +2521,7 @@ mod imp {
                 } else {
                     Ok(payload)
                 };
-                let error = finish_toggle_state_read(result, &observation, 11).unwrap_err();
+                let error = finish_state_read(result, &observation, 11).unwrap_err();
                 assert_eq!(error.code, "stale_target");
                 assert_eq!(error.payload["ok"], json!(false));
                 assert_eq!(error.payload["toggleState"], Value::Null);
@@ -2450,7 +2535,7 @@ mod imp {
                 if operation_failed {
                     assert_eq!(error.payload["uiaStateReadFailure"]["code"], json!("timeout"));
                 }
-                assert_toggle_state_read_only(&error.payload);
+                assert_state_read_only(&error.payload);
             }
         }
 
@@ -2465,7 +2550,7 @@ mod imp {
                 ("fixture", Some((original.0, TargetIdentity { thread: 8, process: 11 }))),
                 ("fixture", Some((original.0, TargetIdentity { thread: 7, process: 12 }))),
             ] {
-                let mut reader = ToggleStateReader::default();
+                let mut reader = StateReader::default();
                 assert!(reader.bind_or_match_target("fixture", Some(original)));
                 assert!(reader.bind_or_match_target("FIXTURE", Some(original)));
                 assert!(!reader.bind_or_match_target(hash, current));
@@ -2477,18 +2562,18 @@ mod imp {
         fn toggle_state_reader_retains_complete_negative_search_but_rejects_incomplete_search() {
             for complete in [false, true] {
                 let mut error = uia_error("target_not_found", "No matching element.", "find");
-                error.payload.extend(toggle_state_payload(true));
+                error.payload.extend(state_payload(true));
                 error.payload.remove("target");
                 error.payload.insert("targetResolved".into(), json!(false));
                 error.payload.insert("observationCompleted".into(), json!(complete));
                 error.payload.insert("observationStatus".into(), json!(if complete { "not_found" } else { "incomplete" }));
-                let error = finish_toggle_state_read(Err(error), &ToggleStateObservation::default(), 11).unwrap_err();
+                let error = finish_state_read(Err(error), &StateObservation::default(), 11).unwrap_err();
                 assert_eq!(error.code, "target_not_found");
                 assert_eq!(error.payload["toggleState"], Value::Null);
                 assert_eq!(error.payload["observationCompleted"], json!(complete));
                 assert_eq!(error.payload["observationStatus"], json!(if complete { "not_found" } else { "unavailable" }));
                 assert_eq!(error.payload["toggleStateObservation"]["readAttempted"], json!(false));
-                assert_toggle_state_read_only(&error.payload);
+                assert_state_read_only(&error.payload);
             }
         }
 
@@ -3220,15 +3305,52 @@ mod imp {
 pub use imp::{uia_find, uia_invoke, uia_scroll, uia_select, uia_set_value};
 
 #[cfg(windows)]
-pub(crate) use imp::{ComGuard, ToggleStateReader, create_automation, uia_list};
+pub(crate) use imp::{ComGuard, StateReader, create_automation, uia_list};
 
-fn mark_toggle_read_only(payload: &mut crate::types::JsonObject) {
+#[derive(Clone, Copy, Default)]
+pub(crate) enum StateProperty {
+    #[default]
+    Toggle,
+    Enabled,
+}
+
+impl StateProperty {
+    fn action(self) -> &'static str {
+        match self {
+            Self::Toggle => "read_toggle_state",
+            Self::Enabled => "read_enabled",
+        }
+    }
+
+    fn method(self) -> &'static str {
+        match self {
+            Self::Toggle => "IUIAutomationTogglePattern.CurrentToggleState",
+            Self::Enabled => "IUIAutomationElement.GetCurrentPropertyValueEx(IsEnabled, true)",
+        }
+    }
+
+    pub(crate) fn field(self) -> &'static str {
+        match self {
+            Self::Toggle => "toggleState",
+            Self::Enabled => "isEnabled",
+        }
+    }
+
+    fn observation(self) -> &'static str {
+        match self {
+            Self::Toggle => "toggleStateObservation",
+            Self::Enabled => "enabledObservation",
+        }
+    }
+}
+
+fn mark_state_read_only(payload: &mut crate::types::JsonObject, property: StateProperty) {
     use serde_json::{Value, json};
     crate::providers::screenshot::mark_capture_not_attempted(payload);
     payload.insert("provider".into(), json!("windows-rust"));
     payload.insert("mode".into(), json!("rust-uia"));
     payload.insert("route".into(), json!("uia"));
-    payload.insert("action".into(), json!("read_toggle_state"));
+    payload.insert("action".into(), json!(property.action()));
     for key in ["minimizedWakeAttempted", "minimizedWakeApplied", "dispatched", "verified"] {
         payload.insert(key.into(), json!(false));
     }
@@ -3237,12 +3359,12 @@ fn mark_toggle_read_only(payload: &mut crate::types::JsonObject) {
 
 #[cfg(not(windows))]
 #[derive(Default)]
-pub(crate) struct ToggleStateReader {}
+pub(crate) struct StateReader {}
 
 #[cfg(not(windows))]
-impl ToggleStateReader {
+impl StateReader {
     pub(crate) fn read(
-        &mut self, query: &crate::types::JsonObject, _timeout_ms: u64,
+        &mut self, property: StateProperty, query: &crate::types::JsonObject, _timeout_ms: u64,
     ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
         use serde_json::{Value, json};
         let before = crate::providers::window::SessionSnapshot::capture();
@@ -3250,14 +3372,14 @@ impl ToggleStateReader {
             "COM IUIAutomation provider is only available on Windows.",
         );
         let payload = &mut error.payload;
-        mark_toggle_read_only(payload);
+        mark_state_read_only(payload, property);
         payload.insert("requestedIndex".into(), query.get("index").cloned().unwrap_or(json!(0)));
         payload.insert("uiaStateIdentityScope".into(), json!("top_level_handle_thread_process_snapshots"));
         payload.insert("uiaStateIdentityPhase".into(), json!("not_checked"));
         payload.insert("uiaStateIdentityMatched".into(), Value::Null);
-        payload.insert("toggleState".into(), Value::Null);
-        payload.insert("toggleStateObservation".into(), json!({
-            "method": "IUIAutomationTogglePattern.CurrentToggleState",
+        payload.insert(property.field().into(), Value::Null);
+        payload.insert(property.observation().into(), json!({
+            "method": property.method(),
             "readAttempted": false, "readCompleted": false, "rawState": null,
             "hresult": null, "error": error.message, "elapsedMs": 0,
         }));

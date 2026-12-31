@@ -48,6 +48,7 @@ struct ProviderState {
     hwnd: AtomicIsize,
     name: Mutex<String>,
     name_reads: AtomicUsize,
+    enabled: AtomicBool,
     value: Mutex<String>,
     value_writes: AtomicUsize,
     ignore_write: AtomicBool,
@@ -92,10 +93,9 @@ impl IRawElementProviderSimple_Impl for FixtureProvider_Impl {
             Ok(VARIANT::from(UIA_CustomControlTypeId.0))
         } else if property == UIA_NativeWindowHandlePropertyId {
             Ok(VARIANT::from(self.state.hwnd.load(Ordering::Acquire) as i32))
-        } else if property == UIA_IsControlElementPropertyId
-            || property == UIA_IsContentElementPropertyId
-            || property == UIA_IsEnabledPropertyId
-        {
+        } else if property == UIA_IsEnabledPropertyId {
+            Ok(VARIANT::from(self.state.enabled.load(Ordering::Acquire)))
+        } else if property == UIA_IsControlElementPropertyId || property == UIA_IsContentElementPropertyId {
             Ok(VARIANT::from(true))
         } else if property == UIA_IsOffscreenPropertyId || property == UIA_IsPasswordPropertyId {
             Ok(VARIANT::from(false))
@@ -215,6 +215,7 @@ impl Drop for WindowResources {
 enum FixtureCommand {
     ChangeName(String, bool, mpsc::Sender<Result<(), String>>),
     ChangeToggle(ToggleState, bool, mpsc::Sender<Result<(), String>>),
+    EnableNamedControl(String, mpsc::Sender<Result<(), String>>),
 }
 
 fn run_fixture(
@@ -342,6 +343,19 @@ fn run_fixture(
                     })();
                     let _ = reply.send(result);
                 }
+                FixtureCommand::EnableNamedControl(name, reply) => {
+                    let old = state.enabled.swap(true, Ordering::AcqRel);
+                    *state.name.lock().map_err(|_| "fixture name mutex poisoned")? = name;
+                    let result = unsafe {
+                        UiaRaiseAutomationPropertyChangedEvent(
+                            &resources.context.provider,
+                            UIA_IsEnabledPropertyId,
+                            &VARIANT::from(old),
+                            &VARIANT::from(true),
+                        )
+                    }.map_err(|error| format!("raise fixture enabled event: {error}"));
+                    let _ = reply.send(result);
+                }
                 FixtureCommand::ChangeToggle(current, raise_events, reply) => {
                     let old = state.toggle_state.swap(current.0, Ordering::AcqRel);
                     let result = if raise_events {
@@ -381,6 +395,7 @@ impl Fixture {
             hwnd: AtomicIsize::new(0),
             name: Mutex::new("uia-event-initial".to_string()),
             name_reads: AtomicUsize::new(0),
+            enabled: AtomicBool::new(true),
             value: Mutex::new("initial".to_string()),
             value_writes: AtomicUsize::new(0),
             ignore_write: AtomicBool::new(false),
@@ -1026,6 +1041,77 @@ fn native_toggle_wait_reads_expected_state_without_dispatch_and_rejects_late_mat
         assert_eq!(fixture.state.value_writes.load(Ordering::Acquire), 0);
     });
     eprintln!("Native toggle wait acceptance: {acceptance}; handlers and fixture closed; no dispatch or sampled session change observed.");
+}
+
+#[test]
+fn native_enabled_wait_polls_disabled_and_rereads_after_enabled_signal() {
+    let (before, input_before) = quiet_session_before_fixture();
+    let mut fixture = Fixture::start();
+    fixture.state.enabled.store(false, Ordering::Release);
+    let hash = hash_handle_from_hwnd(fixture.hwnd);
+    let runtime = Runtime::new(RuntimeEnv::new());
+    let check_read = |result: &JsonObject, enabled: bool| {
+        assert_eq!(result["ok"], true, "{result:?}");
+        assert_eq!(result["data"]["target"]["isEnabled"], enabled);
+        for payload in [&result["data"], &result["evidence"]] {
+            assert_eq!(payload["isEnabled"], enabled, "{payload}");
+            assert_eq!(payload["enabledObservation"]["readCompleted"], true);
+            assert_eq!(payload["conditionVerified"], true);
+            for key in ["verified", "dispatched", "captureAttempted", "minimizedWakeAttempted"] {
+                assert_eq!(payload[key], false, "{key}: {payload}");
+            }
+        }
+    };
+    let disabled = runtime.run_tool("observe.waitFor", &json!({
+        "windowHandleHash":hash, "condition":"uia_disabled",
+        "query":{"nameExact":"uia-event-initial"}, "timeoutMs":3000,
+    }));
+    check_read(&disabled, false);
+    assert_eq!(disabled["data"]["waitRoute"], "interval-polling");
+
+    let start = runtime.run_tool("observe.start", &json!({
+        "windowHandleHash":hash, "includeUiaEvents":true, "includeWindowSummary":false, "ttlMs":10000,
+    }));
+    assert_eq!(start["ok"], true, "{start:?}");
+    let session_id = start["data"]["sessionId"].as_str().unwrap();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Gate on a copied nonmatching name, not the number of IsEnabled reads per lookup.
+        // Only IsEnabled raises a signal. The next lookup must find the new name and read its state.
+        let commands = fixture.commands.clone();
+        let mutation = fixture.after_next_name_read(move || {
+            let (reply, receive) = mpsc::channel();
+            commands.send(FixtureCommand::EnableNamedControl("uia-event-ready".into(), reply))
+                .map_err(|error| error.to_string())?;
+            receive.recv_timeout(Duration::from_secs(2)).map_err(|error| error.to_string())?
+        });
+        let enabled = runtime.run_tool("observe.waitFor", &json!({
+            "sessionId":session_id, "condition":"uia_enabled", "query":{"nameExact":"uia-event-ready"},
+            "timeoutMs":3000, "intervalMs":50, "eventFallbackMs":3000,
+        }));
+        mutation.join().unwrap().unwrap();
+        check_read(&enabled, true);
+        let data = &enabled["data"];
+        assert_eq!(data["target"]["name"], "uia-event-ready");
+        assert_eq!(data["waitRoute"], "uia-native-events-with-periodic-recheck");
+        assert!(data["attempts"].as_u64().unwrap() >= 2, "{data}");
+        assert!(data["nativeEventWakeups"].as_u64().unwrap() >= 1, "{data}");
+        assert_eq!(data["nativeEventsConsumed"], false);
+        let page = runtime.run_tool("observe.events", &json!({"sessionId":session_id}));
+        assert_eq!(page["ok"], true, "{page:?}");
+        assert!(page["data"]["events"].as_array().unwrap().iter().any(|event| {
+            event["property"] == "enabled" && event["verified"] == false
+        }), "{page:?}");
+    }));
+    complete_acceptance_after_cleanup(outcome, || {
+        let stop = runtime.run_tool("observe.stop", &json!({"sessionId":session_id}));
+        fixture.finish();
+        assert_eq!(stop["ok"], true, "{stop:?}");
+        assert_eq!(stop["data"]["nativeHandlerRemovalAcknowledged"], true);
+        assert_eq!(fixture.state.toggle_calls.load(Ordering::Acquire), 0);
+        assert_eq!(fixture.state.value_writes.load(Ordering::Acquire), 0);
+        assert_eq!(SessionSnapshot::capture(), before);
+        assert_eq!(last_input_tick(), Some(input_before));
+    });
 }
 
 #[test]

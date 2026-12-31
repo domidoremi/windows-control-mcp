@@ -292,6 +292,23 @@ fn validate_against_schema_depth(
         }
     }
 
+    // Check alternatives last so unknown fields and malformed selectors retain
+    // their specific paths instead of being reported as missing alternatives.
+    if let Some(Value::Array(choices)) = schema.get("anyOf")
+        && !choices.iter().any(|choice| match choice {
+            Value::Bool(valid) => *valid,
+            Value::Object(branch) => validate_against_schema_depth(value, branch, path, depth + 1).is_none(),
+            _ => false,
+        })
+    {
+        return Some(SchemaValidationIssue {
+            path: path.to_string(),
+            reason: "anyOf".to_string(),
+            expected: Value::Array(choices.clone()),
+            actual: value_type(value).to_string(),
+        });
+    }
+
     None
 }
 

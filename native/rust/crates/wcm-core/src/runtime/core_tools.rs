@@ -260,7 +260,7 @@ pub(super) const WAIT_INTERVAL_MS: u64 = 200;
 pub(super) const WAIT_EVENT_FALLBACK_MS: u64 = 2000;
 
 pub(super) fn native_wait_condition(condition: &str) -> bool {
-    matches!(condition, "uia_present" | "uia_absent" | "uia_toggle_state")
+    matches!(condition, "uia_present" | "uia_absent" | "uia_toggle_state" | "uia_enabled" | "uia_disabled")
 }
 
 impl Runtime {
@@ -1741,16 +1741,13 @@ impl Runtime {
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        if !matches!(
+        if !native_wait_condition(condition) && !matches!(
             condition,
             "text_present"
                 | "text_absent"
                 | "image_present"
                 | "image_absent"
                 | "frame_changed"
-                | "uia_present"
-                | "uia_absent"
-                | "uia_toggle_state"
                 | "window_present"
                 | "window_absent"
         ) {
@@ -1864,16 +1861,25 @@ impl Runtime {
                 );
             }
         }
-        if native_wait_condition(condition)
-            && let Some(raw) = args.get("query")
-            && let Some(issue) = crate::schema_validation::validate_against_schema(
-                raw, &crate::catalog::UIA_QUERY_SCHEMA, "$.query",
-            )
-        {
-            return self.wait_validation_failure(
-                tool, started_at, &issue.path, "uia_query_selector_invalid",
-                "Use non-blank UIA selectors. Specify name for a substring or nameExact for the full name, never both.",
-            );
+        let enabled_wait = matches!(condition, "uia_enabled" | "uia_disabled");
+        if native_wait_condition(condition) && (enabled_wait || args.contains_key("query")) {
+            let schema = if enabled_wait {
+                &crate::catalog::UIA_ENABLED_QUERY_SCHEMA
+            } else {
+                &crate::catalog::UIA_QUERY_SCHEMA
+            };
+            if let Some(issue) = crate::schema_validation::validate_against_schema(
+                args.get("query").unwrap_or(&Value::Null), schema, "$.query",
+            ) {
+                let message = if enabled_wait && issue.path == "$.query" {
+                    "Select a control by automationId, name, nameExact, controlType, className or runtimeIdHash."
+                } else {
+                    "Use non-blank UIA selectors. Specify name for a substring or nameExact for the full name, never both."
+                };
+                return self.wait_validation_failure(
+                    tool, started_at, &issue.path, "uia_query_selector_invalid", message,
+                );
+            }
         }
         let frame_region = if condition == "frame_changed" && let Some(value) = query.get("region") {
             match screenshot::CaptureRegion::parse(value, "$.query.region") {
@@ -1889,10 +1895,10 @@ impl Runtime {
             Ok(pacer) => pacer,
             Err(failure) => return failure,
         };
-        if condition == "uia_toggle_state" && !query.contains_key("windowHandleHash") {
+        if (condition == "uia_toggle_state" || enabled_wait) && !query.contains_key("windowHandleHash") {
             return self.wait_validation_failure(
                 tool, started_at, "$.windowHandleHash", "wait_window_handle_hash_missing",
-                "uia_toggle_state requires an explicit windowHandleHash or a native observation session.",
+                "UIA state conditions require an explicit windowHandleHash or a native observation session.",
             );
         }
         let mut result = self.observe_wait_for_condition(
@@ -1995,7 +2001,7 @@ impl Runtime {
                 started_at,
                 "$.sessionId",
                 "wait_session_condition_unsupported",
-                "sessionId selects native UIA waiting and supports only uia_present/uia_absent/uia_toggle_state.",
+                "sessionId supports uia_present, uia_absent, uia_toggle_state, uia_enabled and uia_disabled only.",
             ));
         }
         if fallback_ms < interval_ms {
@@ -2160,7 +2166,12 @@ impl Runtime {
             let mut visual_target = screenshot::VisualWait::default();
             #[cfg(windows)]
             let mut image = vision::ImageQuery::new(&query);
-            let mut toggle_reader = uia::ToggleStateReader::default();
+            let mut state_reader = uia::StateReader::default();
+            let state = match condition {
+                "uia_toggle_state" => Some((uia::StateProperty::Toggle, json!(expected_toggle_state))),
+                "uia_enabled" | "uia_disabled" => Some((uia::StateProperty::Enabled, json!(condition == "uia_enabled"))),
+                _ => None,
+            };
             loop {
                 if let Err(err) = pacer.begin_observation() {
                     return self.wait_for_provider_failure(
@@ -2184,10 +2195,13 @@ impl Runtime {
                     // deadline after the synchronous read, without claiming a late match.
                     "uia_present" | "uia_absent" => uia::uia_find(&query, timeout_ms.min(800))
                         .and_then(uia_wait_observation),
-                    "uia_toggle_state" => toggle_reader.read(&query, timeout_ms.min(800))
-                        .and_then(uia_wait_observation),
                     "window_present" | "window_absent" => find_matching_window(&query),
-                    _ => return self.validation_failure(tool, started_at, "Unsupported wait condition provider."),
+                    _ => {
+                        let Some((property, _)) = &state else {
+                            return self.validation_failure(tool, started_at, "Unsupported wait condition provider.");
+                        };
+                        state_reader.read(*property, &query, timeout_ms.min(800)).and_then(uia_wait_observation)
+                    }
                 };
                 if condition == "uia_toggle_state" {
                     let payload = match &mut observation {
@@ -2197,7 +2211,7 @@ impl Runtime {
                     payload.insert("expectedToggleState".to_string(), json!(expected_toggle_state));
                 }
                 #[cfg(windows)]
-                if matches!(condition, "uia_present" | "uia_absent" | "uia_toggle_state") {
+                if native_wait_condition(condition) {
                     pacer.record_uia_sample(&observation);
                 }
                 #[cfg(windows)]
@@ -2208,8 +2222,8 @@ impl Runtime {
                 } else {
                     observation
                 };
-                let evaluated = if condition == "uia_toggle_state" {
-                    evaluate_toggle_state_observation(expected_toggle_state, observation)
+                let evaluated = if let Some((property, expected)) = &state {
+                    evaluate_state_observation(*property, expected, observation)
                 } else {
                     evaluate_presence_observation(condition, observation)
                 };
@@ -3270,6 +3284,7 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
         "baselineReset", "baselineResetReason", "previousCaptureRoute", "baselineUnchanged", "discardedReason",
         "visualTargetIdentityScope", "visualTargetIdentityPhase", "visualTargetIdentityMatched",
         "expectedToggleState", "toggleState", "toggleStateObservation",
+        "isEnabled", "enabledObservation",
         "uiaStateIdentityScope", "uiaStateIdentityPhase", "uiaStateIdentityMatched",
         "captureError", "captureDegradedReason",
         "comparisonSkippedReason", "routeMismatchCount", "olderCompositionCount",
@@ -3316,11 +3331,11 @@ fn evaluate_presence_observation(
     }
 }
 
-fn evaluate_toggle_state_observation(
-    expected: &str, observation: Result<JsonObject, crate::providers::ProviderError>,
+fn evaluate_state_observation(
+    property: uia::StateProperty, expected: &Value, observation: Result<JsonObject, crate::providers::ProviderError>,
 ) -> Result<(bool, JsonObject), crate::providers::ProviderError> {
     match observation {
-        Ok(payload) => Ok((payload.get("toggleState").and_then(Value::as_str) == Some(expected), payload)),
+        Ok(payload) => Ok((payload.get(property.field()) == Some(expected), payload)),
         Err(err) if err.code == "target_not_found"
             && err.payload.get("observationCompleted").and_then(Value::as_bool) == Some(true)
             && err.payload.get("observationStatus").and_then(Value::as_str) == Some("not_found") =>
@@ -3701,7 +3716,7 @@ mod tests {
     #[test]
     fn uia_wait_rejects_unknown_selectors_before_session_lookup() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
-        for condition in ["uia_present", "uia_absent", "uia_toggle_state"] {
+        for condition in ["uia_present", "uia_absent", "uia_toggle_state", "uia_enabled", "uia_disabled"] {
             let mut args = json!({"condition":condition, "sessionId":"missing",
                 "query":{"nameContains":"Save", "windowHandleHash":"fixture"}});
             if condition == "uia_toggle_state" {
@@ -3762,7 +3777,7 @@ mod tests {
                 assert_eq!(result["evidence"][key], false, "{key}");
             }
         }
-        for condition in ["uia_present", "uia_absent", "window_present", "frame_changed"] {
+        for condition in ["uia_present", "uia_absent", "uia_enabled", "uia_disabled", "window_present", "frame_changed"] {
             let result = runtime.run_tool("observe.waitFor", &json!({
                 "condition":condition,"expectedToggleState":"on","sessionId":"must-not-be-read",
             }));
@@ -3807,12 +3822,59 @@ mod tests {
     }
 
     #[test]
+    fn enabled_wait_requires_scope_and_a_control_selector_before_reading() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for condition in ["uia_enabled", "uia_disabled"] {
+            for (mut args, path) in [
+                (json!({"query":{"name":"Save"}}), "$.windowHandleHash"),
+                (json!({"windowHandleHash":"fixture"}), "$.query"),
+                (json!({"query":{"windowHandleHash":"fixture", "index":0}}), "$.query"),
+                (json!({"sessionId":"missing", "query":{"index":1}}), "$.query"),
+            ] {
+                args["condition"] = json!(condition);
+                let result = runtime.run_tool("observe.waitFor", &args);
+                assert_eq!(result["error"]["code"], "validation_failed", "{result:?}");
+                assert_eq!(result["evidence"]["inputPath"], path);
+                assert_eq!(result["evidence"]["conditionVerified"], false);
+                assert_eq!(result["evidence"]["attempts"], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn enabled_wait_requires_a_matching_read_and_retains_it_in_summary() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        for (condition, enabled) in [("uia_enabled", true), ("uia_disabled", false)] {
+            let sample = json!({
+                "route":"uia", "target":{"targetId":"uia:enabled-test", "runtimeIdHash":"enabled-test", "isEnabled":enabled},
+                "isEnabled":enabled, "enabledObservation":{"readCompleted":true,"rawState":enabled},
+                "uiaStateIdentityMatched":true, "dispatched":false, "verified":false,
+            });
+            let payload = uia_wait_observation(sample.as_object().unwrap().clone()).unwrap();
+            let (matched, payload) = evaluate_state_observation(uia::StateProperty::Enabled, &json!(!enabled), Ok(payload)).unwrap();
+            assert!(!matched);
+            let (matched, payload) = evaluate_state_observation(uia::StateProperty::Enabled, &json!(enabled), Ok(payload)).unwrap();
+            assert!(matched);
+            let result = runtime.wait_for_matched(&tool, now_ms(), condition, 2, Instant::now(), payload);
+            assert_eq!(result["data"]["target"]["isEnabled"], enabled);
+            let summary = crate::result::apply_evidence_level(result, Some("summary"), None);
+            let evidence = &summary["evidence"];
+            assert_eq!(evidence["conditionVerified"], true);
+            assert_eq!(evidence["verified"], false);
+            assert_eq!(evidence["dispatched"], false);
+            assert_eq!(evidence["isEnabled"], enabled);
+            assert_eq!(evidence["enabledObservation"], sample["enabledObservation"]);
+        }
+    }
+
+    #[test]
     fn toggle_wait_keeps_valid_mismatches_and_complete_missing_element_reads_pending() {
         for expected in ["off", "on", "indeterminate"] {
             for observed in ["off", "on", "indeterminate"] {
                 let payload = json!({"toggleState":observed,"observationCompleted":true,"observationStatus":"state_read"})
                     .as_object().unwrap().clone();
-                let (matched, retained) = evaluate_toggle_state_observation(expected, Ok(payload.clone())).unwrap();
+                let (matched, retained) = evaluate_state_observation(uia::StateProperty::Toggle, &json!(expected), Ok(payload.clone())).unwrap();
                 assert_eq!(matched, expected == observed);
                 assert_eq!(retained, payload);
             }
@@ -3820,7 +3882,7 @@ mod tests {
         let missing = json!({"observationCompleted":true,"observationStatus":"not_found","searchComplete":true})
             .as_object().unwrap().clone();
         let error = crate::providers::ProviderError::new("target_not_found", "Missing", missing.clone());
-        let (matched, retained) = evaluate_toggle_state_observation("on", Err(error)).unwrap();
+        let (matched, retained) = evaluate_state_observation(uia::StateProperty::Toggle, &json!("on"), Err(error)).unwrap();
         assert!(!matched);
         assert_eq!(retained, missing);
         for (code, payload) in [
@@ -3829,7 +3891,7 @@ mod tests {
             ("target_not_found", json!({"observationCompleted":true,"observationStatus":"unavailable"})),
         ] {
             let error = crate::providers::ProviderError::new(code, "Unavailable", payload.as_object().unwrap().clone());
-            let retained = evaluate_toggle_state_observation("off", Err(error)).unwrap_err();
+            let retained = evaluate_state_observation(uia::StateProperty::Toggle, &json!("off"), Err(error)).unwrap_err();
             assert_eq!(retained.code, code);
             assert_eq!(retained.payload, *payload.as_object().unwrap());
         }
@@ -3849,7 +3911,7 @@ mod tests {
             "dispatched":false,"verified":false,"visualChangeObserved":null,
         });
         let payload = uia_wait_observation(sample.as_object().unwrap().clone()).unwrap();
-        let (matched, payload) = evaluate_toggle_state_observation("on", Ok(payload)).unwrap();
+        let (matched, payload) = evaluate_state_observation(uia::StateProperty::Toggle, &json!("on"), Ok(payload)).unwrap();
         assert!(matched);
         let result = runtime.wait_for_matched(&tool, now_ms(), "uia_toggle_state", 1, Instant::now(), payload);
         for level in ["standard", "summary"] {
