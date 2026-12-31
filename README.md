@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.29.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.30.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -82,6 +82,10 @@ In `automation.step`, set `verify.screenshot=true` and pass the same rectangle a
 To limit OCR to part of a window, set `query.region` in `target.resolve` or `automation.step.resolve` (with `kind` set to `ocr` or `text`), or in `observe.waitFor` for `text_present` or `text_absent`. Example for `target.resolve`: `{"kind":"ocr","query":{"windowHandleHash":"<windowHandleHash>","text":"Save","region":{"left":20,"top":40,"width":320,"height":180}},"evidenceLevel":"standard"}`.
 
 Use physical pixels from the top-left of the actual captured window frame. Offsets must be nonnegative integers and dimensions must be positive integers. The full-frame capture budget applies. The frame is cropped before OCR, so only the selected region is recognized. An out-of-bounds rectangle is rejected and an all-black region is unusable. Neither proves absence. `occurrence` starts at 0 within the region, and `matchCount` counts only matches there. `frameBounds` remains relative to the full frame; `bounds` uses screen coordinates. Standard evidence shows the selected `ocrRegion`.
+
+To wait for a progress bar to change, pass `query.region` to `observe.waitFor`: `{"condition":"frame_changed","windowHandleHash":"<windowHandleHash>","query":{"region":{"left":20,"top":200,"width":100,"height":20}},"minChangeRatio":0.05,"evidenceLevel":"standard"}`.
+
+The 100 × 20 region contains 2,000 pixels (`diff.sampledPixels`), so `minChangeRatio: 0.05` requires at least 100 changed pixels inside it. Changes outside it and resizing alone do not count. Use nonnegative integer offsets and positive integer dimensions in physical pixels from the captured frame’s top-left corner. `frameRegion` and `diff.changedBounds` use the same full-frame coordinates. The full-frame capture budget still applies. Both frames must contain the entire region; an out-of-bounds region returns an error rather than being clipped. Omit `query.region` to compare the full frame and count resizing as a change.
 
 | Task | Route and default behavior |
 | --- | --- |

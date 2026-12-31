@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.29.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.30.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -82,6 +82,10 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 要限定 OCR 识别范围，可在 `target.resolve` 或 `automation.step.resolve`（`kind` 为 `ocr` 或 `text`）中设置 `query.region`。`observe.waitFor` 的 `text_present` 和 `text_absent` 条件也支持该字段。`target.resolve` 示例：`{"kind":"ocr","query":{"windowHandleHash":"<windowHandleHash>","text":"Save","region":{"left":20,"top":40,"width":320,"height":180}},"evidenceLevel":"standard"}`。
 
 以实际捕获的窗口帧左上角为原点，单位为物理像素。偏移量必须是非负整数，宽高必须是正整数。先按整帧预算捕获，再裁剪并仅识别选区。越界的矩形会被拒绝，全黑的选区不可用，两者都不能证明文字不存在。`occurrence` 在选区内从 0 开始编号，`matchCount` 只统计选区内的匹配项。`frameBounds` 仍相对整帧，`bounds` 为屏幕坐标。使用 `standard` 级别的证据可查看选区 `ocrRegion`。
+
+要等待进度条发生变化，可向 `observe.waitFor` 传入 `query.region`：`{"condition":"frame_changed","windowHandleHash":"<windowHandleHash>","query":{"region":{"left":20,"top":200,"width":100,"height":20}},"minChangeRatio":0.05,"evidenceLevel":"standard"}`。
+
+示例选区为 100 × 20，共 2,000 个像素（`diff.sampledPixels`）。`minChangeRatio: 0.05` 表示选区内至少 100 个像素发生变化才满足条件。选区外的变化或单纯调整窗口大小不会触发。以捕获帧左上角为原点，单位为物理像素，偏移量为非负整数，宽高为正整数。`frameRegion` 和 `diff.changedBounds` 使用同一整帧坐标系。捕获仍按整帧计算预算。两帧都必须完整容纳选区，越界时报错，不裁剪。不指定 `query.region` 时，默认比较整个画面，帧尺寸变化本身即可满足条件。
 
 | 任务 | 路径与默认行为 |
 | --- | --- |
