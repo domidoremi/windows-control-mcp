@@ -135,7 +135,9 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 
 `target.list` の各行と `target.resolve` の UIA ターゲットで、`isEnabled`（有効）と `isOffscreen`（画面外）を確認できます。`null` は真偽値を取得できなかったことを示します。どちらも読み取り時点の状態で、`target.preview` はキャッシュ値を返します。有効になるまで待つには、`observe.waitFor` に `condition="uia_enabled"` を指定します。
 
-`offset`（0–1998、既定値 0）は、`controlType` で絞り込んだ後、一致するコントロールを幅優先順に指定件数だけスキップします。`data.truncationReason="result_limit"` の場合のみ、次の一致が確認され、`data.nextOffset` が返ります。値が 20 なら、同じウィンドウと絞り込み条件で次のページを取得します。例：`{"windowHandleHash":"<windowHandleHash>","controlType":"Button","offset":20,"evidenceLevel":"standard"}`。
+`isEnabled` と `isOffscreen` は個別にも組み合わせても指定できます。例：`{"windowHandleHash":"<windowHandleHash>","controlType":"Button","isEnabled":true,"isOffscreen":false,"evidenceLevel":"standard"}` は UIA が有効かつ画面内と報告したボタンを列挙します。クリックできる保証はありません。状態が不明で一致を判定できない場合、そこでページを終了し、`data.truncationReason="state_unknown"` と `searchComplete=false` を返します。`nextOffset` はありません。`evidence.unknownState` が示す条件を外して `offset=0` から再取得します。
+
+`offset`（0–1998、既定値 0）は、すべての条件で絞り込んだ後、一致するコントロールを幅優先順に指定件数だけスキップします。`data.truncationReason="result_limit"` の場合のみ、次の一致が確認され、`data.nextOffset` が返ります。値が 20 なら、同じウィンドウと絞り込み条件で次のページを取得します。例：`{"windowHandleHash":"<windowHandleHash>","controlType":"Button","offset":20,"evidenceLevel":"standard"}`。
 
 呼び出しごとに現在の UIA ツリーを再走査するため、画面が変わるとページ間で重複や抜けが生じることがあります。スキップしたコントロールにも時間と走査件数の制限が適用されます。`data.searchComplete` は今回の走査が完了したかを示し、スキップした項目まで返したことを意味しません。`false` の場合、`nextOffset` がなくても、一覧にないコントロールが存在しないとは判断できません。
 

@@ -626,6 +626,11 @@ mod tests {
             .find(|tool| tool["name"] == "target.list").unwrap();
         let schema = &tool["inputSchema"];
         assert_eq!(schema["required"], json!(["windowHandleHash"]));
+        for key in ["isEnabled", "isOffscreen"] {
+            let field = &schema["properties"][key];
+            assert_eq!(field["type"], "boolean");
+            assert!(field.get("default").is_none());
+        }
         for (key, min, max, default) in [("offset", 0, 1998, 0), ("limit", 1, 50, 20), ("timeoutMs", 50, 5000, 1000)] {
             let field = &schema["properties"][key];
             assert_eq!(field["type"], "integer");
@@ -638,6 +643,9 @@ mod tests {
             (json!({"windowHandleHash":" \t "}), "windowHandleHash"),
             (json!({"windowHandleHash":"fixture", "controlType":" "}), "controlType"),
             (json!({"windowHandleHash":"fixture", "controlType":1}), "controlType"),
+            (json!({"windowHandleHash":"fixture", "isEnabled":null}), "isEnabled"),
+            (json!({"windowHandleHash":"fixture", "isEnabled":"false"}), "isEnabled"),
+            (json!({"windowHandleHash":"fixture", "isOffscreen":0}), "isOffscreen"),
             (json!({"windowHandleHash":"fixture", "offset":-1}), "offset"),
             (json!({"windowHandleHash":"fixture", "offset":0.5}), "offset"),
             (json!({"windowHandleHash":"fixture", "offset":1999}), "offset"),
@@ -679,7 +687,11 @@ mod tests {
         assert_eq!(missing["evidence"]["inputPath"], "$.steps[0].arguments.windowHandleHash");
         let invalid = preview(json!({"windowHandleHash":"fixture", "offset":-1}));
         assert_eq!(invalid["evidence"]["inputPath"], "$.steps[0].arguments.offset");
+        let unknown = preview(json!({"windowHandleHash":"fixture", "isOffscreen":null}));
+        assert_eq!(unknown["evidence"]["inputPath"], "$.steps[0].arguments.isOffscreen");
         for args in [
+            json!({"windowHandleHash":"fixture", "isEnabled":false}),
+            json!({"windowHandleHash":"fixture", "controlType":"Button", "isEnabled":true, "isOffscreen":false}),
             json!({"windowHandleHash":"fixture", "offset":1998.0}),
             json!({"windowHandleHash":"fixture"}),
             json!({"windowHandleHash":"fixture", "controlType":"bUtToN", "limit":1.0, "timeoutMs":50.0}),

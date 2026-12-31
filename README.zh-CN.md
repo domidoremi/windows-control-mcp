@@ -135,7 +135,9 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 查看 `target.list` 每一行或 `target.resolve` 返回的 UIA 目标中的 `isEnabled`（是否启用）和 `isOffscreen`（是否离屏）。`null` 表示无法读到有效的布尔值。这两个字段只反映读取时的状态，`target.preview` 返回缓存值。需要等待控件启用时，用 `observe.waitFor` 并指定 `condition="uia_enabled"`。
 
-`offset` 范围为 0–1998（默认 0），先按 `controlType` 筛选，再按广度优先顺序跳过指定数量的匹配控件。只有 `data.truncationReason="result_limit"` 表示已确认还有匹配项，并返回 `data.nextOffset`。例如，若该值为 20，保留同一窗口和筛选条件，请求下一页：`{"windowHandleHash":"<windowHandleHash>","controlType":"Button","offset":20,"evidenceLevel":"standard"}`。
+可单独或组合使用 `isEnabled` 和 `isOffscreen` 筛选。例如 `{"windowHandleHash":"<windowHandleHash>","controlType":"Button","isEnabled":true,"isOffscreen":false,"evidenceLevel":"standard"}` 只列出 UIA 报告为已启用且未离屏的按钮，不保证可点击。若状态未知且无法判断是否匹配，本页到此结束，返回 `data.truncationReason="state_unknown"`、`searchComplete=false`，不返回 `nextOffset`。移除 `evidence.unknownState` 指出的筛选条件，从 `offset=0` 重新查看。
+
+`offset` 范围为 0–1998（默认 0），先应用全部筛选条件，再按广度优先顺序跳过指定数量的匹配控件。只有 `data.truncationReason="result_limit"` 表示已确认还有匹配项，并返回 `data.nextOffset`。例如，若该值为 20，保留同一窗口和筛选条件，请求下一页：`{"windowHandleHash":"<windowHandleHash>","controlType":"Button","offset":20,"evidenceLevel":"standard"}`。
 
 每次调用都会重新扫描实时 UIA 树，界面变化可能导致跨页重复或遗漏。跳过的控件仍计入时间和遍历预算。`data.searchComplete` 只说明本次扫描是否完成，不表示已返回跳过的控件。若为 `false`，即使没有 `nextOffset`，也不能据此断定未列出的控件不存在。
 

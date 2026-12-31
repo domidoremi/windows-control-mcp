@@ -245,6 +245,21 @@ fn owned_desktop_native_capture_and_semantic_probe() {
             {
                 return Err(ProviderError::new("verification_failed", "Button state differed from discovery.", listed));
             }
+            // Compare against the stable fixture snapshot, without assuming that an
+            // inactive desktop reports its controls as on-screen.
+            let filtered = runtime.run_tool("target.list", &json!({
+                "windowHandleHash":hash, "controlType":"Button", "timeoutMs":3_000,
+                "isEnabled":true, "isOffscreen":discovered["isOffscreen"],
+                "evidenceLevel":"standard", "maxOutputTokens":2000,
+            }));
+            let expected: Vec<_> = listed["data"]["controls"].as_array().unwrap().iter()
+                .filter(|row| row["isEnabled"] == true && row["isOffscreen"] == discovered["isOffscreen"])
+                .collect();
+            if filtered["ok"] != true || filtered["data"]["searchComplete"] != true
+                || filtered["data"]["controls"] != json!(expected)
+            {
+                return Err(ProviderError::new("verification_failed", "Button state filter differed from discovery.", filtered));
+            }
             let exact = runtime.run_tool("target.resolve", &json!({
                 "kind":"uia", "windowHandleHash":hash, "timeoutMs":1_000,
                 "query":{"controlType":"Button", "nameExact":"Commit marker"},

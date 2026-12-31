@@ -2,9 +2,16 @@ const MAX_TRAVERSAL_NODES: usize = 2_000;
 // The root counts toward the visit budget but never toward the descendant offset.
 pub(crate) const MAX_LIST_OFFSET: usize = MAX_TRAVERSAL_NODES - 2;
 
+#[derive(Default)]
+pub(crate) struct ControlFilter<'a> {
+    pub control_type: Option<&'a str>,
+    pub is_enabled: Option<bool>,
+    pub is_offscreen: Option<bool>,
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::{MAX_TRAVERSAL_NODES, StateProperty};
+    use super::{ControlFilter, MAX_TRAVERSAL_NODES, StateProperty};
     use std::collections::VecDeque;
     use std::time::{Duration, Instant};
 
@@ -1160,20 +1167,38 @@ mod imp {
     }
 
     struct ControlPage<'a> {
-        filter: Option<&'a str>,
+        filter: ControlFilter<'a>,
+        unknown_state: Option<&'static str>,
         skip: usize,
         limit: usize,
         controls: Vec<Value>,
     }
 
     impl ControlPage<'_> {
-        // Only read labels, states and identities for returned rows. The next matching type alone
-        // proves that another page exists, subject to the traversal deadline.
-        fn visit(&mut self, kind: &str, read: impl FnOnce() -> Result<Option<Value>, ProviderError>)
-            -> Result<bool, ProviderError>
-        {
-            if self.filter.is_some_and(|expected| !kind.eq_ignore_ascii_case(expected)) {
+        // Read only the requested filters before pagination. A known mismatch rules out
+        // a row even if another state was unavailable; an undecidable row blocks paging.
+        fn visit<F: Fn() -> Instant>(
+            &mut self, kind: &str, budget: &mut TraversalBudget<F>,
+            mut flag: impl FnMut(UIA_PROPERTY_ID) -> Option<bool>,
+            read: impl FnOnce(&mut TraversalBudget<F>) -> Result<Option<JsonObject>, ProviderError>,
+        ) -> Result<bool, ProviderError> {
+            if self.filter.control_type.is_some_and(|expected| !kind.eq_ignore_ascii_case(expected)) {
                 return Ok(false);
+            }
+            let filters = [self.filter.is_enabled, self.filter.is_offscreen];
+            let mut unknown = None;
+            for ((key, property), expected) in CONTROL_FLAGS.into_iter().zip(filters) {
+                let Some(expected) = expected else { continue };
+                match budget.read(key, || Ok(flag(property)))? {
+                    None => return Ok(false), // deadline
+                    Some(None) => { unknown.get_or_insert(key); }
+                    Some(Some(actual)) if actual != expected => return Ok(false),
+                    Some(Some(_)) => {}
+                }
+            }
+            if unknown.is_some() {
+                self.unknown_state = unknown;
+                return Ok(true);
             }
             if self.skip > 0 {
                 self.skip -= 1;
@@ -1182,16 +1207,41 @@ mod imp {
             if self.controls.len() == self.limit {
                 return Ok(true);
             }
-            if let Some(control) = read()? {
-                self.controls.push(control);
+            if let Some(mut row) = read(budget)? {
+                // A matched state is already known; resampling could contradict the filter.
+                for ((key, property), matched) in CONTROL_FLAGS.into_iter().zip(filters) {
+                    let value = match matched {
+                        Some(value) => Some(value),
+                        None => {
+                            let Some(value) = budget.read(key, || Ok(flag(property)))? else { return Ok(false) };
+                            value
+                        }
+                    };
+                    row.insert(key.into(), json!(value));
+                }
+                self.controls.push(Value::Object(row));
             }
             Ok(false)
+        }
+
+        fn insert_evidence<T>(&self, outcome: &WalkOutcome<T>, out: &mut JsonObject) {
+            outcome.insert_evidence(out);
+            if outcome.found.is_some() {
+                out.insert("searchComplete".into(), json!(false));
+                out.insert("truncated".into(), json!(true));
+                if let Some(key) = self.unknown_state {
+                    out.insert("truncationReason".into(), json!("state_unknown"));
+                    out.insert("unknownState".into(), json!(key));
+                } else {
+                    out.insert("truncationReason".into(), json!("result_limit"));
+                }
+            }
         }
     }
 
     fn read_control(
         el: &IUIAutomationElement, kind: &str, budget: &mut TraversalBudget<impl Fn() -> Instant>,
-    ) -> Result<Option<Value>, ProviderError> {
+    ) -> Result<Option<JsonObject>, ProviderError> {
         let mut row = JsonObject::new();
         row.insert("controlType".into(), json!(kind));
         // Some system controls have no usable runtime ID. Report that locally;
@@ -1218,18 +1268,13 @@ mod imp {
                 }
             }
         }
-        for (key, property) in CONTROL_FLAGS {
-            let Some(flag) = budget.read(key, || Ok(control_flag(el, property)))?
-            else { return Ok(None) };
-            row.insert(key.into(), json!(flag));
-        }
-        Ok(Some(Value::Object(row)))
+        Ok(Some(row))
     }
 
     pub(crate) fn uia_list(
-        window: &str, filter: Option<&str>, offset: usize, limit: usize, timeout_ms: u64,
+        window: &str, filter: ControlFilter<'_>, offset: usize, limit: usize, timeout_ms: u64,
     ) -> Result<(Vec<Value>, JsonObject), ProviderError> {
-        let mut page = ControlPage { filter, skip: offset, limit, controls: Vec::new() };
+        let mut page = ControlPage { filter, unknown_state: None, skip: offset, limit, controls: Vec::new() };
         let mut search_attempted = false;
         let payload = observe_search(|| {
             let _com = ComGuard::init()?;
@@ -1242,16 +1287,12 @@ mod imp {
                         .map(control_type_name)
                         .map_err(|err| ProviderError::unavailable(format!("UIA ControlType read failed: {err}"))))?
                     else { return Ok(false) };
-                    page.visit(kind, || read_control(node, kind, budget))
+                    page.visit(kind, budget, |property| control_flag(node, property),
+                        |budget| read_control(node, kind, budget))
                 },
             )?;
             let mut out = JsonObject::new();
-            search.outcome.insert_evidence(&mut out);
-            if search.outcome.found.is_some() {
-                out.insert("searchComplete".into(), json!(false));
-                out.insert("truncated".into(), json!(true));
-                out.insert("truncationReason".into(), json!("result_limit"));
-            }
+            page.insert_evidence(&search.outcome, &mut out);
             let complete = out["searchComplete"] == true;
             out.insert("uiaInitializationAttempted".into(), json!(true));
             out.insert("uiaSearchAttempted".into(), json!(true));
@@ -3225,16 +3266,19 @@ mod imp {
                 let now = Instant::now();
                 let budget = TraversalBudget::new(now + Duration::from_millis(50), || now);
                 let mut page = ControlPage {
-                    filter: Some("bUtToN"), skip: offset, limit: 50, controls: Vec::new(),
+                    filter: ControlFilter { control_type: Some("bUtToN"), ..Default::default() },
+                    unknown_state: None, skip: offset, limit: 50, controls: Vec::new(),
                 };
                 let mut reads = Vec::new();
+                let mut flags = 0;
                 let outcome = walk_breadth_first(
                     0usize, UiaSearchScope::Descendants, 0, budget,
-                    |node, _| {
+                    |node, budget| {
                         let kind = if node % 2 == 0 { "Button" } else { "Text" };
-                        page.visit(kind, || {
+                        page.visit(kind, budget, |_| { flags += 1; None }, |_| {
                             reads.push(*node);
-                            Ok(Some(json!({"name":if *node == 102 { "Export" } else { "Open" }})))
+                            let label = if *node == 102 { "Export" } else { "Open" };
+                            Ok(Some(JsonObject::from_iter([("name".into(), json!(label))])))
                         })
                     },
                     |node, step| Ok(match step {
@@ -3245,11 +3289,74 @@ mod imp {
                 );
                 assert_eq!(outcome.found.is_some(), more);
                 assert_eq!(page.controls.len(), expected);
+                assert_eq!(flags, expected * 2);
+                assert!(page.controls.iter().all(|row| row.get("isEnabled") == Some(&Value::Null)));
                 assert_eq!(reads, (1..=expected).map(|i| (i + offset) * 2).collect::<Vec<_>>());
                 if offset == 50 {
                     assert_eq!(page.controls[0]["name"], "Export");
                 }
             }
+        }
+
+        #[test]
+        fn uia_list_filters_states_before_offset_and_stops_on_undecidable_matches() {
+            for (last, reason) in [(Some(false), None), (Some(true), Some("result_limit")), (None, Some("state_unknown"))] {
+                let now = Instant::now();
+                let mut page = ControlPage {
+                    filter: ControlFilter { control_type: Some("Button"), is_enabled: Some(true), is_offscreen: Some(false) },
+                    unknown_state: None, skip: 1, limit: 1, controls: Vec::new(),
+                };
+                let mut samples = Vec::new();
+                let outcome = walk_breadth_first(
+                    0, UiaSearchScope::Descendants, 0, TraversalBudget::new(now + Duration::from_secs(1), || now),
+                    |node, budget| {
+                        let (kind, enabled, offscreen) = match node {
+                            1 => ("Text", None, None),
+                            2 => ("Button", None, Some(true)), // a known mismatch rules this out
+                            3 | 4 => ("Button", Some(true), Some(false)),
+                            5 => ("Button", last, Some(false)),
+                            _ => unreachable!(),
+                        };
+                        page.visit(kind, budget, |property| {
+                            let is_enabled = property == UIA_IsEnabledPropertyId;
+                            samples.push((*node, is_enabled));
+                            if is_enabled { enabled } else { offscreen }
+                        }, |_| {
+                            assert_eq!(*node, 4);
+                            Ok(Some(JsonObject::new()))
+                        })
+                    },
+                    |node, step| Ok(match (*node, step) {
+                        (0, WalkStep::FirstChild) => Some(1),
+                        (1..=4, WalkStep::NextSibling) => Some(*node + 1),
+                        _ => None,
+                    }),
+                );
+                assert_eq!(samples, [(2,true),(2,false),(3,true),(3,false),(4,true),(4,false),(5,true)]
+                    .into_iter().chain((last != Some(false)).then_some((5,false))).collect::<Vec<_>>());
+                assert_eq!(page.controls, [json!({"isEnabled":true,"isOffscreen":false})]);
+                let mut evidence = JsonObject::new();
+                page.insert_evidence(&outcome, &mut evidence);
+                assert_eq!(evidence["searchComplete"], reason.is_none());
+                assert_eq!(evidence.get("truncationReason").and_then(Value::as_str), reason);
+                assert_eq!(evidence.get("unknownState").and_then(Value::as_str), last.is_none().then_some("isEnabled"));
+            }
+        }
+
+        #[test]
+        fn uia_list_unknown_is_not_false_and_cannot_consume_an_offset() {
+            let now = Instant::now();
+            let mut budget = TraversalBudget::new(now + Duration::from_secs(1), || now);
+            let mut page = ControlPage {
+                filter: ControlFilter { is_offscreen: Some(false), ..Default::default() },
+                unknown_state: None, skip: 1, limit: 1, controls: Vec::new(),
+            };
+            assert!(page.visit("Button", &mut budget, |property| {
+                assert_eq!(property, UIA_IsOffscreenPropertyId);
+                None
+            }, |_| panic!("unexpected row read")).unwrap());
+            assert_eq!(page.skip, 1);
+            assert_eq!(page.unknown_state, Some("isOffscreen"));
         }
 
         #[test]
@@ -3511,7 +3618,7 @@ impl StateReader {
 
 #[cfg(not(windows))]
 pub(crate) fn uia_list(
-    _window: &str, _filter: Option<&str>, _offset: usize, _limit: usize, _timeout_ms: u64,
+    _window: &str, _filter: ControlFilter<'_>, _offset: usize, _limit: usize, _timeout_ms: u64,
 ) -> Result<(Vec<serde_json::Value>, crate::types::JsonObject), crate::providers::ProviderError> {
     Err(crate::providers::ProviderError::unavailable(
         "COM IUIAutomation provider is only available on Windows.",
