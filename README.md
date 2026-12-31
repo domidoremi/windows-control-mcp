@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.26.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.26.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -102,6 +102,8 @@ Call each tool separately with `evidenceLevel: "standard"` to see the full rows.
 1. `window.list` — `{"evidenceLevel":"standard"}`. Choose a window from `data.windows`.
 2. `target.list` — `{"windowHandleHash":"<windowHandleHash>","controlType":"Button","evidenceLevel":"standard"}`. Choose a row from `data.controls`.
 3. `target.resolve` — if the row includes `runtimeIdHash`, use it in the same window: `{"kind":"uia","windowHandleHash":"<windowHandleHash>","query":{"runtimeIdHash":"<runtimeIdHash>"},"evidenceLevel":"standard"}`.
+
+If `target.resolve` returns `stale_target` with `uiaFailureStage="target_readback"`, a selected property no longer matched or could not be confirmed after the search. Check `evidence.mismatchedSelector` with `evidenceLevel="standard"`. Run `target.list` again in the same window and confirm the intended control before retrying.
 
 `target.list` requires an explicit window and lists only its descendants. It never reads UIA `Value`, performs actions, caches targets or issues a `targetId`. The optional `controlType` filter matches exactly, ignoring ASCII case. `limit` accepts 1–50 (default 20); `timeoutMs` accepts 50–5000 (default 1000).
 
