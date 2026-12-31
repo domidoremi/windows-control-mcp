@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.30.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.31.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -115,7 +115,11 @@ If `target.resolve` returns `stale_target` with `uiaFailureStage="target_readbac
 
 `target.list` requires an explicit window and lists only its descendants. It never reads UIA `Value`, performs actions, caches targets or issues a `targetId`. The optional `controlType` filter matches exactly, ignoring ASCII case. `limit` accepts 1–50 (default 20); `timeoutMs` accepts 50–5000 (default 1000).
 
-If `data.searchComplete=false`, a missing row does not establish absence. `data.truncationReason="result_limit"` means at least one more control matched beyond the limit. For protected controls or unknown protection status, `labelsOmitted` explains why `name` and `automationId` are absent. Labels longer than 128 characters appear as `namePreview` or `automationIdPreview`; do not use these prefixes as exact selectors.
+`offset` (0–1998, default 0) skips matching controls in breadth-first order after `controlType` filtering. Only `data.truncationReason="result_limit"` confirms another match and returns `data.nextOffset`. If it is 20, request the next page with the same window and filter: `{"windowHandleHash":"<windowHandleHash>","controlType":"Button","offset":20,"evidenceLevel":"standard"}`.
+
+Each call rescans the live UIA tree, so rows can repeat or be missed if the UI changes. Skipped controls still count toward time and traversal limits. `data.searchComplete` describes this scan, not the skipped rows. If it is false, a missing row does not establish absence, even when there is no `nextOffset`.
+
+For protected controls or unknown protection status, `labelsOmitted` explains why `name` and `automationId` are absent. Labels longer than 128 characters appear as `namePreview` or `automationIdPreview`; do not use these prefixes as exact selectors.
 
 ## Use an observation session within a workflow
 

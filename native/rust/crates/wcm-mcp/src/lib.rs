@@ -618,7 +618,7 @@ mod tests {
             .find(|tool| tool["name"] == "target.list").unwrap();
         let schema = &tool["inputSchema"];
         assert_eq!(schema["required"], json!(["windowHandleHash"]));
-        for (key, min, max, default) in [("limit", 1, 50, 20), ("timeoutMs", 50, 5000, 1000)] {
+        for (key, min, max, default) in [("offset", 0, 1998, 0), ("limit", 1, 50, 20), ("timeoutMs", 50, 5000, 1000)] {
             let field = &schema["properties"][key];
             assert_eq!(field["type"], "integer");
             assert_eq!(field["minimum"], min);
@@ -630,6 +630,9 @@ mod tests {
             (json!({"windowHandleHash":" \t "}), "windowHandleHash"),
             (json!({"windowHandleHash":"fixture", "controlType":" "}), "controlType"),
             (json!({"windowHandleHash":"fixture", "controlType":1}), "controlType"),
+            (json!({"windowHandleHash":"fixture", "offset":-1}), "offset"),
+            (json!({"windowHandleHash":"fixture", "offset":0.5}), "offset"),
+            (json!({"windowHandleHash":"fixture", "offset":1999}), "offset"),
             (json!({"windowHandleHash":"fixture", "limit":0}), "limit"),
             (json!({"windowHandleHash":"fixture", "limit":1.5}), "limit"),
             (json!({"windowHandleHash":"fixture", "limit":51}), "limit"),
@@ -666,7 +669,10 @@ mod tests {
         let missing = preview(json!({"controlType":"Button"}));
         assert_eq!(missing["error"]["code"], "validation_failed");
         assert_eq!(missing["evidence"]["inputPath"], "$.steps[0].arguments.windowHandleHash");
+        let invalid = preview(json!({"windowHandleHash":"fixture", "offset":-1}));
+        assert_eq!(invalid["evidence"]["inputPath"], "$.steps[0].arguments.offset");
         for args in [
+            json!({"windowHandleHash":"fixture", "offset":1998.0}),
             json!({"windowHandleHash":"fixture"}),
             json!({"windowHandleHash":"fixture", "controlType":"bUtToN", "limit":1.0, "timeoutMs":50.0}),
             json!({"windowHandleHash":"fixture", "limit":50, "timeoutMs":5000, "evidenceLevel":"standard"}),

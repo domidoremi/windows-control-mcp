@@ -47,7 +47,7 @@ fn incomplete_uia_target(mut payload: JsonObject) -> ProviderError {
 impl Runtime {
     pub(super) fn target_list(
         &self, tool: &ToolDefinition, started_at: i64, args: &Value,
-        list: impl FnOnce(&str, Option<&str>, usize, u64) -> Result<(Vec<Value>, JsonObject), ProviderError>,
+        list: impl FnOnce(&str, Option<&str>, usize, usize, u64) -> Result<(Vec<Value>, JsonObject), ProviderError>,
     ) -> JsonObject {
         if let Some(issue) = crate::schema_validation::validate_against_schema(args, &tool.input_schema, "$") {
             let mut ev = JsonObject::new();
@@ -61,9 +61,10 @@ impl Runtime {
         }
         let window = args["windowHandleHash"].as_str().expect("validated window scope").trim();
         let filter = args["controlType"].as_str().map(str::trim);
+        let offset = args["offset"].as_f64().unwrap_or(0.0) as usize;
         let limit = args["limit"].as_f64().unwrap_or(20.0) as usize;
         let timeout = args["timeoutMs"].as_f64().unwrap_or(1000.0) as u64;
-        let (controls, mut payload) = match list(window, filter, limit, timeout) {
+        let (controls, mut payload) = match list(window, filter, offset, limit, timeout) {
             Ok(result) => result,
             Err(mut err) => {
                 err.payload.insert("targetStored".into(), json!(false));
@@ -82,6 +83,10 @@ impl Runtime {
         payload.insert("nativeRuntime".into(), json!("rust"));
         let mut data = JsonObject::new();
         data.insert("windowHandleHash".into(), json!(window));
+        data.insert("offset".into(), json!(offset));
+        if payload.get("truncationReason").and_then(Value::as_str) == Some("result_limit") {
+            data.insert("nextOffset".into(), json!(offset + controls.len()));
+        }
         data.insert("count".into(), json!(controls.len()));
         data.insert("controls".into(), Value::Array(controls));
         data.insert("limitedTo".into(), json!(limit));
@@ -2776,14 +2781,14 @@ mod tests {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let tool = crate::catalog::tool_by_name("target.list").unwrap();
         for (args, expected) in [
-            (json!({"windowHandleHash":" fixture "}), (None, 20, 1000)),
-            (json!({"windowHandleHash":"fixture", "limit":1.0, "timeoutMs":50}), (None, 1, 50)),
+            (json!({"windowHandleHash":" fixture "}), (None, 0, 20, 1000)),
+            (json!({"windowHandleHash":"fixture", "offset":5.0, "limit":1.0, "timeoutMs":50}), (None, 5, 1, 50)),
             (json!({"windowHandleHash":"fixture", "limit":50, "timeoutMs":5000.0,
-                "controlType":" Button "}), (Some("Button"), 50, 5000)),
+                "controlType":" Button "}), (Some("Button"), 0, 50, 5000)),
         ] {
-            let result = runtime.target_list(&tool, crate::result::now_ms(), &args, |window, kind, limit, timeout| {
+            let result = runtime.target_list(&tool, crate::result::now_ms(), &args, |window, kind, offset, limit, timeout| {
                 assert_eq!(window, "fixture");
-                assert_eq!((kind, limit, timeout), expected);
+                assert_eq!((kind, offset, limit, timeout), expected);
                 let controls = vec![json!({"name":"Fixture label", "runtimeIdHash":"abc"})];
                 let evidence = json!({"searchComplete":false, "truncated":true, "truncationReason":"timeout",
                     "dispatched":false, "captureAttempted":false});
@@ -2793,12 +2798,30 @@ mod tests {
             assert_eq!(result["data"]["controls"][0]["name"], "Fixture label");
             assert_eq!(result["data"]["searchComplete"], false);
             assert_eq!(result["data"]["truncationReason"], "timeout");
+            assert_eq!(result["data"]["offset"], expected.1);
+            assert!(result["data"].get("nextOffset").is_none());
             assert_eq!(result["evidence"]["targetStored"], false);
             assert!(runtime.get_target("uia:abc").is_none());
             let summary = crate::result::apply_evidence_level(result, Some("summary"), None);
             assert_eq!(summary["summary"]["controlsCount"], 1);
             assert!(!serde_json::to_string(&summary).unwrap().contains("Fixture label"));
         }
+    }
+
+    #[test]
+    fn target_list_next_offset_survives_summary_without_control_labels() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("target.list").unwrap();
+        let args = json!({"windowHandleHash":"fixture", "offset":50,"limit":1});
+        let result = runtime.target_list(&tool, crate::result::now_ms(), &args, |_, _, _, _, _| {
+            let ev = json!({"searchComplete":false,"truncated":true,"truncationReason":"result_limit"});
+            Ok((vec![json!({"name":"Export"})], ev.as_object().unwrap().clone()))
+        });
+        assert_eq!(result["data"]["nextOffset"], 51);
+        let summary = crate::result::apply_evidence_level(result, Some("summary"), None);
+        assert_eq!(summary["summary"]["offset"], 50);
+        assert_eq!(summary["summary"]["nextOffset"], 51);
+        assert!(!serde_json::to_string(&summary).unwrap().contains("Export"));
     }
 
     #[test]
@@ -2812,7 +2835,7 @@ mod tests {
         assert_eq!(invalid["evidence"]["uiaSearchAttempted"], false);
         let tool = crate::catalog::tool_by_name("target.list").unwrap();
         let args = json!({"windowHandleHash":"fixture"});
-        let failed = runtime.target_list(&tool, crate::result::now_ms(), &args, |_, _, _, _| {
+        let failed = runtime.target_list(&tool, crate::result::now_ms(), &args, |_, _, _, _, _| {
             Err(ProviderError::new("timeout", "Window binding timed out.", json!({
                 "uiaSearchTiming":{"budgetExpiredBeforeTraversal":true}, "visitedNodes":0,
             }).as_object().unwrap().clone()))
