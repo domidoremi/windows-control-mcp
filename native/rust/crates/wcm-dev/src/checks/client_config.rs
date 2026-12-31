@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use wcm_core::catalog::parse_automation_profile;
 use wcm_core::{AUTOMATION_PROFILE_NAMES, RuntimeEnv, is_trusted_full_auto, resolve_automation_profile};
 
 use crate::client_entry::{
@@ -181,13 +182,17 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
         ));
     }
 
-    let expected_profile = options
-        .expected_profile
-        .clone()
-        .filter(|p| !p.trim().is_empty())
-        .unwrap_or_else(|| "manual".to_owned());
+    // Without a requested profile, keep the manual install default but skip comparison.
+    let expected_profile = parse_automation_profile(options.expected_profile.as_deref().unwrap_or("manual"));
+    if expected_profile.is_none() {
+        issues.push(Issue::new(
+            "expected_profile_invalid",
+            "Use a supported --expected-profile or omit it to skip profile comparison.",
+            Some(json!({ "profiles": AUTOMATION_PROFILE_NAMES, "alias": { "full-auto": "dev-auto" } })),
+        ));
+    }
 
-    let install_hint = if target.config_format == "codex-toml" {
+    let install_hint = |profile: &str| if target.config_format == "codex-toml" {
         format!(
             "Update {} with [mcp_servers.windows-control-mcp], then restart Codex or start a new Codex session.",
             config_path.display()
@@ -198,7 +203,7 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
             powershell_literal(&entry_paths.manifest_path.to_string_lossy()),
             powershell_literal(&base_root.to_string_lossy()),
             powershell_literal(&config_path.to_string_lossy()),
-            powershell_literal(&expected_profile),
+            powershell_literal(profile),
         );
         if entrypoint.is_some() {
             command.push_str(&format!(
@@ -210,13 +215,6 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
     };
 
     issues.extend(config_issue);
-    if !config_exists && config_error.is_none() {
-        next_actions.push(NextAction {
-            action: "install-client-config".to_owned(),
-            command: install_hint.clone(),
-            reason: "config_missing".to_owned(),
-        });
-    }
 
     if config_exists && config_error.is_none() && parsed_entry.is_none() {
         let missing_path = if target.config_format == "codex-toml" {
@@ -229,11 +227,6 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
             "Client config does not contain windows-control-mcp.",
             Some(json!({ "path": missing_path })),
         ));
-        next_actions.push(NextAction {
-            action: "install-client-config".to_owned(),
-            command: install_hint.clone(),
-            reason: "entry_missing".to_owned(),
-        });
     }
 
     let mut has_windows_control_mcp = false;
@@ -294,8 +287,7 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
             ));
         }
         if let Some(raw) = profile_env.get(PROFILE_KEY)
-            && !raw.eq_ignore_ascii_case("full-auto")
-            && !AUTOMATION_PROFILE_NAMES.iter().any(|name| raw.eq_ignore_ascii_case(name))
+            && parse_automation_profile(raw).is_none()
         {
             issues.push(Issue::new(
                 "profile_invalid",
@@ -303,8 +295,8 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
                 Some(json!({ "actual": raw })),
             ));
         }
-        if let Some(expected) = options.expected_profile.as_deref()
-            && !expected.is_empty()
+        if let Some(expected) = expected_profile
+            && options.expected_profile.is_some()
             && effective_profile != expected
         {
             issues.push(Issue::new(
@@ -324,13 +316,6 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
             "command_mismatch" | "server_path_mismatch" | "profile_invalid" | "profile_mismatch"
         )
     });
-    if has_invalid_entry {
-        next_actions.push(NextAction {
-            action: "reinstall-client-config".to_owned(),
-            command: install_hint,
-            reason: "entry-invalid".to_owned(),
-        });
-    }
 
     let config_status = if let Some(error) = config_error {
         error
@@ -348,13 +333,25 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
         "configured"
     };
 
+    let repair = match config_status {
+        "missing-config" => Some(("install-client-config", "config_missing")),
+        "missing-entry" => Some(("install-client-config", "entry_missing")),
+        "entry-invalid" => Some(("reinstall-client-config", "entry-invalid")),
+        _ => None,
+    };
+    if let (Some(profile), Some((action, reason))) = (expected_profile, repair) {
+        next_actions.push(NextAction {
+            action: action.to_owned(),
+            command: install_hint(profile),
+            reason: reason.to_owned(),
+        });
+    }
+
     let expected_entry = json!({
         "runtime": spec.runtime,
         "command": spec.command,
         "args": spec.args,
-        "env": {
-            "WINDOWS_CONTROL_MCP_PROFILE": expected_profile,
-        }
+        "env": expected_profile.map_or_else(|| json!({}), |profile| json!({ (PROFILE_KEY): profile }))
     });
 
     ClientConfigCheckResult {
