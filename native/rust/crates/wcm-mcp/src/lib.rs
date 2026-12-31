@@ -626,6 +626,13 @@ mod tests {
             .find(|tool| tool["name"] == "target.list").unwrap();
         let schema = &tool["inputSchema"];
         assert_eq!(schema["required"], json!(["windowHandleHash"]));
+        for key in ["name", "nameExact"] {
+            let field = &schema["properties"][key];
+            assert_eq!(field["type"], "string");
+            assert_eq!(field["minLength"], 1);
+            assert_eq!(field["pattern"], r"\S");
+        }
+        assert_eq!(schema["not"]["required"], json!(["nameExact", "name"]));
         for key in ["isEnabled", "isOffscreen"] {
             let field = &schema["properties"][key];
             assert_eq!(field["type"], "boolean");
@@ -643,6 +650,13 @@ mod tests {
             (json!({"windowHandleHash":" \t "}), "windowHandleHash"),
             (json!({"windowHandleHash":"fixture", "controlType":" "}), "controlType"),
             (json!({"windowHandleHash":"fixture", "controlType":1}), "controlType"),
+            (json!({"windowHandleHash":"fixture", "name":""}), "name"),
+            (json!({"windowHandleHash":"fixture", "name":" \t "}), "name"),
+            (json!({"windowHandleHash":"fixture", "name":false}), "name"),
+            (json!({"windowHandleHash":"fixture", "nameExact":""}), "nameExact"),
+            (json!({"windowHandleHash":"fixture", "nameExact":" \t "}), "nameExact"),
+            (json!({"windowHandleHash":"fixture", "nameExact":null}), "nameExact"),
+            (json!({"windowHandleHash":"fixture", "name":"Save", "nameExact":"Save"}), "nameExact"),
             (json!({"windowHandleHash":"fixture", "isEnabled":null}), "isEnabled"),
             (json!({"windowHandleHash":"fixture", "isEnabled":"false"}), "isEnabled"),
             (json!({"windowHandleHash":"fixture", "isOffscreen":0}), "isOffscreen"),
@@ -689,7 +703,12 @@ mod tests {
         assert_eq!(invalid["evidence"]["inputPath"], "$.steps[0].arguments.offset");
         let unknown = preview(json!({"windowHandleHash":"fixture", "isOffscreen":null}));
         assert_eq!(unknown["evidence"]["inputPath"], "$.steps[0].arguments.isOffscreen");
+        let conflict = preview(json!({"windowHandleHash":"fixture", "name":"Save", "nameExact":"Save"}));
+        assert_eq!(conflict["error"]["code"], "validation_failed");
+        assert_eq!(conflict["evidence"]["inputPath"], "$.steps[0].arguments.nameExact");
         for args in [
+            json!({"windowHandleHash":"fixture", "name":" SaV ", "controlType":"Button", "limit":1}),
+            json!({"windowHandleHash":"fixture", "nameExact":" Save ", "isEnabled":true}),
             json!({"windowHandleHash":"fixture", "isEnabled":false}),
             json!({"windowHandleHash":"fixture", "controlType":"Button", "isEnabled":true, "isOffscreen":false}),
             json!({"windowHandleHash":"fixture", "offset":1998.0}),

@@ -102,6 +102,8 @@ impl Runtime {
         let window = args["windowHandleHash"].as_str().expect("validated window scope").trim();
         let filter = uia::ControlFilter {
             control_type: args["controlType"].as_str().map(str::trim),
+            name: args["nameExact"].as_str().or_else(|| args["name"].as_str().map(str::trim)),
+            exact_name: args.get("nameExact").is_some(),
             is_enabled: args["isEnabled"].as_bool(),
             is_offscreen: args["isOffscreen"].as_bool(),
         };
@@ -2915,10 +2917,14 @@ mod tests {
             (json!({"windowHandleHash":"fixture", "limit":50, "timeoutMs":5000.0,
                 "controlType":" Button ", "isEnabled":true, "isOffscreen":false}), (Some("Button"), 0, 50, 5000)),
             (json!({"windowHandleHash":"fixture", "isEnabled":false}), (None, 0, 20, 1000)),
+            (json!({"windowHandleHash":"fixture", "name":" Fix "}), (None, 0, 20, 1000)),
+            (json!({"windowHandleHash":"fixture", "nameExact":" Fixture label "}), (None, 0, 20, 1000)),
         ] {
             let result = runtime.target_list(&tool, crate::result::now_ms(), &args, |window, filter, offset, limit, timeout| {
                 assert_eq!(window, "fixture");
                 assert_eq!((filter.control_type, offset, limit, timeout), expected);
+                assert_eq!(filter.exact_name, args.get("nameExact").is_some());
+                assert_eq!(filter.name, args["nameExact"].as_str().or(args["name"].as_str().map(|_| "Fix")));
                 assert_eq!(json!(filter.is_enabled), args["isEnabled"]);
                 assert_eq!(json!(filter.is_offscreen), args["isOffscreen"]);
                 let controls = vec![json!({"name":"Fixture label", "runtimeIdHash":"abc"})];
