@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.31.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.31.2](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -148,6 +148,8 @@ With `workflow.run` enabled (off by default), set `sessionFromStep` to the zero-
 Only `observe.stop` with `sessionFromStep` accepts the boolean `alwaysRun` (default `false`). Setting it to `true` changes the `planId`. With `dryRun: true`, `data.sessionBindings` shows all session references and `data.alwaysRunStops` maps marked stops to their starts (`{"3":0}` here).
 
 After a failure, only pending marked stops whose starts succeeded in this run are attempted, once each. The original failure stands. If step 1 fails here, step 2 is skipped and step 3 still runs: `stepsRun` is 3. `evidence.stepReceipts` keeps the original indices and read cursors (`eventCursor` or `nextCursor`), not the full event list.
+
+When a step reads an existing session, use `arguments.sessionId` instead of `sessionFromStep`. The same cursors are available in `evidence.stepReceipts` at both summary and standard levels. For `observe.events`, pass `nextCursor` as the next `cursor`. If `missedEvents` is positive, refresh the snapshot before relying on incremental changes.
 
 Check `observationStops` by stop index in `data` on success, `evidence` on failure, the audit `summary`, or `evidence.priorFailure` on a refused retry. Each attempted marked stop records `afterFailure` and its outcome. If release is unconfirmed, check `releasedBuffers` and, when present, `nativeHandlerRemovalAcknowledged`. Retry only `observe.stop` with `observationSessionIds[source]` from the start index. A failed start’s `observationCleanupSessionId` requires separate cleanup. Idempotent replay never reopens sessions or repeats stops.
 

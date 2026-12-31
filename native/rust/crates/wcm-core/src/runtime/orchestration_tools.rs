@@ -1341,14 +1341,6 @@ impl Runtime {
                 if step.always_run {
                     record_marked_stop(&mut resource_ids, idx, source, false, &step_res);
                 }
-                // Keep the cursor for subsequent reads, without copying full event/window arrays.
-                if let Some(data) = step_res.get("data") {
-                    for key in ["eventCursor", "nextCursor", "totalEvents", "missedEvents"] {
-                        if let Some(value) = data.get(key) {
-                            receipt[key] = value.clone();
-                        }
-                    }
-                }
             }
             step_receipts.insert(idx.to_string(), receipt);
             step_results.push(json!({
@@ -1638,13 +1630,23 @@ fn record_marked_stop(
 }
 
 fn workflow_step_receipt(index: usize, tool: &str, result: &JsonObject) -> Value {
+    let mut receipt = JsonObject::new();
+    // Preserve read progress for both explicit session IDs and step bindings.
+    if matches!(tool, "observe.snapshot" | "observe.events")
+        && let Some(data) = result.get("data")
+    {
+        for key in ["eventCursor", "nextCursor", "totalEvents", "missedEvents"] {
+            if let Some(value) = data.get(key) {
+                receipt.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
     // Filter before cloning: large screenshot data must not be copied into workflow evidence.
     let result = result
         .iter()
         .filter(|(key, _)| key.as_str() != "data")
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    let mut receipt = JsonObject::new();
     receipt.insert("index".to_string(), json!(index));
     receipt.insert("tool".to_string(), json!(tool));
     receipt.insert("result".to_string(), Value::Object(result));
@@ -2347,6 +2349,47 @@ mod tests {
         assert_eq!(receipts.len(), 2);
         assert_eq!(receipts["3"]["result"]["ok"], false);
         assert!(receipts["5"]["result"].get("data").is_none());
+    }
+
+    #[test]
+    fn workflow_keeps_existing_session_cursors_after_eviction_and_on_empty_pages() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-session-cursors");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let runtime = Runtime::new(env);
+        let start = runtime.run_tool("observe.start", &json!({"includeWindowSummary":false}));
+        let id = start["data"]["sessionId"].as_str().unwrap();
+        let capacity = crate::runtime::ObservationSession::MAX_EVENTS;
+        {
+            // Evict only the initial session_started event.
+            let mut state = runtime.state.write().unwrap();
+            let session = state.sessions.get_mut(id).unwrap();
+            for _ in 0..capacity {
+                session.push_event(json!({"type":"synthetic"}).as_object().unwrap().clone());
+            }
+        }
+        let total = capacity + 1;
+        let result = runtime.run_tool("workflow.run", &json!({"steps":[
+            {"tool":"observe.snapshot", "arguments":{"sessionId":id, "cachedOnly":true}},
+            {"tool":"observe.events", "arguments":{"sessionId":id, "cachedOnly":true, "cursor":0, "limit":1}},
+            {"tool":"observe.events", "arguments":{"sessionId":id, "cachedOnly":true, "cursor":total}},
+            {"tool":"observe.stop", "arguments":{"sessionId":id}}
+        ]}));
+        assert_eq!(result["ok"], true, "{result:?}");
+        let summary = summarize_evidence(result.get("evidence"));
+        for receipts in [&result["evidence"]["stepReceipts"], &summary["stepReceipts"]] {
+            assert_eq!(receipts["0"]["eventCursor"], total);
+            for (index, next, missed) in [("1", 2, 1), ("2", total, 0)] {
+                let page = &receipts[index];
+                assert_eq!(page["nextCursor"], next);
+                assert_eq!(page["totalEvents"], total);
+                assert_eq!(page["missedEvents"], missed);
+                assert!(page.get("sessionFromStep").is_none());
+                assert!(page["result"].get("data").is_none());
+            }
+            assert!(receipts["3"].get("nextCursor").is_none());
+        }
     }
 
     #[test]
