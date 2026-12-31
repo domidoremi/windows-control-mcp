@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.47.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.48.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -211,6 +211,22 @@ If the window may open later, replace the first step with this wait. The session
 ```
 
 An unbound `window_present` needs only one definite hit. With `windowFromStep`, an ambiguous or incomplete result stops the workflow at the wait; it does not keep polling for uniqueness. Check `windowBindingSatisfied` and `result.evidence.searchComplete` in the wait receipt. Only a complete search reports `result.evidence.windowMatchCount`.
+
+### Find a control without starting a session
+
+To locate Save once, use this two-step `workflow.run` plan. Replace the process name and automation ID. The preview shows `windowBindings: {"1":0}`. Set `dryRun` to `false` to resolve the control. On success, pass `data.targetIds["1"]` to `target.preview` in the same server process.
+
+```json
+{
+  "dryRun":true,
+  "steps":[
+    {"tool":"window.list","arguments":{"processName":"Editor"}},
+    {"tool":"target.resolve","windowFromStep":0,"arguments":{"kind":"uia","query":{"automationId":"save"}}}
+  ]
+}
+```
+
+Step 0 must find exactly one window in a complete search. You can also use `observe.waitFor` with `window_present` as the source. A directly bound `target.resolve` accepts non-DOM targets only. Omit `sessionFromStep`, `sessionId` and both window hashes.
 
 ### Wait for a control without starting a session
 

@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.47.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.48.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -211,6 +211,22 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 ```
 
 `window_present` 単独では確実な一致が 1 件あれば成功します。`windowFromStep` で参照した場合、複数一致または検索未完了なら待機ステップで停止し、1 件になるまでポーリングを続けません。待機レシートの `windowBindingSatisfied` と `result.evidence.searchComplete` を確認してください。`result.evidence.windowMatchCount` は検索完了時のみ返されます。
+
+### セッションを作成せずにコントロールを特定する
+
+「保存」ボタンを一度だけ特定する場合は、次の 2 ステップの `workflow.run` を使います。プロセス名とオートメーション ID を置き換えてください。プレビューは `windowBindings: {"1":0}` を返します。`dryRun` を `false` にして実行し、成功したら `data.targetIds["1"]` を同じサーバープロセスの `target.preview` に渡します。
+
+```json
+{
+  "dryRun":true,
+  "steps":[
+    {"tool":"window.list","arguments":{"processName":"Editor"}},
+    {"tool":"target.resolve","windowFromStep":0,"arguments":{"kind":"uia","query":{"automationId":"save"}}}
+  ]
+}
+```
+
+ステップ 0 では検索が完了し、一致するウィンドウが 1 つだけである必要があります。`window_present` を指定した `observe.waitFor` も参照できます。ウィンドウを直接指定する `target.resolve` では DOM は対象外です。`sessionFromStep`、`sessionId`、`windowHandleHash`、`query.windowHandleHash` は省略してください。
 
 ### セッションを作成せずにコントロールを待つ
 
