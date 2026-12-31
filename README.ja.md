@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.50.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.51.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -160,6 +160,14 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 呼び出しごとに現在の UIA ツリーを再走査するため、画面が変わるとページ間で重複や抜けが生じることがあります。スキップしたコントロールにも時間と走査件数の制限が適用されます。`data.searchComplete` は今回の走査が完了したかを示し、スキップした項目まで返したことを意味しません。`false` の場合、`nextOffset` がなくても、一覧にないコントロールが存在しないとは判断できません。
 
 保護されたコントロールや保護状態が不明な場合は、`labelsOmitted` に `name` と `automationId` を省略した理由が入ります。128 文字を超えるラベルは `namePreview` または `automationIdPreview` として先頭部分だけを返すため、完全一致のセレクターには使えません。
+
+## 観測セッション ID を確認する
+
+`observe.list` に `{}` を渡すと、このサーバープロセスが保持するセッションを取得できます。既定の要約は `summary.sessions` のキーに完全な ID を保持します（`evidenceLevel: "standard"` では `data.sessions`）。ID を `observe.stop` に渡して解放するか、有効期限内であれば観測の読み取りに使用します。
+
+各項目は `expiresAt`、`nativeSubscriptionRetained`、`state` を返します。`unexpired` と `expired` はキャッシュされたセッションの期限を示し、`cleanup_retained` はネイティブ後処理の再試行レコードを示します。購読の正常性を保証する状態ではありません。一覧取得はメタデータのみを読み、ウィンドウ列挙、タイトル・ヒント・イベント・画像の取得、イベント消費、TTL 延長、レコード削除、ネイティブ後処理を行いません。
+
+既定は最大 20 件です。`limit`（1–64）を指定し、`nextOffset` を次ページの `offset`（0–128）に渡します。ID は辞書順で、各ページは新しいスナップショットです。同時変更でページ位置が変わる場合があります。保存前の開始要求や他プロセスのセッションは含みません。空の一覧は、すべてのネイティブ後処理の完了を証明しません。
 
 ## ワークフロー内で観測セッションを使う
 

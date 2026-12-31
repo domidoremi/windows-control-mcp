@@ -784,6 +784,7 @@ impl Runtime {
             "health" => self.health(tool, started_at),
             "capabilities.list" => self.capabilities(tool, started_at, &args),
             "provider.health" => self.provider_health(tool, started_at, &args),
+            "observe.list" => self.observe_list(tool, started_at, &args),
             "observe.start" => self.observe_start(tool, started_at, &args),
             "observe.snapshot" => self.observe_snapshot(tool, started_at, &args),
             "observe.events" => self.observe_events(tool, started_at, &args),
@@ -1331,6 +1332,10 @@ pub fn populate_pre_dispatch_validation_evidence(
         evidence.insert("nativeUiaSubscriptionAttempted".to_string(), json!(false));
         evidence.insert("captureAttempted".to_string(), json!(false));
         evidence.insert("captureProduced".to_string(), json!(false));
+    }
+    if tool.name == "observe.list" {
+        core_tools::mark_observation_list(evidence);
+        evidence.insert("sessionRegistryRead".into(), json!(false));
     }
     if matches!(tool.name, "observe.snapshot" | "observe.events") {
         evidence.insert("windowRefreshApplied".to_string(), json!(false));

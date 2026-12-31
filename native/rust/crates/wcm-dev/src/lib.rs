@@ -495,7 +495,7 @@ mod tests {
         let clean = check_workspace(Some(&temp));
         assert!(clean.ok, "expected clean rust-only workspace, got: {:?}", clean.issues);
         assert_eq!(clean.architecture, "rust-only");
-        assert_eq!(clean.catalog.actual_tool_count, 37);
+        assert_eq!(clean.catalog.actual_tool_count, 38);
 
         fs::create_dir_all(temp.join("native").join("go")).map_err(|e| e.to_string())?;
         let with_legacy = check_workspace(Some(&temp));

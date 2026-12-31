@@ -45,7 +45,7 @@ pub fn observation_schema_message(
 
 const NATIVE_CLEANUP_CAPACITY_NEXT_ACTION: &str = concat!(
     "Stop an active UIA observation by its sessionId, or retry observe.stop for a known pending sessionId. ",
-    "If no sessionId is available, wait until native cleanup releases a capacity slot; an in-flight start completing may retain its slot.",
+    "Use observe.list to recover retained session IDs. In-flight starts are not listed; wait for them to finish or for native cleanup to release capacity.",
 );
 
 fn add_native_cleanup_capacity_limit(payload: &mut JsonObject) {
@@ -59,6 +59,14 @@ fn add_native_cleanup_capacity_limit(payload: &mut JsonObject) {
         "nativeCleanupLeaseLimit".to_string(),
         json!(super::MAX_PENDING_NATIVE_CLEANUPS),
     );
+}
+
+pub(super) fn mark_observation_list(fields: &mut JsonObject) {
+    fields.insert("cacheOnly".into(), json!(true));
+    for key in ["liveReadAttempted", "nativeEventBufferDrained", "nativeCleanupAttempted", "ttlExtended",
+        "captureAttempted", "dispatched", "verified"] {
+        fields.insert(key.into(), json!(false));
+    }
 }
 
 fn replay_observation_start_result(mut result: JsonObject, started_at: i64) -> JsonObject {
@@ -534,6 +542,59 @@ impl Runtime {
             )]));
         }
         result
+    }
+
+    pub(super) fn observe_list(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
+        let mut evidence = JsonObject::new();
+        mark_observation_list(&mut evidence);
+        evidence.insert("sessionRegistryRead".into(), json!(false));
+        if let Some(issue) = crate::schema_validation::validate_against_schema(
+            &Value::Object(args.clone()), &tool.input_schema, "$",
+        ) {
+            evidence.insert("inputPath".into(), json!(issue.path));
+            return failure(tool, started_at, "validation_failed", "Invalid observation list arguments.",
+                "Check offset and limit against the tool schema.", evidence, false);
+        }
+        let offset = args.get("offset").and_then(Value::as_f64).unwrap_or(0.0) as usize;
+        let limit = args.get("limit").and_then(Value::as_f64).unwrap_or(20.0) as usize;
+        let snapshot_at;
+        let mut entries = BTreeMap::new();
+        {
+            let state = match self.state.read() {
+                Ok(state) => state,
+                Err(_) => return failure(tool, started_at, "provider_unavailable",
+                    "Observation session storage is unavailable.", "Restart the runtime before listing sessions.", evidence, false),
+            };
+            // Copy only bounded metadata. Never clone event, hint or screenshot buffers.
+            snapshot_at = now_ms();
+            for (id, session) in &state.sessions {
+                entries.insert(id.clone(), json!({
+                    "state": if session.expires_at > snapshot_at { "unexpired" } else { "expired" },
+                    "expiresAt":session.expires_at, "nativeSubscriptionRetained":session.native_uia.is_some(),
+                }));
+            }
+            for (id, pending) in &state.pending_native_cleanup {
+                entries.insert(id.clone(), json!({
+                    "state":"cleanup_retained", "expiresAt":pending.expires_at, "nativeSubscriptionRetained":true,
+                }));
+            }
+        }
+        evidence.insert("sessionRegistryRead".into(), json!(true));
+        let total = entries.len();
+        let sessions: JsonObject = entries.into_iter().skip(offset).take(limit).collect();
+        let next = offset + sessions.len();
+        let mut data = JsonObject::new();
+        data.insert("snapshotAt".into(), json!(snapshot_at));
+        data.insert("total".into(), json!(total));
+        data.insert("count".into(), json!(sessions.len()));
+        data.insert("offset".into(), json!(offset));
+        data.insert("limitedTo".into(), json!(limit));
+        data.insert("truncated".into(), json!(next < total));
+        if next < total { data.insert("nextOffset".into(), json!(next)); }
+        // Object keys preserve full IDs in default summaries, not only a row count.
+        data.insert("sessions".into(), json!(sessions));
+        mark_observation_list(&mut data);
+        success(tool, started_at, data, evidence)
     }
 
     pub(super) fn observe_start(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
@@ -5092,11 +5153,15 @@ mod tests {
         assert!(rejected["error"]["nextAction"]
             .as_str()
             .unwrap()
-            .contains("wait until native cleanup releases a capacity slot"));
+            .contains("Use observe.list to recover retained session IDs"));
         assert!(rejected["error"]["nextAction"]
             .as_str()
             .unwrap()
-            .contains("an in-flight start completing may retain its slot"));
+            .contains("In-flight starts are not listed"));
+        assert!(rejected["error"]["nextAction"]
+            .as_str()
+            .unwrap()
+            .contains("wait for them to finish or for native cleanup to release capacity"));
     }
 
     #[test]
@@ -5653,6 +5718,92 @@ mod tests {
             last_frame_observed_at: None,
             native_uia: None,
         }
+    }
+
+    #[test]
+    fn observation_list_pages_metadata_without_extending_or_consuming_sessions() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let empty = runtime.run_tool("observe.list", &json!({}));
+        assert_eq!(empty["data"]["total"], 0);
+        assert_eq!(empty["data"]["sessions"], json!({}));
+        assert!(empty["data"].get("nextOffset").is_none());
+        let mut live = session();
+        live.id = "b-live".into();
+        live.hints.insert("privateHint".into(), json!("synthetic-private-hint"));
+        live.push_event(json!({"privateEvent":"synthetic-private-event"}).as_object().unwrap().clone());
+        let mut expired = session();
+        expired.id = "a-expired".into();
+        expired.expires_at = 0;
+        {
+            let mut state = runtime.state.write().unwrap();
+            state.sessions.insert(live.id.clone(), live);
+            state.sessions.insert(expired.id.clone(), expired);
+        }
+        let first = runtime.run_tool("observe.list", &json!({"limit":1.0}));
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["data"]["total"], 2);
+        assert_eq!(first["data"]["sessions"]["a-expired"]["state"], "expired");
+        assert_eq!(first["data"]["nextOffset"], 1);
+        let second = runtime.run_tool("observe.list", &json!({"offset":1, "limit":1}));
+        assert_eq!(second["data"]["sessions"], json!({"b-live":{
+            "state":"unexpired", "expiresAt":i64::MAX, "nativeSubscriptionRetained":false
+        }}));
+        assert_eq!(second["data"]["truncated"], false);
+        assert!(second["data"].get("nextOffset").is_none());
+        let summary = crate::result::apply_evidence_level(second, None, None);
+        assert_eq!(summary["summary"]["sessions"]["b-live"]["state"], "unexpired");
+        let serialized = serde_json::to_string(&first).unwrap();
+        assert!(!serialized.contains("synthetic-private"));
+        for key in ["nativeEventBufferDrained", "nativeCleanupAttempted", "ttlExtended", "captureAttempted", "dispatched"] {
+            assert_eq!(first["evidence"][key], false);
+        }
+        let state = runtime.state.read().unwrap();
+        assert_eq!(state.sessions.len(), 2); // listing does not prune expired entries
+        let live = &state.sessions["b-live"];
+        assert_eq!((live.expires_at, live.cursor, live.events.len()), (i64::MAX, 1, 1));
+        assert_eq!(live.hints["privateHint"], "synthetic-private-hint");
+    }
+
+    #[test]
+    fn observation_list_rejects_invalid_pages_and_reports_storage_failure() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for (args, path) in [
+            (json!({"limit":0}), "$.limit"), (json!({"limit":65}), "$.limit"),
+            (json!({"limit":null}), "$.limit"), (json!({"offset":-1}), "$.offset"),
+            (json!({"offset":1.5}), "$.offset"), (json!({"offset":129}), "$.offset"),
+            (json!({"offset":false}), "$.offset"), (json!({"sessionId":"x"}), "$.sessionId"),
+        ] {
+            let result = runtime.run_tool("observe.list", &args);
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["evidence"]["inputPath"], path);
+            assert_eq!(result["evidence"]["sessionRegistryRead"], false);
+        }
+        assert_eq!(runtime.run_tool("observe.list", &json!({"offset":128}))["data"]["count"], 0);
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = runtime.state.write().unwrap();
+            panic!("synthetic storage failure");
+        });
+        let failed = runtime.run_tool("observe.list", &json!({}));
+        assert_eq!(failed["error"]["code"], "provider_unavailable");
+        assert_eq!(failed["evidence"]["sessionRegistryRead"], false);
+        assert!(failed.get("data").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn observation_list_keeps_native_cleanup_retry_ids_without_status_reads() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let subscription = uia_events::NativeSubscription::test_only_lease();
+        runtime.state.write().unwrap().pending_native_cleanup.insert("retry".into(), super::super::PendingNativeCleanup {
+            expires_at:0, subscription:subscription.clone(),
+        });
+        let result = runtime.run_tool("observe.list", &json!({}));
+        assert_eq!(result["data"]["sessions"]["retry"], json!({
+            "state":"cleanup_retained", "expiresAt":0, "nativeSubscriptionRetained":true
+        }));
+        assert_eq!(result["evidence"]["nativeCleanupAttempted"], false);
+        assert!(runtime.state.read().unwrap().pending_native_cleanup.contains_key("retry"));
+        assert!(subscription.signal_cursor().is_ok());
     }
 
     fn store_native_session(runtime: &Runtime, observed: ObservationSession) {
