@@ -55,7 +55,6 @@ impl CaptureRegion {
     }
 }
 
-#[cfg(windows)]
 impl CaptureOptions {
     pub(crate) fn for_visual_query(
         query: &crate::types::JsonObject,

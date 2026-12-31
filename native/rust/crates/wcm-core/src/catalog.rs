@@ -236,7 +236,7 @@ fn wait_region_constraint() -> Value {
 fn visual_query_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Image queries require a window and a non-empty templateBase64 (takes precedence) or templatePath. Optional image region: unsigned 32-bit left, top, width and height; width and height must be positive. Workflow preflight checks these inputs without loading the PNG. OCR word bounds enclose the native fractional rectangle: floor the left/top edges and ceil the right/bottom edges before deriving width/height. Line bounds use the union of these word boxes; screen bounds add the capture origin. Bounds do not verify an input action.",
+        "description": "Image queries require a window and a non-empty templateBase64 (takes precedence) or templatePath. Optional image region: unsigned 32-bit left, top, width and height; width and height must be positive. OCR requires nonblank text (or name if text is omitted); matchMode accepts contains or exact, caseSensitive is boolean and language must be nonblank. Visual waits require windowHandleHash instead of a session. Workflow preflight checks these inputs without loading the PNG or capturing a frame. OCR word bounds enclose the native fractional rectangle: floor the left/top edges and ceil the right/bottom edges before deriving width/height. Line bounds use the union of these word boxes; screen bounds add the capture origin. Bounds do not verify an input action.",
         "properties": {
             "occurrence": {
                 "type": "integer",

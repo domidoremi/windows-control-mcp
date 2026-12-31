@@ -259,6 +259,16 @@ struct WaitCondition<'a> {
 pub(super) const WAIT_INTERVAL_MS: u64 = 200;
 pub(super) const WAIT_EVENT_FALLBACK_MS: u64 = 2000;
 
+pub(super) fn frame_wait_region(query: &JsonObject) -> Result<Option<screenshot::CaptureRegion>, String> {
+    let path = "$.query.region";
+    let Some(value) = query.get("region") else { return Ok(None) };
+    let region = screenshot::CaptureRegion::parse(value, path)?;
+    if region.left.checked_add(region.width).is_none() || region.top.checked_add(region.height).is_none() {
+        return Err(path.to_owned());
+    }
+    Ok(Some(region))
+}
+
 pub(super) fn native_wait_condition(condition: &str) -> bool {
     matches!(condition, "uia_present" | "uia_absent" | "uia_toggle_state" | "uia_enabled" | "uia_disabled")
 }
@@ -1881,12 +1891,11 @@ impl Runtime {
                 );
             }
         }
-        let frame_region = if condition == "frame_changed" && let Some(value) = query.get("region") {
-            match screenshot::CaptureRegion::parse(value, "$.query.region") {
-                Ok(region) if region.left.checked_add(region.width).is_some()
-                    && region.top.checked_add(region.height).is_some() => Some(region),
-                result => return self.wait_validation_failure(
-                    tool, started_at, result.as_ref().err().map_or("$.query.region", String::as_str),
+        let frame_region = if condition == "frame_changed" {
+            match frame_wait_region(&query) {
+                Ok(region) => region,
+                Err(path) => return self.wait_validation_failure(
+                    tool, started_at, &path,
                     "frame_region_invalid", "Use a rectangle with nonnegative integer offsets and positive dimensions that fits in the captured frame.",
                 ),
             }
