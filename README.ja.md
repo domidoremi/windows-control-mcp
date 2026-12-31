@@ -127,6 +127,8 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 2. `target.list` — `{"windowHandleHash":"<windowHandleHash>","controlType":"Button","evidenceLevel":"standard"}`。`data.controls` からコントロールを選びます。
 3. `target.resolve` — 選んだ行に `runtimeIdHash` があれば、同じウィンドウでその値を使って特定します：`{"kind":"uia","windowHandleHash":"<windowHandleHash>","query":{"runtimeIdHash":"<runtimeIdHash>"},"evidenceLevel":"standard"}`。
 
+`runtimeIdHash` で検索し、`index` を省略するか `0` にすると、`target.resolve` は識別子を読み取れないコントロールを飛ばします。その後に指定の識別子が見つかると、標準モードの `evidence` に `searchComplete=false` と `providerReadError` が含まれます。見つからなくても対象が存在しないとは判定できません。`index` が 0 以外の場合、順序を守るため候補の識別子を読み取れない時点で検索を停止します。
+
 `target.resolve` が `stale_target` と `uiaFailureStage="target_readback"` を返した場合、検索後の再取得時に指定条件の一致を確認できませんでした。`evidenceLevel="standard"` で `evidence.mismatchedSelector` を確認し、同じウィンドウで `target.list` を再実行して目的のコントロールを選び直してください。
 
 `target.list` はウィンドウの明示指定が必須で、その子孫コントロールだけを列挙します。UIA の `Value` の読み取り、操作、ターゲットのキャッシュ、`targetId` の発行は行いません。省略可能な `controlType` は ASCII の大文字と小文字を区別せずに完全一致で照合します。`limit` は 1–50（既定値 20）、`timeoutMs` は 50–5000（既定値 1000）です。

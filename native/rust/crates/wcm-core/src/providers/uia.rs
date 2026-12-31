@@ -506,8 +506,7 @@ mod imp {
                 return Ok(false);
             }
             if let Some(expected_rid) = self.runtime_id_hash
-                && budget.read("GetRuntimeId", || element_runtime_id_hash(el))?
-                    .is_none_or(|actual| !actual.eq_ignore_ascii_case(expected_rid))
+                && !budget.matches_runtime_id(expected_rid, self.index, || element_runtime_id_hash(el))?
             {
                 return Ok(false);
             }
@@ -555,9 +554,29 @@ mod imp {
         deadline: Instant,
         now: F,
         crossed_by: Option<&'static str>,
+        deferred_id_error: Option<ProviderError>,
     }
 
     impl<F: Fn() -> Instant> TraversalBudget<F> {
+        fn new(deadline: Instant, now: F) -> Self {
+            Self { deadline, now, crossed_by: None, deferred_id_error: None }
+        }
+
+        fn matches_runtime_id(
+            &mut self, expected: &str, index: usize, read: impl FnOnce() -> Result<String, ProviderError>,
+        ) -> Result<bool, ProviderError> {
+            match self.read("GetRuntimeId", read) {
+                Ok(id) => Ok(id.is_some_and(|id| id.eq_ignore_ascii_case(expected))),
+                // An unreadable peer cannot establish absence or an ordinal position.
+                // Only a later positive identity match can settle a first-match lookup.
+                Err(error) if index == 0 && self.crossed_by.is_none() => {
+                    self.deferred_id_error.get_or_insert(error);
+                    Ok(false)
+                }
+                Err(error) => Err(error),
+            }
+        }
+
         // Synchronous reads can cross the deadline. Preserve errors but discard late values.
         fn read<T>(
             &mut self, operation: &'static str, read: impl FnOnce() -> Result<T, ProviderError>,
@@ -682,6 +701,7 @@ mod imp {
         truncated_by_timeout: bool,
         deadline_operation: Option<&'static str>,
         read_error: Option<ProviderError>,
+        deferred_id_error: Option<ProviderError>,
         search_timing: Option<UiaSearchTiming>,
     }
 
@@ -696,6 +716,20 @@ mod imp {
 
         fn is_truncated(&self) -> bool {
             self.truncated_by_nodes || self.truncated_by_depth || self.truncated_by_timeout
+        }
+
+        fn check_read_error(&self) -> Result<(), ProviderError> {
+            if let Some(error) = self.read_error.as_ref().or_else(|| {
+                if self.found.is_some() || self.truncated_by_timeout { None } else { self.deferred_id_error.as_ref() }
+            }) {
+                let mut error = error.clone();
+                self.insert_evidence(&mut error.payload);
+                error.payload.insert("uiaFailureStage".into(), json!("traversal"));
+                error.payload.insert("observationCompleted".into(), json!(false));
+                error.payload.insert("observationStatus".into(), json!("unavailable"));
+                return Err(error);
+            }
+            Ok(())
         }
 
         fn truncation_reason(&self) -> Option<&'static str> {
@@ -717,8 +751,9 @@ mod imp {
             obj.insert("visitedNodes".to_string(), json!(self.visited_nodes));
             obj.insert("maxDepthReached".to_string(), json!(self.max_depth_reached));
             obj.insert("truncated".to_string(), json!(self.is_truncated()));
-            obj.insert("searchComplete".to_string(), json!(!self.is_truncated() && self.read_error.is_none()));
-            if let Some(error) = &self.read_error {
+            let error = self.read_error.as_ref().or(self.deferred_id_error.as_ref());
+            obj.insert("searchComplete".to_string(), json!(!self.is_truncated() && error.is_none()));
+            if let Some(error) = error {
                 obj.insert("providerReadError".to_string(), json!({
                     "code": error.code, "message": error.message,
                 }));
@@ -832,6 +867,7 @@ mod imp {
                         truncated_by_timeout,
                         deadline_operation: budget.crossed_by,
                         read_error,
+                        deferred_id_error: budget.deferred_id_error,
                         search_timing: None,
                     };
                 }
@@ -886,6 +922,7 @@ mod imp {
             truncated_by_timeout,
             deadline_operation: budget.crossed_by,
             read_error,
+            deferred_id_error: budget.deferred_id_error,
             search_timing: None,
         }
     }
@@ -943,7 +980,7 @@ mod imp {
         }
         let mut outcome = walk_breadth_first(
             root, scope, index,
-            TraversalBudget { deadline, now: Instant::now as fn() -> Instant, crossed_by: None },
+            TraversalBudget::new(deadline, Instant::now as fn() -> Instant),
             matches, |node, step| walk_element(&walker, node, step),
         );
         let finished = Instant::now();
@@ -952,14 +989,7 @@ mod imp {
         timing.traversal_deadline_operation = outcome.deadline_operation;
         timing.elapsed_ms = finished.duration_since(started).as_millis() as u64;
         outcome.search_timing = Some(timing);
-        if let Some(error) = &outcome.read_error {
-            let mut error = error.clone();
-            outcome.insert_evidence(&mut error.payload);
-            error.payload.insert("uiaFailureStage".to_string(), json!("traversal"));
-            error.payload.insert("observationCompleted".to_string(), json!(false));
-            error.payload.insert("observationStatus".to_string(), json!("unavailable"));
-            return Err(error);
-        }
+        outcome.check_read_error()?;
         Ok(WindowSearch { outcome, resolved_hash, root_scope, deadline })
     }
 
@@ -2017,7 +2047,7 @@ mod imp {
         // A partial walk cannot establish uniqueness, even if it already found an item.
         let mut first = None;
         let mut outcome = walk_breadth_first(
-            root, UiaSearchScope::Descendants, 1, TraversalBudget { deadline, now, crossed_by: None },
+            root, UiaSearchScope::Descendants, 1, TraversalBudget::new(deadline, now),
             |node, budget| {
                 let matched = is_item(node, budget)?;
                 if matched && first.is_none() {
@@ -2145,7 +2175,7 @@ mod imp {
                 )
             })?;
             // The item may have changed while its remaining peers were being inspected.
-            let mut budget = TraversalBudget { deadline, now: Instant::now, crossed_by: None };
+            let mut budget = TraversalBudget::new(deadline, Instant::now);
             let still_matches = query.matches(&item_el, &mut budget)?;
             if Instant::now() >= deadline {
                 return Err(selection_child_error("timeout", "UIA item confirmation exceeded the search budget."));
@@ -3066,7 +3096,7 @@ mod imp {
         fn uia_traversal_stops_before_the_next_property_and_preserves_late_read_errors() {
             let deadline = Instant::now() + Duration::from_millis(50);
             let now = std::cell::Cell::new(deadline - Duration::from_millis(1));
-            let mut budget = TraversalBudget { deadline, now: || now.get(), crossed_by: None };
+            let mut budget = TraversalBudget::new(deadline, || now.get());
             assert_eq!(budget.read("CurrentAutomationId", || Ok(1)).unwrap(), Some(1));
             let late = budget.read("CurrentControlType", || {
                 now.set(deadline);
@@ -3078,7 +3108,7 @@ mod imp {
             assert_eq!(budget.crossed_by, Some("CurrentControlType"));
 
             now.set(deadline - Duration::from_millis(1));
-            let mut budget = TraversalBudget { deadline, now: || now.get(), crossed_by: None };
+            let mut budget = TraversalBudget::new(deadline, || now.get());
             let error = budget.read::<()>("GetFirstChildElement", || {
                 now.set(deadline + Duration::from_millis(1));
                 Err(ProviderError::unavailable("navigation failed"))
@@ -3105,11 +3135,75 @@ mod imp {
         }
 
         #[test]
+        fn uia_runtime_id_lookup_skips_unreadable_peers_without_proving_absence() {
+            let now = Instant::now();
+            for (index, candidate) in [(0, "RID"), (0, "other"), (1, "RID")] {
+                let outcome = walk_breadth_first(
+                    0, UiaSearchScope::Subtree, index,
+                    TraversalBudget::new(now + Duration::from_millis(50), || now),
+                    |node, budget| budget.matches_runtime_id("rid", index, || match node {
+                        0 => Err(ProviderError::unavailable("no runtime ID")),
+                        _ => Ok(candidate.to_string()),
+                    }),
+                    |node, step| Ok(match (*node, step) {
+                        (0, WalkStep::FirstChild) => Some(1),
+                        _ => None,
+                    }),
+                );
+                assert_eq!(outcome.visited_nodes, if index == 0 { 2 } else { 1 });
+                if index == 0 && candidate == "RID" {
+                    outcome.check_read_error().unwrap();
+                    assert_eq!(outcome.found, Some(1));
+                    let mut evidence = JsonObject::new();
+                    outcome.insert_evidence(&mut evidence);
+                    assert_eq!(evidence["searchComplete"], false);
+                    assert_eq!(evidence["providerReadError"]["message"], "no runtime ID");
+                } else {
+                    assert!(outcome.found.is_none());
+                    let err = outcome.check_read_error().unwrap_err();
+                    assert_eq!(err.code, "provider_unavailable");
+                    assert_eq!(err.payload["observationCompleted"], false);
+                    assert_eq!(err.payload["searchComplete"], false);
+                }
+            }
+        }
+
+        #[test]
+        fn uia_runtime_id_lookup_preserves_navigation_failures_and_deadlines() {
+            let deadline = Instant::now() + Duration::from_millis(50);
+            for failure in ["navigation", "timeout", "late read"] {
+                let now = std::cell::Cell::new(deadline - Duration::from_millis(1));
+                let outcome = walk_breadth_first(
+                    0, UiaSearchScope::Subtree, 0, TraversalBudget::new(deadline, || now.get()),
+                    |_, budget| budget.matches_runtime_id("rid", 0, || {
+                        if failure == "late read" { now.set(deadline); }
+                        Err(ProviderError::unavailable("no runtime ID"))
+                    }),
+                    |_, _| match failure {
+                        "navigation" => Err(ProviderError::unavailable("navigation failed")),
+                        "timeout" => { now.set(deadline); Ok(Some(1)) }
+                        _ => panic!("unexpected navigation after deadline"),
+                    },
+                );
+                assert!(outcome.found.is_none());
+                match failure {
+                    "navigation" => assert_eq!(outcome.check_read_error().unwrap_err().message, "navigation failed"),
+                    "timeout" => {
+                        outcome.check_read_error().unwrap();
+                        assert!(outcome.truncated_by_timeout);
+                    }
+                    _ => {
+                        assert_eq!(outcome.check_read_error().unwrap_err().message, "no runtime ID");
+                        assert_eq!(outcome.deadline_operation, Some("GetRuntimeId"));
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn uia_walk_first_child_hit_skips_sibling_navigation() {
             let now = Instant::now();
-            let budget = TraversalBudget {
-                deadline: now + Duration::from_millis(50), now: || now, crossed_by: None,
-            };
+            let budget = TraversalBudget::new(now + Duration::from_millis(50), || now);
             let outcome = walk_breadth_first(
                 0, UiaSearchScope::Subtree, 0, budget, |node, _| Ok(*node == 1),
                 |node, step| match (*node, step) {
@@ -3129,9 +3223,7 @@ mod imp {
                 (50, 0, 50, false), (51, 0, 50, true), (51, 50, 1, false), (51, 51, 0, false),
             ] {
                 let now = Instant::now();
-                let budget = TraversalBudget {
-                    deadline: now + Duration::from_millis(50), now: || now, crossed_by: None,
-                };
+                let budget = TraversalBudget::new(now + Duration::from_millis(50), || now);
                 let mut page = ControlPage {
                     filter: Some("bUtToN"), skip: offset, limit: 50, controls: Vec::new(),
                 };
@@ -3169,9 +3261,7 @@ mod imp {
                 (UiaSearchScope::Descendants, 2, 4),
             ] {
                 let now = Instant::now();
-                let budget = TraversalBudget {
-                    deadline: now + Duration::from_millis(50), now: || now, crossed_by: None,
-                };
+                let budget = TraversalBudget::new(now + Duration::from_millis(50), || now);
                 let mut checked = Vec::new();
                 let outcome = walk_breadth_first(
                     0usize, scope, index, budget,
@@ -3197,7 +3287,7 @@ mod imp {
                 let start = Instant::now();
                 let now = std::cell::Cell::new(start);
                 let deadline = start + Duration::from_millis(50);
-                let budget = TraversalBudget { deadline, now: || now.get(), crossed_by: None };
+                let budget = TraversalBudget::new(deadline, || now.get());
                 let mut outcome = walk_breadth_first(
                     0, UiaSearchScope::Subtree, 0, budget, |node, _| Ok(*node == 2),
                     |node, step| match (*node, step) {
@@ -3222,9 +3312,7 @@ mod imp {
         fn uia_walk_reports_incomplete_search_at_depth_and_node_limits() {
             for deep in [false, true] {
                 let now = Instant::now();
-                let budget = TraversalBudget {
-                    deadline: now + Duration::from_millis(50), now: || now, crossed_by: None,
-                };
+                let budget = TraversalBudget::new(now + Duration::from_millis(50), || now);
                 let outcome = walk_breadth_first(
                     0usize, UiaSearchScope::Subtree, 0, budget, |_, _| Ok(false),
                     |node, step| Ok(match step {
@@ -3252,7 +3340,7 @@ mod imp {
             let mut outcome: WalkOutcome = WalkOutcome {
                 found: None, visited_nodes: 1, max_depth_reached: 0,
                 truncated_by_nodes: false, truncated_by_depth: false, truncated_by_timeout: false,
-                deadline_operation: None, read_error: None, search_timing: None,
+                deadline_operation: None, read_error: None, deferred_id_error: None, search_timing: None,
             };
             let mut evidence = JsonObject::new();
             outcome.insert_evidence(&mut evidence);
