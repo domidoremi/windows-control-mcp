@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.31.2](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.32.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -186,7 +186,9 @@ Replace `<windowHandleHash>` with a value from `window.list` and adjust the butt
 }
 ```
 
-Only `uia_present`, `uia_absent` and `uia_toggle_state` support this binding. Omit the window hash on the wait or match the start window. Set `eventFallbackMs` at least as high as `intervalMs`. A timeout skips the stop step; use the session ID from the failure receipt to stop it.
+Only `uia_present`, `uia_absent`, `uia_toggle_state`, `uia_enabled` and `uia_disabled` support this binding. Omit the window hash on the wait or match the start window. Set `eventFallbackMs` at least as high as `intervalMs`. A timeout skips the stop step; use the session ID from the failure receipt to stop it.
+
+If Save is visible before it becomes available, replace the wait step’s `condition` with `uia_enabled`. Use `uia_disabled` for the reverse. Both require a window (or native session) and a control selector such as `automationId` or `nameExact`. Without a session, `observe.waitFor` polls the window. A missing control keeps the wait pending; an unreadable property fails the wait. Inspect `evidence.isEnabled` and `evidence.enabledObservation`. A match confirms the sampled state only, not a click or a successful save.
 
 ### Resolve a target in the same window
 

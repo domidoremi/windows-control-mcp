@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.31.2](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.32.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -186,7 +186,9 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 }
 ```
 
-仅 `uia_present`、`uia_absent` 和 `uia_toggle_state` 支持这种绑定。等待步骤可省略窗口哈希；如果指定，须与启动步骤一致。`eventFallbackMs` 不能小于 `intervalMs`。超时会跳过停止步骤，请用失败回执中的会话 ID 停止会话。
+仅 `uia_present`、`uia_absent`、`uia_toggle_state`、`uia_enabled` 和 `uia_disabled` 支持这种绑定。等待步骤可省略窗口哈希；如果指定，须与启动步骤一致。`eventFallbackMs` 不能小于 `intervalMs`。超时会跳过停止步骤，请用失败回执中的会话 ID 停止会话。
+
+如果“保存”按钮已经出现但暂时不能点击，将示例中等待步骤的 `condition` 改为 `uia_enabled`。等待按钮被禁用时用 `uia_disabled`。这两个条件都需要指定窗口或原生会话，并提供 `automationId`、`nameExact` 等控件选择器。不使用会话时，`observe.waitFor` 轮询指定窗口。暂未找到控件会继续等待，属性读不到会返回错误。可在 `evidence.isEnabled` 和 `evidence.enabledObservation` 中查看读数。匹配只确认采样时的状态，不代表执行过点击或保存成功。
 
 ### 在同一窗口中定位目标
 

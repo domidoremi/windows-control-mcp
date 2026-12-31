@@ -196,6 +196,51 @@ mod tests {
     }
 
     #[test]
+    fn enabled_wait_schema_accepts_all_control_selectors_and_window_sources() {
+        let tool = wcm_core::tool_by_name("observe.waitFor").unwrap();
+        for condition in ["uia_enabled", "uia_disabled"] {
+            for field in ["name", "nameExact", "automationId", "controlType", "className", "runtimeIdHash"] {
+                let args = json!({"condition":condition, "windowHandleHash":"w", "query":{(field):"Save"}});
+                assert!(validate_mcp_tool_arguments(&tool, &args).is_none(), "{args}");
+            }
+            for args in [
+                json!({"condition":condition, "query":{"windowHandleHash":"w", "automationId":"save",
+                      "controlType":"Button", "index":1}}),
+                json!({"condition":condition, "sessionId":"obs_pending", "query":{"nameExact":"Save"}}),
+            ] {
+                assert!(validate_mcp_tool_arguments(&tool, &args).is_none(), "{args}");
+            }
+        }
+    }
+
+    #[test]
+    fn enabled_wait_schema_rejects_ambiguous_targets_and_unsupported_expectations() {
+        let tool = wcm_core::tool_by_name("observe.waitFor").unwrap();
+        for condition in ["uia_enabled", "uia_disabled"] {
+            for (mut args, path, reason) in [
+                (json!({"windowHandleHash":"w"}), "$.query", "required"),
+                (json!({"windowHandleHash":"w", "query":{}}), "$.query", "anyOf"),
+                (json!({"sessionId":"obs_pending", "query":{"index":0}}), "$.query", "anyOf"),
+                (json!({"query":{"windowHandleHash":"w", "index":1}}), "$.query", "anyOf"),
+                (json!({"query":{"name":"Save"}}), "$.windowHandleHash", "required"),
+                (json!({"windowHandleHash":" ", "query":{"name":"Save"}}), "$.windowHandleHash", "pattern"),
+                (json!({"sessionId":" ", "query":{"name":"Save"}}), "$.sessionId", "pattern"),
+                (json!({"query":{"windowHandleHash":" ", "name":"Save"}}), "$.query.windowHandleHash", "pattern"),
+                (json!({"sessionId":"s", "query":{"name":"\t"}}), "$.query.name", "pattern"),
+                (json!({"sessionId":"s", "query":{"name":"A", "nameExact":"A"}}), "$.query.nameExact", "not"),
+                (json!({"sessionId":"s", "query":{"id":"save"}}), "$.query.id", "additionalProperties"),
+                (json!({"sessionId":"s", "query":{"name":"A"}, "expectedToggleState":"on"}), "$.expectedToggleState", "not"),
+                (json!({"sessionId":"s", "query":{"name":"A"}, "expectedEnabled":true}), "$.expectedEnabled", "additionalProperties"),
+            ] {
+                args["condition"] = json!(condition);
+                let issue = validate_mcp_tool_arguments(&tool, &args).unwrap();
+                assert_eq!(issue.path, path, "{args}");
+                assert_eq!(issue.reason, reason, "{args}");
+            }
+        }
+    }
+
+    #[test]
     fn observe_wait_for_conditional_schema_rejects_toggle_state_mismatch() {
         let tool = wcm_core::tool_by_name("observe.waitFor").expect("catalog tool");
         assert!(
