@@ -184,6 +184,14 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 
 `dryRun: true` と `evidenceLevel: "standard"` を指定すると、ウィンドウを検索せずに `data.windowBindings` に `{"1":0}` が表示されます。実行時は完全な検索で 1 件だけ一致する必要があります。該当なし、複数一致、検索未完了の場合は `limit: 1` でも `window.list` で停止します。該当ステップのレシートで `windowsCount`、`windowBindingSatisfied`、`result.evidence` を確認します。開始時の `requestKey` と、開始ステップおよびセッションを参照するステップのウィンドウハッシュは省略します。検索結果は検索時点の状態のみを示します。
 
+ウィンドウが後から開く場合は、最初のステップを次の待機に置き換えます。`window.list` を再実行せず、待機で検出したウィンドウをセッションに使います。
+
+```json
+{"tool":"observe.waitFor","arguments":{"condition":"window_present","query":{"processId":42,"titleContains":"Report"},"timeoutMs":10000}}
+```
+
+`window_present` 単独では確実な一致が 1 件あれば成功します。`windowFromStep` で参照した場合、複数一致または検索未完了なら待機ステップで停止し、1 件になるまでポーリングを続けません。待機レシートの `windowBindingSatisfied` と `result.evidence.searchComplete` を確認してください。`result.evidence.windowMatchCount` は検索完了時のみ返されます。
+
 ### セッションのウィンドウでコントロールを待つ
 
 `<windowHandleHash>` を `window.list` が返した値に置き換え、実際のボタン名を指定します。待機ステップは UIA の購読を再利用します。シグナルを受け取るとイベントを消費せずにコントロールを再取得します。購読に失敗するとポーリングに切り替えず、ワークフローを停止します。

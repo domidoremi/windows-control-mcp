@@ -1179,6 +1179,15 @@ impl Runtime {
                     check_workflow_resolution(&step.arguments, source)
                 } else if let Some(source) = source {
                     check_bound_observation(step, source)
+                } else if step.tool == "observe.waitFor"
+                    && matches!(step.arguments["condition"].as_str(), Some("window_present" | "window_absent"))
+                {
+                    if step.arguments.contains_key("sessionId") {
+                        Err(("sessionId".into(), "Window waits do not accept a UIA session.".into()))
+                    } else {
+                        crate::plan::resolve_window_hash("window", &step.arguments)
+                            .map(|_| ()).map_err(|e| (e.field.into(), e.message.into()))
+                    }
                 } else {
                     Ok(())
                 };
@@ -1350,10 +1359,12 @@ impl Runtime {
             let mut binding_failed = false;
             if ok && step.tool == "window.list" {
                 receipt["windowsCount"] = step_res["data"]["count"].clone();
-                if let Some(bound) = bind_observation_windows(idx, &step_res["data"], pending.as_mut_slice()) {
-                    receipt["windowBindingSatisfied"] = json!(bound);
-                    binding_failed = !bound;
-                }
+            }
+            if ok && matches!(step.tool.as_str(), "window.list" | "observe.waitFor")
+                && let Some(bound) = bind_observation_windows(idx, &step.tool, &step_res["data"], pending.as_mut_slice())
+            {
+                receipt["windowBindingSatisfied"] = json!(bound);
+                binding_failed = !bound;
             }
             if let Some(source) = step.window_from_step {
                 receipt["windowFromStep"] = json!(source);
@@ -1431,11 +1442,13 @@ impl Runtime {
                     started_at,
                     code,
                     if binding_failed {
-                        format!("windowFromStep requires one confirmed match at window.list step {idx}.")
+                        format!("windowFromStep requires one confirmed match at {} step {idx}.", step.tool)
                     } else {
                         format!("workflow.run failed at step {idx} ({}).", step.tool)
                     },
-                    if binding_failed && recoverable {
+                    if binding_failed && recoverable && step.tool == "observe.waitFor" {
+                        "Check searchComplete and windowMatchCount in the wait receipt's result.evidence. Refine the window query."
+                    } else if binding_failed && recoverable {
                         "Check windowsCount, observationCompleted and truncated in stepReceipts. Refine the window filters."
                     } else if recoverable {
                         "Inspect evidence.stepReceipts for prior dispatch and the failed step before retrying or supplying recoveryPatches."
@@ -1472,12 +1485,19 @@ impl Runtime {
     }
 }
 
-// Only window.list establishes uniqueness. Never pick a row, even on a one-row page.
 // Stop at the source on failure, before any intervening steps can have side effects.
-fn bind_observation_windows(source: usize, data: &Value, pending: &mut [WorkflowStep]) -> Option<bool> {
+fn bind_observation_windows(source: usize, tool: &str, data: &Value, pending: &mut [WorkflowStep]) -> Option<bool> {
     let mut starts = pending.iter_mut().filter(|step| step.window_from_step == Some(source)).peekable();
     starts.peek()?;
-    let Some(hash) = data["windowHandleHash"].as_str().filter(|hash| !hash.trim().is_empty()) else {
+    let selected = match tool {
+        // window.list reports this field only for a complete, unique match.
+        "window.list" => &data["windowHandleHash"],
+        // A wait can verify presence without verifying uniqueness. Never bind a request echo.
+        "observe.waitFor" if data["condition"] == "window_present" && data["searchComplete"] == true
+            && data["windowMatchCount"] == 1 => &data["window"]["windowHandleHash"],
+        _ => return Some(false),
+    };
+    let Some(hash) = selected.as_str().filter(|hash| !hash.trim().is_empty()) else {
         return Some(false);
     };
     for start in starts {
@@ -2161,14 +2181,58 @@ mod tests {
         };
         let mut pending = [start(0), start(1), start(0)];
         let page = json!({"windows":[{"windowHandleHash":"first"}],"truncated":true});
-        assert_eq!(bind_observation_windows(2, &page, &mut pending), None);
-        assert_eq!(bind_observation_windows(0, &page, &mut pending), Some(false));
+        assert_eq!(bind_observation_windows(2, "window.list", &page, &mut pending), None);
+        assert_eq!(bind_observation_windows(0, "window.list", &page, &mut pending), Some(false));
         assert!(pending.iter().all(|s| s.arguments.is_empty()));
         let unique = json!({"windowHandleHash":"selected"});
-        assert_eq!(bind_observation_windows(0, &unique, &mut pending), Some(true));
+        assert_eq!(bind_observation_windows(0, "window.list", &unique, &mut pending), Some(true));
         assert_eq!(pending[0].arguments["windowHandleHash"], "selected");
         assert!(pending[1].arguments.is_empty());
         assert_eq!(pending[2].arguments["windowHandleHash"], "selected");
+
+        let wait = json!({"condition":"window_present", "windowHandleHash":"echo", "searchComplete":true,
+            "windowMatchCount":1, "window":{"windowHandleHash":"matched"}});
+        for (field, value) in [
+            ("condition", json!("window_absent")), ("searchComplete", json!(false)),
+            ("windowMatchCount", json!(2)), ("windowMatchCount", Value::Null),
+            ("window", json!({})), ("window", json!({"windowHandleHash":" "})),
+        ] {
+            let mut ambiguous = wait.clone();
+            ambiguous[field] = value;
+            assert_eq!(bind_observation_windows(1, "observe.waitFor", &ambiguous, &mut pending), Some(false));
+            assert!(pending[1].arguments.is_empty());
+        }
+        assert_eq!(bind_observation_windows(1, "observe.waitFor", &wait, &mut pending), Some(true));
+        assert_eq!(pending[1].arguments["windowHandleHash"], "matched");
+        assert_eq!(pending[0].arguments["windowHandleHash"], "selected");
+    }
+
+    #[test]
+    fn workflow_window_wait_checks_the_effective_source_before_any_step_runs() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-window-wait");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let runtime = Runtime::new(env);
+        let mut plan = json!({"steps":[
+            {"tool":"observe.start","arguments":{"includeWindowSummary":false}},
+            {"tool":"observe.waitFor","arguments":{"condition":"window_present","query":{"className":"Dialog"}}},
+            {"tool":"observe.start","windowFromStep":1}
+        ]});
+        for (patch, path) in [
+            (json!({"condition":"window_absent"}), "$.steps[2].windowFromStep"),
+            (json!({"condition":"uia_present"}), "$.steps[2].windowFromStep"),
+            (json!({"query":{}}), "$.steps[1].arguments.query"),
+            (json!({"sessionId":"session"}), "$.steps[1].arguments.sessionId"),
+            (json!({"windowHandleHash":"a", "query":{"windowHandleHash":"b"}}), "$.steps[1].arguments.windowHandleHash"),
+        ] {
+            plan["recoveryPatches"] = json!([{"stepIndex":1,"arguments":patch}]);
+            let result = runtime.run_tool("workflow.run", &plan);
+            assert_eq!(result["error"]["code"], "validation_failed", "{result:?}");
+            assert_eq!(result["evidence"]["inputPath"], path, "{result:?}");
+            assert_eq!(result["evidence"]["stepsRun"], 0);
+        }
+        assert!(!dir.path().exists());
     }
 
     #[test]

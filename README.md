@@ -184,6 +184,14 @@ Use `windowFromStep` instead of a literal window hash to scope frames, UIA waits
 
 With `dryRun: true` and `evidenceLevel: "standard"`, `data.windowBindings` shows `{"1":0}` without looking up windows. Execution requires exactly one confirmed match. Zero matches, multiple matches or an incomplete search stop the workflow at `window.list`, even with `limit: 1`. Check `windowsCount`, `windowBindingSatisfied` and `result.evidence` in the list step receipt. Omit `requestKey` and all explicit window hashes on the start and its bound consumers. The match describes the window at lookup time only.
 
+If the window may open later, replace the first step with this wait. The session uses the window found by the wait, without a second list request:
+
+```json
+{"tool":"observe.waitFor","arguments":{"condition":"window_present","query":{"processId":42,"titleContains":"Report"},"timeoutMs":10000}}
+```
+
+An unbound `window_present` needs only one definite hit. With `windowFromStep`, an ambiguous or incomplete result stops the workflow at the wait; it does not keep polling for uniqueness. Check `windowBindingSatisfied` and `result.evidence.searchComplete` in the wait receipt. Only a complete search reports `result.evidence.windowMatchCount`.
+
 ### Wait for a control in the session window
 
 Replace `<windowHandleHash>` with a value from `window.list` and adjust the button name. A bound wait reuses the UIA subscription. Signals trigger a fresh read without consuming events. If the subscription fails, the workflow stops instead of switching to polling.

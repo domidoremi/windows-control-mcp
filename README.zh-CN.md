@@ -184,6 +184,14 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 设置 `dryRun: true` 和 `evidenceLevel: "standard"` 后，`data.windowBindings` 显示 `{"1":0}`，不查询窗口。执行时必须确认恰好一个匹配。没有匹配、匹配多个或搜索不完整都会在 `window.list` 处停止，即使设置 `limit: 1` 也不会取第一项。可查看该步骤回执中的 `windowsCount`、`windowBindingSatisfied` 和 `result.evidence`。启动时省略 `requestKey`，启动步骤及引用该会话的步骤均不传窗口哈希。匹配结果仅反映查询时的状态。
 
+如果窗口稍后才出现，可将第一步换成以下等待步骤。会话直接使用等待命中的窗口，无需再次调用 `window.list`：
+
+```json
+{"tool":"observe.waitFor","arguments":{"condition":"window_present","query":{"processId":42,"titleContains":"Report"},"timeoutMs":10000}}
+```
+
+单独等待 `window_present` 时，找到一个确定匹配即可成功。使用 `windowFromStep` 时，如果匹配不唯一或搜索不完整，工作流会在等待步骤停止，不会继续轮询到只剩一个窗口。请查看等待回执的 `windowBindingSatisfied` 和 `result.evidence.searchComplete`。仅完整搜索会返回 `result.evidence.windowMatchCount`。
+
 ### 等待会话窗口中的控件
 
 将 `<windowHandleHash>` 替换为 `window.list` 返回的值，并按实际按钮修改名称。等待步骤复用 UIA 订阅。收到信号后会重新读取控件，不消耗事件。订阅失败时工作流停止，不会改用轮询。
