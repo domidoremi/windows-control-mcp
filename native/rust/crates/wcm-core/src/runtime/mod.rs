@@ -802,6 +802,9 @@ impl Runtime {
             "input.type" => self.input_type(tool, started_at, &args),
             "input.key" => self.input_key(tool, started_at, &args),
             "screenshot.capture" => self.screenshot_capture(tool, started_at, &args),
+            "ocr.read" => self.ocr_read(
+                tool, started_at, &Value::Object(args.into_owned()), crate::providers::ocr::ocr_read_window,
+            ),
             "target.list" => self.target_list(
                 tool, started_at, &Value::Object(args.into_owned()), crate::providers::uia::uia_list,
             ),
@@ -1289,7 +1292,7 @@ pub fn populate_pre_dispatch_validation_evidence(
     mark_tool_not_dispatched(tool, evidence);
     if matches!(
         tool.name,
-        "target.resolve" | "observe.snapshot" | "observe.waitFor" | "automation.step" | "screenshot.capture"
+        "target.resolve" | "observe.snapshot" | "observe.waitFor" | "automation.step" | "screenshot.capture" | "ocr.read"
     ) {
         evidence.insert("route".to_string(), json!("none"));
         evidence.insert("captureRoute".to_string(), json!("none"));
@@ -1311,6 +1314,11 @@ pub fn populate_pre_dispatch_validation_evidence(
             "intrusiveFallbackRequired",
         ] {
             evidence.insert(field.to_string(), json!(false));
+        }
+        if tool.name == "ocr.read" {
+            for key in ["ocrRecognitionAttempted", "ocrRecognitionCompleted", "ocrResultDelivered", "targetStored"] {
+                evidence.insert(key.into(), json!(false));
+            }
         }
         if tool.name == "observe.waitFor" {
             evidence.insert("matched".to_string(), json!(false));

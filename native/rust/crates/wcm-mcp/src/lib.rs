@@ -126,7 +126,7 @@ mod tests {
     fn mcp_default_annotations_cover_background_wake_and_session_mutations() {
         let definitions = wcm_core::list_mcp_tool_definitions(&RuntimeEnv::new());
         let tools: Vec<Value> = definitions.iter().map(to_mcp_tool).collect();
-        assert_eq!(tools.len(), 20);
+        assert_eq!(tools.len(), 21);
         for (name, risk, read_only, destructive) in [
             ("health", "read", true, false),
             ("capabilities.list", "read", true, false),
@@ -144,6 +144,7 @@ mod tests {
             ("action.scroll", "low-impact", false, true),
             ("action.interact", "low-impact", false, true),
             ("screenshot.capture", "observe", false, false),
+            ("ocr.read", "read", true, false),
             ("window.list", "read", true, false),
             ("window.active", "read", true, false),
             ("window.isolation", "low-impact", false, true),
@@ -254,9 +255,9 @@ mod tests {
             json!(wcm_core::SERVER_VERSION)
         );
 
-        // tools/list uses injected RuntimeEnv (desktop-auto => 26 tools)
+        // tools/list uses injected RuntimeEnv (desktop-auto => 27 tools)
         let tools = lines[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 27);
         assert!(tools[0].get("outputSchema").is_some());
         assert!(tools[0].get("annotations").is_some());
         let isolation = tools.iter().find(|tool| tool["name"] == "window.isolation").unwrap();
@@ -422,7 +423,7 @@ mod tests {
         let responses: Vec<Value> = String::from_utf8(output).unwrap().lines()
             .map(|line| serde_json::from_str(line).unwrap()).collect();
         let tools = responses[0]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 21);
+        assert_eq!(tools.len(), 22);
         let tool = tools.iter().find(|tool| tool["name"] == "isolation.session").unwrap();
         assert_eq!(tool["_meta"]["windows-control-mcp/risk"], json!("exec"));
         assert_eq!(tool["annotations"]["readOnlyHint"], json!(false));
@@ -2020,6 +2021,80 @@ mod tests {
             }
         }
         assert!(!dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
+    fn ocr_read_exports_window_scope_and_previews_bounded_line_pages() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let list = Server::new(&runtime).handle(json!(1), "tools/list", &json!({}));
+        let tool = list["result"]["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["name"] == "ocr.read").unwrap();
+        assert_eq!(tool["_meta"]["windows-control-mcp/capability"], "ocr.read");
+        assert_eq!(tool["_meta"]["windows-control-mcp/provider"], "windows-rust");
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["required"], json!(["windowHandleHash"]));
+        assert_eq!(schema["additionalProperties"], false);
+        for (key, min, max, default) in [("offset", 0, u32::MAX, 0), ("limit", 1, 50, 20)] {
+            let field = &schema["properties"][key];
+            assert_eq!(field["type"], "integer");
+            assert_eq!(field["minimum"], min);
+            assert_eq!(field["maximum"], max);
+            assert_eq!(field["default"], default);
+        }
+
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        for args in [
+            json!({"windowHandleHash":"fixture"}),
+            json!({"windowHandleHash":"fixture", "language":"en-US", "offset":u32::MAX, "limit":50.0,
+                   "region":{"left":0.0, "top":1, "width":2, "height":1}}),
+        ] {
+            let response = server.handle(json!(2), "tools/call", &json!({
+                "name":"workflow.run", "arguments":{"dryRun":true, "steps":[{"tool":"ocr.read", "arguments":args}]}
+            }));
+            let plan = &response["result"]["structuredContent"];
+            assert_eq!(plan["ok"], true, "{plan}");
+            assert_eq!(plan["evidence"]["stepsRun"], 0);
+            assert_eq!(plan["evidence"]["dispatched"], false);
+        }
+    }
+
+    #[test]
+    fn ocr_read_rejects_invalid_direct_and_workflow_inputs_before_capture() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        for (args, field) in [
+            (json!({}), "windowHandleHash"),
+            (json!({"windowHandleHash":" \t "}), "windowHandleHash"),
+            (json!({"windowHandleHash":"fixture", "language":" "}), "language"),
+            (json!({"windowHandleHash":"fixture", "language":false}), "language"),
+            (json!({"windowHandleHash":"fixture", "offset":-1}), "offset"),
+            (json!({"windowHandleHash":"fixture", "offset":0.5}), "offset"),
+            (json!({"windowHandleHash":"fixture", "offset":u64::from(u32::MAX) + 1}), "offset"),
+            (json!({"windowHandleHash":"fixture", "limit":0}), "limit"),
+            (json!({"windowHandleHash":"fixture", "limit":51}), "limit"),
+            (json!({"windowHandleHash":"fixture", "region":{"left":0,"top":1,"width":0,"height":1}}), "region.width"),
+            (json!({"windowHandleHash":"fixture", "minimizedStrategy":"background_wake"}), "minimizedStrategy"),
+        ] {
+            let workflow = json!({"dryRun":true, "steps":[{"tool":"ocr.read", "arguments":args}]});
+            for (name, arguments, prefix) in [
+                ("ocr.read", args, "$"), ("workflow.run", workflow, "$.steps[0].arguments"),
+            ] {
+                let params = json!({"name":name, "arguments":arguments});
+                let response = server.handle(json!(1), "tools/call", &params);
+                let result = &response["result"]["structuredContent"];
+                assert_eq!(result["error"]["code"], "validation_failed", "{params}");
+                let evidence = &result["evidence"];
+                assert_eq!(evidence["inputPath"], format!("{prefix}.{field}"), "{params}");
+                assert_eq!(evidence["captureAttempted"], false, "{params}");
+                assert_eq!(evidence["minimizedWakeAttempted"], false, "{params}");
+                if name == "workflow.run" {
+                    assert_eq!(evidence["stepsRun"], 0);
+                }
+            }
+        }
     }
 
     #[test]
