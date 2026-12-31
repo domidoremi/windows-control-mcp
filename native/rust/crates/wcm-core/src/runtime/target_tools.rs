@@ -64,7 +64,7 @@ impl Runtime {
         if let Some(invalid) = window_read_validation_failure(tool, started_at, args) {
             return invalid;
         }
-        let (lines, mut evidence) = match read(args.as_object().expect("validated OCR request")) {
+        let (items, mut evidence) = match read(args.as_object().expect("validated OCR request")) {
             Ok(page) => page,
             Err(mut err) => {
                 err.payload.insert("targetStored".into(), json!(false));
@@ -78,14 +78,16 @@ impl Runtime {
         };
         let mut data = JsonObject::new();
         data.insert("windowHandleHash".into(), json!(args["windowHandleHash"].as_str().unwrap().trim()));
-        data.insert("count".into(), json!(lines.len()));
-        for key in ["language", "ocrRegion", "offset", "limitedTo", "totalLines", "truncated", "nextOffset", "textTruncated"] {
+        data.insert("count".into(), json!(items.len()));
+        for key in ["language", "ocrRegion", "granularity", "offset", "limitedTo", "totalLines", "totalWords",
+            "truncated", "nextOffset", "textTruncated"] {
             if let Some(value) = evidence.get(key) {
                 data.insert(key.into(), value.clone());
             }
         }
         // Keep recognized text out of evidence, summaries and workflow receipts.
-        data.insert("lines".into(), Value::Array(lines));
+        let key = if args["granularity"] == "word" { "words" } else { "lines" };
+        data.insert(key.into(), Value::Array(items));
         evidence.insert("targetStored".into(), json!(false));
         success(tool, started_at, data, evidence)
     }
@@ -2851,6 +2853,35 @@ mod tests {
             } else {
                 assert_eq!(result["data"]["lines"][0]["text"], "Private label");
             }
+        }
+    }
+
+    #[test]
+    fn ocr_read_word_text_is_confined_to_detailed_words() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("ocr.read").unwrap();
+        let args = json!({"windowHandleHash":"fixture", "granularity":"word", "limit":1});
+        let raw = runtime.ocr_read(&tool, crate::result::now_ms(), &args, |query| {
+            assert_eq!(query["granularity"], "word");
+            let words = vec![json!({"text":"PrivateWord", "index":0, "lineIndex":0, "wordIndex":0})];
+            let ev = json!({"granularity":"word", "totalWords":4, "totalLines":2, "nextOffset":1});
+            Ok((words, ev.as_object().unwrap().clone()))
+        });
+        for level in ["summary", "standard", "debug"] {
+            let mut result = crate::result::apply_evidence_level(raw.clone(), Some(level), None);
+            assert_eq!(result["ok"], true);
+            let summary = &result["summary"];
+            assert_eq!(summary["granularity"], "word");
+            assert_eq!(summary["totalWords"], 4);
+            assert_eq!(summary["totalLines"], 2);
+            assert_eq!(summary["count"], 1);
+            assert_eq!(summary["nextOffset"], 1);
+            if level != "summary" {
+                let data = result.remove("data").unwrap();
+                assert!(data.get("lines").is_none());
+                assert_eq!(data["words"][0]["text"], "PrivateWord");
+            }
+            assert!(!serde_json::to_string(&result).unwrap().contains("PrivateWord"));
         }
     }
 

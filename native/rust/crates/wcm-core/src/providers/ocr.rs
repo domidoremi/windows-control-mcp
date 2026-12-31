@@ -639,9 +639,9 @@ mod imp {
                 VisualCapture::Single, hash, CaptureOptions::default(),
                 query.get("language").and_then(Value::as_str), query.get("region"), "$.region",
             )?;
-            let (lines, mut metadata) = ocr_read_page(recognition, query);
+            let (items, mut metadata) = ocr_read_page(recognition, query);
             metadata.insert("latencyMs".into(), json!(started.elapsed().as_millis() as u64));
-            Ok((lines, metadata))
+            Ok((items, metadata))
         })
     }
 
@@ -650,28 +650,49 @@ mod imp {
         // The tool schema accepts integral JSON numbers including 1.0.
         let offset = query.get("offset").and_then(Value::as_f64).unwrap_or(0.0) as usize;
         let limit = query.get("limit").and_then(Value::as_f64).unwrap_or(20.0) as usize;
-        let lines: Vec<Value> = ocr.lines.iter().enumerate().skip(offset).take(limit).map(|(index, line)| {
-            let (frame, screen) = project_match_bounds(line.rect, region, left, top);
-            let end = line.text.char_indices().nth(512).map(|(pos, _)| pos);
+        let entry = |index: usize, text: &str, rect| {
+            let (frame, screen) = project_match_bounds(rect, region, left, top);
+            let end = text.char_indices().nth(512).map(|(pos, _)| pos);
             json!({
-                "index":index, "text":&line.text[..end.unwrap_or(line.text.len())], "textTruncated":end.is_some(),
+                "index":index, "text":&text[..end.unwrap_or(text.len())], "textTruncated":end.is_some(),
                 "frameBounds":frame.to_bounds_object(), "bounds":screen.to_bounds_object(),
             })
-        }).collect();
+        };
+        let (items, total): (Vec<Value>, usize) = if query.get("granularity").and_then(Value::as_str) == Some("word") {
+            let total: usize = ocr.lines.iter().map(|line| line.words.len()).sum();
+            evidence.insert("granularity".into(), json!("word"));
+            evidence.insert("totalWords".into(), json!(total));
+            // Flatten before paging so a page can start or end inside a line.
+            let words = ocr.lines.iter().enumerate().flat_map(|(line_index, line)| {
+                line.words.iter().enumerate().map(move |(word_index, word)| (line_index, word_index, word))
+            });
+            let page = words.enumerate().skip(offset).take(limit).map(|(index, (line_index, word_index, word))| {
+                let mut item = entry(index, &word.text, word.rect);
+                item["lineIndex"] = json!(line_index);
+                item["wordIndex"] = json!(word_index);
+                item
+            }).collect();
+            (page, total)
+        } else {
+            evidence.insert("granularity".into(), json!("line"));
+            let page = ocr.lines.iter().enumerate().skip(offset).take(limit)
+                .map(|(index, line)| entry(index, &line.text, line.rect)).collect();
+            (page, ocr.lines.len())
+        };
         evidence.insert("provider".into(), json!("windows-rust"));
         evidence.insert("route".into(), json!("winrt-ocr"));
-        let next = offset + lines.len();
+        let next = offset + items.len();
         evidence.insert("totalLines".into(), json!(ocr.lines.len()));
         evidence.insert("offset".into(), json!(offset));
         evidence.insert("limitedTo".into(), json!(limit));
-        evidence.insert("truncated".into(), json!(next < ocr.lines.len()));
-        if next < ocr.lines.len() {
+        evidence.insert("truncated".into(), json!(next < total));
+        if next < total {
             evidence.insert("nextOffset".into(), json!(next));
         }
-        evidence.insert("textTruncated".into(), json!(lines.iter().any(|line| line["textTruncated"] == true)));
+        evidence.insert("textTruncated".into(), json!(items.iter().any(|item| item["textTruncated"] == true)));
         evidence.insert("observationCompleted".into(), json!(true));
         evidence.insert("observationStatus".into(), json!("read"));
-        (lines, evidence)
+        (items, evidence)
     }
 
     fn ocr_find_in_window_dispatch(
@@ -959,6 +980,8 @@ mod imp {
             let query = json!({"offset":1.0, "limit":2.0});
             let (lines, metadata) = ocr_read_page(recognition, query.as_object().unwrap());
             assert_eq!(metadata["totalLines"], 4);
+            assert_eq!(metadata["granularity"], "line");
+            assert!(!metadata.contains_key("totalWords"));
             assert_eq!(metadata["nextOffset"], 3);
             assert_eq!(metadata["textTruncated"], true);
             assert_eq!(lines.len(), 2);
@@ -975,6 +998,62 @@ mod imp {
             for text in ["Save", "first", "汉", "last"] {
                 assert!(!diagnostics.contains(text));
             }
+        }
+
+        #[test]
+        fn ocr_read_word_pages_cross_lines_and_project_individual_word_bounds() {
+            let page = |offset: u32| {
+                let mut ocr = sample_recognition();
+                let word = |text: String, left, top| OcrWordBox {
+                    text, rect: OcrRect { left, top, width: 12, height: 8 },
+                };
+                let line = |words| OcrLineBox {
+                    text: "line only".into(), words, rect: OcrRect { left: 0, top: 0, width: 60, height: 22 },
+                };
+                ocr.lines = vec![
+                    line(vec![word("first".into(), 1, 1), word("汉🦀".repeat(257), 20, 1)]),
+                    line(Vec::new()),
+                    line(vec![word("next".into(), 4, 12), word("last".into(), 21, 12)]),
+                ];
+                let recognition = WindowRecognition {
+                    ocr, left: -100, top: -80, evidence: JsonObject::new(),
+                    region: Some(CaptureRegion { left: 10, top: 20, width: 80, height: 30 }),
+                };
+                let query = json!({"granularity":"word", "offset":offset, "limit":2.0});
+                ocr_read_page(recognition, query.as_object().unwrap())
+            };
+            let (words, meta) = page(1);
+            assert_eq!(meta["granularity"], "word");
+            assert_eq!(meta["totalLines"], 3);
+            assert_eq!(meta["totalWords"], 4);
+            assert_eq!(meta["nextOffset"], 3);
+            assert_eq!(meta["textTruncated"], true);
+            assert_eq!(words.len(), 2);
+            for (item, index, line, within, x, y) in [(&words[0], 1, 0, 1, 30, 21), (&words[1], 2, 2, 0, 14, 32)] {
+                assert_eq!(item["index"], index);
+                assert_eq!(item["lineIndex"], line);
+                assert_eq!(item["wordIndex"], within);
+                assert_eq!(item["frameBounds"]["left"], x);
+                assert_eq!(item["frameBounds"]["top"], y);
+                assert_eq!(item["bounds"]["left"], x - 100);
+                assert_eq!(item["bounds"]["top"], y - 80);
+                assert_eq!(item["bounds"]["width"], 12);
+            }
+            assert_eq!(words[0]["text"], "汉🦀".repeat(256));
+            assert_eq!(words[0]["textTruncated"], true);
+            assert_eq!(words[1]["text"], "next");
+            assert_eq!(words[1]["textTruncated"], false);
+            assert!(!serde_json::to_string(&meta).unwrap().contains("汉"));
+            let (last, meta) = page(3);
+            assert_eq!(last.len(), 1);
+            assert_eq!(last[0]["text"], "last");
+            assert_eq!(meta["textTruncated"], false);
+            assert_eq!(meta["truncated"], false);
+            assert!(!meta.contains_key("nextOffset"));
+            let (empty, meta) = page(u32::MAX);
+            assert!(empty.is_empty());
+            assert_eq!(meta["totalWords"], 4);
+            assert!(!meta.contains_key("nextOffset"));
         }
 
         #[test]
