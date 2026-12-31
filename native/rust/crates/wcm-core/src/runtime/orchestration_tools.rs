@@ -957,13 +957,14 @@ impl Runtime {
 
         let mut screenshot_res: Option<JsonObject> = None;
         if plan.verify_screenshot {
-            let res = self.run_tool(
-                "screenshot.capture",
-                &json!({
-                    "targetId": target_id,
-                    "minimizedStrategy": plan.verify_minimized_strategy,
-                }),
-            );
+            let mut capture = json!({
+                "targetId": target_id,
+                "minimizedStrategy": plan.verify_minimized_strategy,
+            });
+            if let Some(region) = &plan.verify_region {
+                capture["region"] = region.clone();
+            }
+            let res = self.run_tool("screenshot.capture", &capture);
             if res.get("ok") != Some(&json!(true)) {
                 let error = res.get("error");
                 let recoverable = action_not_dispatched
@@ -1613,6 +1614,9 @@ fn screenshot_file_receipt(capture: &JsonObject) -> Option<Value> {
     });
     if let Some(placeholder) = payload["pngPlaceholder"].as_bool() {
         file["pngPlaceholder"] = json!(placeholder);
+    }
+    if let Some(region) = payload.get("captureRegion") {
+        file["captureRegion"] = region.clone();
     }
     if let Some(reason) = payload["pngReadFailureReason"].as_str() {
         file["pngReadFailureReason"] = json!(reason);
@@ -2267,7 +2271,13 @@ mod tests {
         env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
         env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
         let runtime = Runtime::new(env);
+        let region = json!({"left":0,"top":0,"width":2,"height":3});
         for (updates, field, code) in [
+            (json!({"verify":{"region":region}}), "verify.region", "validation_failed"),
+            (json!({"resolve":{"kind":"dom"},"verify":{"screenshot":true,"region":region}}),
+                "verify.region", "validation_failed"),
+            (json!({"verify":{"screenshot":true,"region":{"left":0,"top":0,"width":0,"height":3}}}),
+                "verify.region.width", "validation_failed"),
             (json!({"replayOnly":true}), "idempotencyKey", "validation_failed"),
             (json!({"dryRun":true,"replayOnly":true}), "replayOnly", "validation_failed"),
             (json!({"recordAudit":true,"idempotencyKey":"x".repeat(257)}), "idempotencyKey", "validation_failed"),
@@ -2892,6 +2902,24 @@ mod tests {
     }
 
     #[test]
+    fn workflow_saved_screenshot_identifies_the_crop_for_direct_and_nested_captures() {
+        let region = json!({"left":9,"top":1,"width":20,"height":7});
+        let capture = json!({"ok":true,"data":{
+            "path":"private/runtime/screenshots/shot_region.png", "captureReliable":true,
+            "pngPlaceholder":false, "captureRegion":region, "pngBase64":"not in receipt",
+        }});
+        let nested = json!({"ok":true,"evidence":{"screenshotResult":capture}});
+        for (tool, result) in [("screenshot.capture", capture), ("automation.step", nested)] {
+            let saved = saved_screenshot_result(tool, result.as_object().unwrap())
+                .and_then(screenshot_file_receipt);
+            assert_eq!(saved, Some(json!({
+                "fileName":"shot_region.png", "captureReliable":true, "pngPlaceholder":false,
+                "captureRegion":region,
+            })));
+        }
+    }
+
+    #[test]
     fn workflow_saved_screenshot_retains_placeholder_and_failed_inline_read_without_private_paths() {
         let failure = json!({"ok":false,"evidence":{
             "path":"private/runtime/screenshots/shot_fixture.png", "captureOutputCompleted":true,
@@ -3459,6 +3487,43 @@ mod tests {
         assert_eq!(result["evidence"]["actionAttempted"], json!(true));
         assert_eq!(result["evidence"]["actionResult"]["evidence"]["previewOnly"], json!(true));
         assert_eq!(result["evidence"]["actionResult"]["evidence"]["dispatched"], json!(false));
+    }
+
+    #[test]
+    fn automation_step_region_is_bound_to_the_plan_before_resolution_or_dispatch() {
+        let runtime = Runtime::new(crate::RuntimeEnv::new());
+        let region = json!({"left":1,"top":0,"width":2,"height":3});
+        let mut args = point_plan();
+        args["verify"] = json!({"screenshot":true,"region":region});
+        for (resolve, flag, rect, path) in [
+            (args["resolve"].clone(), true, region.clone(), "$.verify.region"),
+            (json!({"kind":"dom"}), true, region.clone(), "$.verify.region"),
+            (json!({"kind":"uia"}), false, region.clone(), "$.verify.region"),
+            (json!({"kind":"uia"}), true, json!({"left":1,"top":0,"width":1.1,"height":3}), "$.verify.region.width"),
+        ] {
+            let mut blocked = args.clone();
+            blocked["resolve"] = resolve;
+            blocked["verify"] = json!({"screenshot":flag,"region":rect});
+            let result = runtime.run_tool("automation.step", &blocked);
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["evidence"]["inputPath"], path);
+            for key in ["actionAttempted", "dispatched", "captureAttempted"] {
+                assert_eq!(result["evidence"][key], false);
+            }
+            assert_eq!(result["evidence"]["stepsRun"], 0);
+        }
+        args["dryRun"] = json!(true);
+        args["resolve"]["sessionId"] = json!("window-session");
+        let preview = runtime.run_tool("automation.step", &args);
+        assert_eq!(preview["data"]["plannedTools"], json!(["target.resolve", "target.preview", "screenshot.capture"]));
+        args["expectedPlanId"] = preview["data"]["planId"].clone();
+        args["verify"]["region"]["left"] = json!(1.0);
+        let same = runtime.run_tool("automation.step", &args);
+        assert_eq!(same["evidence"]["planDiff"]["status"], "matched");
+        args["verify"]["region"]["left"] = json!(2);
+        let changed = runtime.run_tool("automation.step", &args);
+        assert_eq!(changed["evidence"]["planDiff"]["status"], "changed");
+        assert_eq!(runtime.run_tool("automation.step", &point_plan())["ok"], true);
     }
 
     #[test]

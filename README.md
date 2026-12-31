@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.25.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.26.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -76,6 +76,8 @@ Use only one inline format. For Base64 in JSON, use `includePixels: true` with `
 To crop a native window, pass `region` to `screenshot.capture`, e.g. `{"windowHandleHash":"<windowHandleHash>","region":{"left":20,"top":40,"width":320,"height":180}}`. Use physical pixels from the top-left of the actual captured frame. Offsets must be nonnegative integers and dimensions must be positive integers. DOM targets do not support `region`. If no real frame is available or any part of the rectangle falls outside it, the call fails without returning a placeholder or the full image.
 
 The full-frame capture budget still applies. Only the cropped PNG is saved or sent inline. `captureRegion` reports the relative offsets and size; the result’s `left` and `top` give the crop’s top-left corner in screen coordinates. `pngDimensions` describes the output and `captureFrameDimensions` the full frame. An all-black crop is marked unreliable. Cropping does not guarantee that sensitive information is excluded.
+
+In `automation.step`, set `verify.screenshot=true` and pass the same rectangle as `verify.region` (non-DOM targets only). For `point` and `window-region`, supply `resolve.windowHandleHash` or a window-scoped `resolve.sessionId`. The crop uses physical pixels from the top-left of the actual native window frame captured after the action. A capture failure does not undo the action. Check the action result and retry only the capture. The saved rectangle appears in `savedScreenshot.captureRegion` or, in a workflow, `savedScreenshots[index].captureRegion`.
 
 | Task | Route and default behavior |
 | --- | --- |
