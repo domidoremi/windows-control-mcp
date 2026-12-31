@@ -1125,7 +1125,7 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
             fixture.state.name_reads.load(Ordering::Acquire),
             fixture.state.toggle_reads.load(Ordering::Acquire),
         );
-        for condition in ["uia_enabled", "uia_disabled", "uia_toggle_state", "uia_present", "uia_absent"] {
+        for condition in ["uia_enabled", "uia_disabled", "uia_onscreen", "uia_toggle_state", "uia_present", "uia_absent"] {
             let enabled = condition != "uia_disabled";
             fixture.state.enabled.store(enabled, Ordering::Release);
             let mut expected = json!({
@@ -1151,11 +1151,17 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
             for key in ["dispatched", "captureAttempted", "minimizedWakeAttempted"] {
                 assert_eq!(observed[key], false, "{key}: {observed}");
             }
-            // Invert the matching state before replay. No new lookup or pattern read is allowed.
+            // Invert mutable states before replay. No new lookup or pattern read is allowed.
             if condition == "uia_toggle_state" {
                 assert_eq!(observed["toggleState"], "off");
                 assert_eq!(observed["toggleStateObservation"]["readCompleted"], true);
                 fixture.change_toggle(ToggleState_On, false);
+            } else if condition == "uia_onscreen" {
+                // The fixture reports IsOffscreen=false regardless of actual screen coverage.
+                assert_eq!(observed["isOffscreen"], false);
+                assert_eq!(observed["offscreenObservation"]["readCompleted"], true);
+                assert_eq!(observed["uiaStateIdentityMatched"], true);
+                assert_eq!(evidence["conditionResult"]["data"]["target"]["isOffscreen"], false);
             } else if matches!(condition, "uia_present" | "uia_absent") {
                 assert_eq!(observed["uiaStateIdentityPhase"], "after_read");
                 assert_eq!(observed["uiaStateIdentityMatched"], true);

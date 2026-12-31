@@ -1642,7 +1642,7 @@ fn check_bound_observation(
         return Ok(());
     }
     if !native_wait_condition(args["condition"].as_str().unwrap_or_default()) {
-        return invalid("condition", "A bound wait requires uia_present, uia_absent, uia_toggle_state, uia_enabled or uia_disabled.");
+        return invalid("condition", "A bound wait requires uia_present, uia_absent, uia_toggle_state, uia_enabled, uia_disabled, uia_onscreen or uia_offscreen.");
     }
     if !scoped || start.get("includeUiaEvents") != Some(&Value::Bool(true)) {
         return invalid("sessionFromStep", "Reference an observe.start with includeUiaEvents=true and a target window.");
@@ -2335,6 +2335,8 @@ mod tests {
             json!({"condition":"uia_toggle_state", "expectedToggleState":"off", "query":{"automationId":"box"}}),
             json!({"condition":"uia_enabled", "query":{"automationId":"save"}}),
             json!({"condition":"uia_disabled", "query":{"nameExact":"Save"}}),
+            json!({"condition":"uia_onscreen", "query":{"nameExact":"Save"}}),
+            json!({"condition":"uia_offscreen", "query":{"automationId":"save"}}),
         ] {
             let mut preview = plan.clone();
             preview["steps"][1]["arguments"] = arguments;
