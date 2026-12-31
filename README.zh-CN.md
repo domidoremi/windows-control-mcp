@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.35.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.35.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -95,6 +95,8 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 要限定 OCR 识别范围，可在 `target.resolve` 或 `automation.step.resolve`（`kind` 为 `ocr` 或 `text`）中设置 `query.region`。`observe.waitFor` 的 `text_present` 和 `text_absent` 条件也支持该字段。`target.resolve` 示例：`{"kind":"ocr","query":{"windowHandleHash":"<windowHandleHash>","text":"Save","region":{"left":20,"top":40,"width":320,"height":180}},"evidenceLevel":"standard"}`。
 
 以实际捕获的窗口帧左上角为原点，单位为物理像素。偏移量必须是非负整数，宽高必须是正整数。先按整帧预算捕获，再裁剪并仅识别选区。越界的矩形会被拒绝，全黑的选区不可用，两者都不能证明文字不存在。`occurrence` 在选区内从 0 开始编号，`matchCount` 只统计选区内的匹配项。`frameBounds` 仍相对整帧，`bounds` 为屏幕坐标。使用 `standard` 级别的证据可查看选区 `ocrRegion`。
+
+图像匹配使用 `query.region` 与捕获帧的交集。该区域必须容得下整张 PNG 模板，包括透明边缘。例如，23 × 24 的区域无法匹配 24 × 24 的模板。出现 `image_template_does_not_fit` 时，对比 `evidence.templateDimensions` 和 `evidence.searchDimensions`，扩大搜索区域或换用更小的模板。未能比较时，`image_absent` 不会确认图像消失。
 
 要等待进度条发生变化，可向 `observe.waitFor` 传入 `query.region`：`{"condition":"frame_changed","windowHandleHash":"<windowHandleHash>","query":{"region":{"left":20,"top":200,"width":100,"height":20}},"minChangeRatio":0.05,"evidenceLevel":"standard"}`。
 

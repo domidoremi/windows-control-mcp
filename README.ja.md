@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.35.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.35.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -95,6 +95,8 @@ Claude Desktop などの mcpServers クライアントは JSON で同じ実行�
 OCR の対象をウィンドウの一部に限定するには、`target.resolve` または `automation.step.resolve` で `kind` を `ocr` または `text` に設定し、`query.region` を指定します。`observe.waitFor` の `text_present` と `text_absent` でも指定できます。`target.resolve` の例：`{"kind":"ocr","query":{"windowHandleHash":"<windowHandleHash>","text":"Save","region":{"left":20,"top":40,"width":320,"height":180}},"evidenceLevel":"standard"}`。
 
 実際に取得したウィンドウフレームの左上を原点とし、物理ピクセル単位で指定します。オフセットは 0 以上の整数、幅と高さは正の整数です。取得時の予算はフレーム全体に適用され、切り抜いた領域だけを OCR で認識します。フレーム外にはみ出す矩形は拒否され、真っ黒な領域は使用できません。どちらの場合も文字が存在しないとは判定できません。`occurrence` は領域内で 0 から始まり、`matchCount` は領域内の一致のみを数えます。`frameBounds` の原点は引き続きフレーム全体の左上で、`bounds` は画面座標です。`standard` レベルの証拠の `ocrRegion` で対象領域を確認できます。
+
+画像照合では `query.region` と取得フレームの重なる範囲を検索します。透明な縁を含む PNG テンプレート全体が収まる必要があります。例えば、23 × 24 の領域では 24 × 24 のテンプレートを比較できません。`image_template_does_not_fit` が返った場合は `evidence.templateDimensions` と `evidence.searchDimensions` を比較し、検索範囲を広げるか小さいテンプレートを指定します。比較できない場合、`image_absent` は画像の不在を確定しません。
 
 進行状況バーの変化を待つには、`observe.waitFor` に `query.region` を指定します。例：`{"condition":"frame_changed","windowHandleHash":"<windowHandleHash>","query":{"region":{"left":20,"top":200,"width":100,"height":20}},"minChangeRatio":0.05,"evidenceLevel":"standard"}`。
 

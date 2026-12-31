@@ -2332,6 +2332,7 @@ impl Runtime {
         }
         let next_action = match err.payload.get("degradedReason").and_then(Value::as_str) {
             Some("image_match_budget_exceeded") => vision::IMAGE_MATCH_BUDGET_NEXT_ACTION,
+            Some("image_template_does_not_fit") => vision::IMAGE_TEMPLATE_FIT_NEXT_ACTION,
             Some("capture_region_out_of_bounds") => "Choose a query.region that fits inside the captured frame throughout the wait.",
             _ => "Inspect the provider and target state; an unavailable target or incomplete observation does not establish content absence.",
         };

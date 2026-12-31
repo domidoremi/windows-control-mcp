@@ -436,6 +436,8 @@ impl Runtime {
                     Err(err) => {
                         let next_action = if err.payload.get("degradedReason").and_then(Value::as_str) == Some("image_match_budget_exceeded") {
                             vision::IMAGE_MATCH_BUDGET_NEXT_ACTION
+                        } else if err.payload.get("degradedReason").and_then(Value::as_str) == Some("image_template_does_not_fit") {
+                            vision::IMAGE_TEMPLATE_FIT_NEXT_ACTION
                         } else if err.payload.get("degradedReason").and_then(Value::as_str) == Some("minimized_no_frame") {
                             vision::IMAGE_MINIMIZED_NO_FRAME_NEXT_ACTION
                         } else if err.payload.contains_key("templatePngStage") {
