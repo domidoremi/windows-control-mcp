@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.42.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.43.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -92,6 +92,8 @@ Claude Desktop などの mcpServers クライアントは JSON で同じ実行�
 検索語が分からない場合は、`ocr.read` に `{"windowHandleHash":"<windowHandleHash>","region":{"left":20,"top":40,"width":320,"height":180},"evidenceLevel":"standard"}` を直接渡します。ハッシュは `window.list` で取得します。`region` を省略するとフレーム全体を認識します。`language` でインストール済みの OCR 言語タグを指定できます。ウィンドウの復元、画像の保存、ターゲットの作成は行いません。既定の要約とワークフローの実行記録に認識した本文は含まれません。
 
 `data.lines` の各行には 0 始まりの `index`、`text`（最大 512 Unicode スカラー値）、`textTruncated`、フレーム全体の座標 `frameBounds`、画面座標 `bounds` が含まれます。`totalLines` は認識した総行数、`count` はページ内の行数です。`limit` は 1～50（既定値 20）で、`nextOffset` があれば次の `offset` に指定します。毎回再取得するため、画面が変わると行が重複したり抜けたりする場合があります。認識結果が空でも文字がないとは限りません。
+
+同じ行の単語を個別に位置付けるには、リクエストに `"granularity":"word"` を追加します。`data.lines` の代わりに `data.words` が返り、テキストと座標のフィールドは共通です。`index` は認識結果全体での単語番号、`lineIndex` は行番号、`wordIndex` は行内の単語番号で、いずれも 0 始まりです。`totalWords` は総単語数を示し、`count`、`offset`、`limit`、`nextOffset` は単語単位になります。次のページでも同じ粒度を指定します。単語の区切りは Windows OCR が決めるため、各単語が個別のコントロールに対応するとは限りません。
 
 OCR の対象をウィンドウの一部に限定するには、`target.resolve` または `automation.step.resolve` で `kind` を `ocr` または `text` に設定し、`query.region` を指定します。`observe.waitFor` の `text_present` と `text_absent` でも指定できます。`target.resolve` の例：`{"kind":"ocr","query":{"windowHandleHash":"<windowHandleHash>","text":"Save","region":{"left":20,"top":40,"width":320,"height":180}},"evidenceLevel":"standard"}`。
 

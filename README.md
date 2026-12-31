@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.42.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.43.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -92,6 +92,8 @@ In `automation.step`, set `verify.screenshot=true` and pass the same rectangle a
 To read text without a search term, call `ocr.read` directly with `{"windowHandleHash":"<windowHandleHash>","region":{"left":20,"top":40,"width":320,"height":180},"evidenceLevel":"standard"}`. Use a hash from `window.list`. Omit `region` for the whole frame or set `language` to an installed OCR language tag. This does not wake the window, save a screenshot or create a target. The default summary and workflow receipts omit recognized text.
 
 Each entry in `data.lines` has a zero-based `index`, `text` (up to 512 Unicode scalar values), `textTruncated`, full-frame `frameBounds` and screen `bounds`. `totalLines` counts all recognized lines; `count` is the page size. Set `limit` to 1–50 (default 20) and pass `nextOffset` as `offset` when present. Each page captures again, so lines can repeat or be skipped if the view changes. No recognized lines does not prove the window is blank.
+
+To locate individual words on the same line, add `"granularity":"word"` to the request. `data.words` replaces `data.lines` and uses the same text and coordinate fields. `index` counts words across the recognition result; `lineIndex` and `wordIndex` identify the line and the word within it, all zero-based. `totalWords` counts all words. `count`, `offset`, `limit` and `nextOffset` now count words. Keep the same granularity when paging. Windows OCR determines word boundaries; an OCR word is not necessarily a separate control.
 
 To limit OCR to part of a window, set `query.region` in `target.resolve` or `automation.step.resolve` (with `kind` set to `ocr` or `text`), or in `observe.waitFor` for `text_present` or `text_absent`. Example for `target.resolve`: `{"kind":"ocr","query":{"windowHandleHash":"<windowHandleHash>","text":"Save","region":{"left":20,"top":40,"width":320,"height":180}},"evidenceLevel":"standard"}`.
 

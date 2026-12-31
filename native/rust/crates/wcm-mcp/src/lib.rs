@@ -2092,7 +2092,7 @@ mod tests {
     }
 
     #[test]
-    fn ocr_read_exports_window_scope_and_previews_bounded_line_pages() {
+    fn ocr_read_exports_window_scope_and_previews_bounded_line_and_word_pages() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let list = Server::new(&runtime).handle(json!(1), "tools/list", &json!({}));
         let tool = list["result"]["tools"].as_array().unwrap().iter()
@@ -2100,6 +2100,8 @@ mod tests {
         assert_eq!(tool["_meta"]["windows-control-mcp/capability"], "ocr.read");
         assert_eq!(tool["_meta"]["windows-control-mcp/provider"], "windows-rust");
         let schema = &tool["inputSchema"];
+        assert_eq!(schema["properties"]["granularity"]["enum"], json!(["line", "word"]));
+        assert_eq!(schema["properties"]["granularity"]["default"], "line");
         assert_eq!(schema["required"], json!(["windowHandleHash"]));
         assert_eq!(schema["additionalProperties"], false);
         for (key, min, max, default) in [("offset", 0, u32::MAX, 0), ("limit", 1, 50, 20)] {
@@ -2115,6 +2117,8 @@ mod tests {
         let server = Server::new(&runtime);
         for args in [
             json!({"windowHandleHash":"fixture"}),
+            json!({"windowHandleHash":"fixture", "granularity":"line"}),
+            json!({"windowHandleHash":"fixture", "granularity":"word", "limit":1, "offset":2}),
             json!({"windowHandleHash":"fixture", "language":"en-US", "offset":u32::MAX, "limit":50.0,
                    "region":{"left":0.0, "top":1, "width":2, "height":1}}),
         ] {
@@ -2138,6 +2142,8 @@ mod tests {
             (json!({"windowHandleHash":" \t "}), "windowHandleHash"),
             (json!({"windowHandleHash":"fixture", "language":" "}), "language"),
             (json!({"windowHandleHash":"fixture", "language":false}), "language"),
+            (json!({"windowHandleHash":"fixture", "granularity":"words"}), "granularity"),
+            (json!({"windowHandleHash":"fixture", "granularity":null}), "granularity"),
             (json!({"windowHandleHash":"fixture", "offset":-1}), "offset"),
             (json!({"windowHandleHash":"fixture", "offset":0.5}), "offset"),
             (json!({"windowHandleHash":"fixture", "offset":u64::from(u32::MAX) + 1}), "offset"),

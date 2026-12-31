@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.42.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.43.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -92,6 +92,8 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 不确定要找的文字时，直接调用 `ocr.read`，传入 `{"windowHandleHash":"<windowHandleHash>","region":{"left":20,"top":40,"width":320,"height":180},"evidenceLevel":"standard"}`。窗口哈希取自 `window.list`。省略 `region` 可识别整帧；可选的 `language` 指定已安装的 OCR 语言标签。读取不唤醒窗口、不保存截图、不创建目标。默认摘要和工作流回执不含识别正文。
 
 `data.lines` 中每行包含从 0 开始的 `index`、`text`（最多 512 个 Unicode 标量值）、`textTruncated`、整帧坐标 `frameBounds` 和屏幕坐标 `bounds`。`totalLines` 表示识别总行数，`count` 表示本页行数。`limit` 可设为 1–50（默认 20），有 `nextOffset` 时将其作为下次的 `offset`。每次翻页都会重新捕获，画面变化可能导致重复或漏行。未识别到文字不能证明窗口为空。
+
+需要区分同一行中不同词的位置时，在请求中加上 `"granularity":"word"`。返回的 `data.words` 代替 `data.lines`，文字和坐标字段相同。`index` 是本次识别中的全局词序号，`lineIndex` 是行号，`wordIndex` 是行内词序号，均从 0 开始。`totalWords` 表示总词数，`count`、`offset`、`limit` 和 `nextOffset` 均按词计算。翻页时保持粒度不变。分词由 Windows OCR 决定，一个词不一定对应一个独立控件。
 
 要限定 OCR 识别范围，可在 `target.resolve` 或 `automation.step.resolve`（`kind` 为 `ocr` 或 `text`）中设置 `query.region`。`observe.waitFor` 的 `text_present` 和 `text_absent` 条件也支持该字段。`target.resolve` 示例：`{"kind":"ocr","query":{"windowHandleHash":"<windowHandleHash>","text":"Save","region":{"left":20,"top":40,"width":320,"height":180}},"evidenceLevel":"standard"}`。
 

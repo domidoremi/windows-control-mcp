@@ -307,7 +307,7 @@ pub(crate) static CAPTURE_REGION_SCHEMA: LazyLock<JsonObject> = LazyLock::new(||
 
 fn ocr_read_schema() -> JsonObject {
     let mut region = CAPTURE_REGION_SCHEMA.clone();
-    region.insert("description".into(), json!("Recognize only this rectangle in physical pixels from the captured frame's top left. The entire frame is captured first. The rectangle must fit inside the frame. Line frameBounds remain relative to the full frame, not this region."));
+    region.insert("description".into(), json!("Recognize only this rectangle in physical pixels from the captured frame's top left. The entire frame is captured first. The rectangle must fit inside the frame. Both line and word frameBounds remain relative to the full frame, not this region."));
     object_schema(json!({
         "windowHandleHash": {
             "type": "string", "minLength": 1, "pattern": "\\S",
@@ -318,9 +318,13 @@ fn ocr_read_schema() -> JsonObject {
             "description": "Optional Windows OCR language tag, for example en-US."
         },
         "region": region,
+        "granularity": {
+            "type": "string", "enum": ["line", "word"], "default": "line",
+            "description": "Return data.lines (default) or data.words in recognition order. Word pages include totalWords and each word's zero-based lineIndex and wordIndex within that line. Offset and limit count items at the selected granularity."
+        },
         "offset": {
             "type": "integer", "minimum": 0, "maximum": u32::MAX, "default": 0,
-            "description": "Skip this many recognized lines. Pass nextOffset as offset to continue. Each page captures and recognizes the window again; changed content can skip or repeat lines."
+            "description": "Skip this many recognized lines or words. Pass nextOffset as offset to continue with the same granularity. Each page captures and recognizes the window again; changed content can skip or repeat items."
         },
         "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
     }), &["windowHandleHash"])
@@ -930,7 +934,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "ocr.read",
             title: "Read Window Text",
-            description: "Read OCR lines from one capture of an explicit window without waking it, saving a screenshot or creating a target. Use evidenceLevel=standard or debug for data.lines; summary omits line text. Each line includes index, text (up to 512 Unicode scalar values), textTruncated, frameBounds in full-frame pixels and bounds in screen coordinates.",
+            description: "Read OCR lines or words from one capture of an explicit window without waking it, saving a screenshot or creating a target. Use evidenceLevel=standard or debug for data.lines or data.words; summary omits recognized text. Each item includes index, text (up to 512 Unicode scalar values), textTruncated, frameBounds in full-frame pixels and bounds in screen coordinates.",
             capability: "ocr.read",
             provider: "windows-rust",
             risk: ToolRisk::Read,
