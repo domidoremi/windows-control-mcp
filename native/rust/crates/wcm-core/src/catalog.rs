@@ -751,6 +751,10 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                         "type": "string", "minLength": 1, "pattern": "\\S",
                         "description": "Match a UIA control type exactly, ignoring ASCII case as in target.resolve."
                     },
+                    "automationId": {
+                        "type": "string", "minLength": 1, "pattern": "\\S",
+                        "description": "Match the full UIA AutomationId, trimming the query and ignoring ASCII case as in target.resolve. Protected controls are excluded. An unreadable possible match makes the scan incomplete."
+                    },
                     "isEnabled": {
                         "type": "boolean", "description": "Match the observed UIA enabled state. Omit to include any state."
                     },
@@ -759,7 +763,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     },
                     "offset": {
                         "type": "integer", "minimum": 0, "maximum": crate::providers::uia::MAX_LIST_OFFSET, "default": 0,
-                        "description": "Skip matches in breadth-first order after all filters. Skipped nodes consume traversal budgets. Name filters exclude protected controls. An undecidable state or name stops the page with state_unknown or name_unavailable and no nextOffset. A partial search cannot establish absence."
+                        "description": "Skip matches in breadth-first order after all filters. Skipped nodes consume traversal budgets. Name and automationId filters exclude protected controls. An undecidable state or label stops the page with state_unknown, name_unavailable or automation_id_unavailable and no nextOffset. A partial search cannot establish absence."
                     },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 },
                     "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 1000 }

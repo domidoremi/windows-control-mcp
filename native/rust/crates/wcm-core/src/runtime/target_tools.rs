@@ -106,6 +106,7 @@ impl Runtime {
         let window = args["windowHandleHash"].as_str().expect("validated window scope").trim();
         let filter = uia::ControlFilter {
             control_type: args["controlType"].as_str().map(str::trim),
+            automation_id: args["automationId"].as_str().map(str::trim),
             name: args["nameExact"].as_str().or_else(|| args["name"].as_str().map(str::trim)),
             exact_name: args.get("nameExact").is_some(),
             is_enabled: args["isEnabled"].as_bool(),
@@ -2923,11 +2924,13 @@ mod tests {
             (json!({"windowHandleHash":"fixture", "isEnabled":false}), (None, 0, 20, 1000)),
             (json!({"windowHandleHash":"fixture", "name":" Fix "}), (None, 0, 20, 1000)),
             (json!({"windowHandleHash":"fixture", "nameExact":" Fixture label "}), (None, 0, 20, 1000)),
+            (json!({"windowHandleHash":"fixture", "automationId":" sAvE "}), (None, 0, 20, 1000)),
         ] {
             let result = runtime.target_list(&tool, crate::result::now_ms(), &args, |window, filter, offset, limit, timeout| {
                 assert_eq!(window, "fixture");
                 assert_eq!((filter.control_type, offset, limit, timeout), expected);
                 assert_eq!(filter.exact_name, args.get("nameExact").is_some());
+                assert_eq!(filter.automation_id, args["automationId"].as_str().map(str::trim));
                 assert_eq!(filter.name, args["nameExact"].as_str().or(args["name"].as_str().map(|_| "Fix")));
                 assert_eq!(json!(filter.is_enabled), args["isEnabled"]);
                 assert_eq!(json!(filter.is_offscreen), args["isOffscreen"]);
@@ -3004,6 +3007,32 @@ mod tests {
         assert_eq!(summary["summary"]["offset"], 50);
         assert_eq!(summary["summary"]["nextOffset"], 51);
         assert!(!serde_json::to_string(&summary).unwrap().contains("Export"));
+    }
+
+    #[test]
+    fn target_list_automation_id_validates_before_search_and_keeps_unknown_matches_incomplete() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("target.list").unwrap();
+        for id in [json!(""), json!(" \t"), Value::Null, json!(42), json!(false)] {
+            let result = runtime.target_list(&tool, crate::result::now_ms(),
+                &json!({"windowHandleHash":"fixture", "automationId":id}),
+                |_, _, _, _, _| panic!("invalid automation ID must not search"));
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["evidence"]["inputPath"], "$.automationId");
+            assert_eq!(result["evidence"]["uiaSearchAttempted"], false);
+        }
+        let result = runtime.target_list(&tool, crate::result::now_ms(),
+            &json!({"windowHandleHash":"fixture", "automationId":"Save", "offset":5, "limit":1}),
+            |_, filter, _, _, _| {
+                assert_eq!(filter.automation_id, Some("Save"));
+                Ok((vec![json!({"automationId":"Save"})], json!({
+                    "searchComplete":false, "truncated":true, "truncationReason":"automation_id_unavailable",
+                }).as_object().unwrap().clone()))
+            });
+        assert_eq!(result["data"]["searchComplete"], false);
+        assert_eq!(result["data"]["truncationReason"], "automation_id_unavailable");
+        assert!(result["data"].get("nextOffset").is_none());
+        assert_eq!(result["evidence"]["targetStored"], false);
     }
 
     #[test]

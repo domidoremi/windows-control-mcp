@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.49.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.50.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -146,6 +146,8 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 `{"windowHandleHash":"<windowHandleHash>","name":"save","controlType":"Button","evidenceLevel":"standard"}` 可列出“Save”和“Save a copy”等按钮。只要“Save”时，将 `"name":"save"` 换成 `"nameExact":"Save"`。前者去除查询词首尾空白，按子串匹配并忽略 ASCII 大小写；后者区分大小写和首尾空白。两者不能同时使用。筛选依据完整的 UIA 名称，先匹配，再分页和截短预览。
 
 按名称筛选时跳过受保护控件。若无法读取保护状态或名称，且其他条件不能排除该控件，本页返回 `truncationReason="name_unavailable"`、`searchComplete=false`，不返回 `nextOffset`。移除名称条件可查看其余可读字段。
+
+按稳定 ID 检查控件时，添加 `"automationId":"SaveCommand"`。与 `target.resolve` 一致，请求值去除首尾空白后，按完整 AutomationId 匹配并忽略 ASCII 大小写。可与名称、类型和状态组合，所有条件先匹配再分页，匹配完整 ID 而非 `automationIdPreview`。受保护控件不参与匹配。若可能匹配的控件保护状态或 ID 无法读取，本页返回 `truncationReason="automation_id_unavailable"`、`searchComplete=false`，不返回 `nextOffset`；移除此条件可检查其余字段。组合筛选返回首先遇到的未知条件，因此 `state_unknown` 或 `name_unavailable` 可能优先。
 
 查看 `target.list` 每一行或 `target.resolve` 返回的 UIA 目标中的 `isEnabled`（是否启用）和 `isOffscreen`（是否离屏）。`null` 表示无法读到有效的布尔值。这两个字段只反映读取时的状态，`target.preview` 返回缓存值。需要等待控件启用时，用 `observe.waitFor` 并指定 `condition="uia_enabled"`。
 
