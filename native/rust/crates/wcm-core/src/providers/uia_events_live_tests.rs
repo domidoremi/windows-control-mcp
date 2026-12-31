@@ -49,6 +49,8 @@ struct ProviderState {
     name: Mutex<String>,
     name_reads: AtomicUsize,
     enabled: AtomicBool,
+    offscreen: AtomicBool,
+    offscreen_reads: AtomicUsize,
     value: Mutex<String>,
     value_writes: AtomicUsize,
     ignore_write: AtomicBool,
@@ -97,7 +99,11 @@ impl IRawElementProviderSimple_Impl for FixtureProvider_Impl {
             Ok(VARIANT::from(self.state.enabled.load(Ordering::Acquire)))
         } else if property == UIA_IsControlElementPropertyId || property == UIA_IsContentElementPropertyId {
             Ok(VARIANT::from(true))
-        } else if property == UIA_IsOffscreenPropertyId || property == UIA_IsPasswordPropertyId {
+        } else if property == UIA_IsOffscreenPropertyId {
+            let offscreen = self.state.offscreen.load(Ordering::Acquire);
+            self.state.offscreen_reads.fetch_add(1, Ordering::Release);
+            Ok(VARIANT::from(offscreen))
+        } else if property == UIA_IsPasswordPropertyId {
             Ok(VARIANT::from(false))
         } else {
             Ok(VARIANT::default())
@@ -396,6 +402,8 @@ impl Fixture {
             name: Mutex::new("uia-event-initial".to_string()),
             name_reads: AtomicUsize::new(0),
             enabled: AtomicBool::new(true),
+            offscreen: AtomicBool::new(false),
+            offscreen_reads: AtomicUsize::new(0),
             value: Mutex::new("initial".to_string()),
             value_writes: AtomicUsize::new(0),
             ignore_write: AtomicBool::new(false),
@@ -1124,10 +1132,16 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
         let reads = || (
             fixture.state.name_reads.load(Ordering::Acquire),
             fixture.state.toggle_reads.load(Ordering::Acquire),
+            fixture.state.offscreen_reads.load(Ordering::Acquire),
         );
-        for condition in ["uia_enabled", "uia_disabled", "uia_onscreen", "uia_toggle_state", "uia_present", "uia_absent"] {
+        for condition in [
+            "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_toggle_state", "uia_present", "uia_absent",
+        ] {
             let enabled = condition != "uia_disabled";
             fixture.state.enabled.store(enabled, Ordering::Release);
+            let offscreen = condition == "uia_offscreen";
+            fixture.state.offscreen.store(offscreen, Ordering::Release);
+            let offscreen_reads = fixture.state.offscreen_reads.load(Ordering::Acquire);
             let mut expected = json!({
                 "condition":condition, "timeoutMs":3000,
                 "query":{"windowHandleHash":hash, "nameExact":"uia-event-initial"},
@@ -1156,12 +1170,15 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
                 assert_eq!(observed["toggleState"], "off");
                 assert_eq!(observed["toggleStateObservation"]["readCompleted"], true);
                 fixture.change_toggle(ToggleState_On, false);
-            } else if condition == "uia_onscreen" {
-                // The fixture reports IsOffscreen=false regardless of actual screen coverage.
-                assert_eq!(observed["isOffscreen"], false);
+            } else if matches!(condition, "uia_onscreen" | "uia_offscreen") {
+                // Check the provider's flag, independent of actual screen coverage.
+                assert!(fixture.state.offscreen_reads.load(Ordering::Acquire) > offscreen_reads);
+                assert_eq!(observed["isOffscreen"], offscreen);
                 assert_eq!(observed["offscreenObservation"]["readCompleted"], true);
+                assert_eq!(observed["offscreenObservation"]["rawState"], offscreen);
                 assert_eq!(observed["uiaStateIdentityMatched"], true);
-                assert_eq!(evidence["conditionResult"]["data"]["target"]["isOffscreen"], false);
+                assert_eq!(evidence["conditionResult"]["data"]["target"]["isOffscreen"], offscreen);
+                fixture.state.offscreen.store(!offscreen, Ordering::Release);
             } else if matches!(condition, "uia_present" | "uia_absent") {
                 assert_eq!(observed["uiaStateIdentityPhase"], "after_read");
                 assert_eq!(observed["uiaStateIdentityMatched"], true);
@@ -1190,6 +1207,7 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
             let replay = runtime.run_tool("automation.step", &args);
             assert_eq!(replay["ok"], true, "{replay:?}");
             assert_eq!(replay["data"]["replayed"], true);
+            assert_eq!(replay["data"]["condition"], condition);
             assert_eq!(replay["data"]["conditionVerified"], true);
             assert_eq!(replay["evidence"]["stepsRun"], 0);
             assert_eq!(reads(), prior_reads, "{condition}");
