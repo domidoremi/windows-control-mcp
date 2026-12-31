@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.43.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.43.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -98,6 +98,8 @@ To locate individual words on the same line, add `"granularity":"word"` to the r
 To limit OCR to part of a window, set `query.region` in `target.resolve` or `automation.step.resolve` (with `kind` set to `ocr` or `text`), or in `observe.waitFor` for `text_present` or `text_absent`. Example for `target.resolve`: `{"kind":"ocr","query":{"windowHandleHash":"<windowHandleHash>","text":"Save","region":{"left":20,"top":40,"width":320,"height":180}},"evidenceLevel":"standard"}`.
 
 Use physical pixels from the top-left of the actual captured window frame. Offsets must be nonnegative integers and dimensions must be positive integers. The full-frame capture budget applies. The frame is cropped before OCR, so only the selected region is recognized. An out-of-bounds rectangle is rejected and an all-black region is unusable. Neither proves absence. `occurrence` starts at 0 within the region, and `matchCount` counts only matches there. `frameBounds` remains relative to the full frame; `bounds` uses screen coordinates. Standard evidence shows the selected `ocrRegion`.
+
+After a completed OCR search misses the requested occurrence, `totalLines` reports the number of recognized lines and `matchCount` reports the number of candidates. The diagnostic omits recognized lines and the search text. If `matchCount` is positive, another occurrence may still be present. To inspect the text, call `ocr.read` with the same window, region and language. It captures a new frame.
 
 For image matching, `query.region` is intersected with the captured frame. The whole PNG template must fit, including transparent borders. A 24 × 24 template cannot be tested in a 23 × 24 area. On `image_template_does_not_fit`, compare `evidence.templateDimensions` with `evidence.searchDimensions`. Enlarge the area or use a smaller template. `image_absent` cannot confirm absence without a comparison.
 

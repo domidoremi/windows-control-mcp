@@ -242,7 +242,7 @@ fn visual_query_schema() -> Value {
                 "type": "integer",
                 "minimum": 0,
                 "default": 0,
-                "description": "OCR only. Zero-based index into ranked candidates. A matching word and its identical single-word line at the same bounds count once. A larger matching line can count separately. A completed text_absent check applies to the selected occurrence. Check matchCount for other matches."
+                "description": "OCR only. Zero-based index into ranked candidates. A matching word and its identical single-word line at the same bounds count once. A larger matching line can count separately. A completed text_absent check applies to the selected occurrence. Misses report matchCount and totalLines without returning recognized lines. Use ocr.read to inspect text."
             },
             "minScore": {
                 "type": "number",

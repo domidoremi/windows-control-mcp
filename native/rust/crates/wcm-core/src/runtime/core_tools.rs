@@ -2659,7 +2659,7 @@ fn retain_visual_wait_observation(
             for key in [
                 "route", "captureRoute", "captureReliable", "wgcFrameTiming", "wgcCleanup",
                 "printWindowSourceDimensions", "printWindowResampled", "observationStatus",
-                "matchCount", "occurrence", "ocrRegion", "score", "minScore", "foregroundPreserved", "cursorPreserved",
+                "matchCount", "occurrence", "totalLines", "ocrRegion", "score", "minScore", "foregroundPreserved", "cursorPreserved",
             ] {
                 if let Some(value) = previous.get(key) {
                     summary.insert(key.into(), value.clone());
@@ -7385,12 +7385,13 @@ mod tests {
         let result = runtime.wait_for_matched(
             &tool, now_ms(), "text_absent", 1, Instant::now(),
             json!({"observationCompleted": true, "observationStatus": "not_found",
-                "occurrence": 1, "matchCount": 1, "ocrRegion":{"left":5,"top":6,"width":30,"height":20}})
+                "occurrence": 1, "matchCount": 1, "totalLines": 3, "ocrRegion":{"left":5,"top":6,"width":30,"height":20}})
                 .as_object().unwrap().clone(),
         );
         for view in [&result["data"], &result["evidence"]] {
             assert_eq!(view["occurrence"], 1);
             assert_eq!(view["matchCount"], 1);
+            assert_eq!(view["totalLines"], 3);
             assert_eq!(view["ocrRegion"]["left"], 5);
         }
         assert_eq!(result["data"]["conditionVerified"], json!(true));
@@ -7996,13 +7997,16 @@ mod tests {
         let stale = wait.check_frame(&frame).unwrap_err();
         let mut prior = first;
         for (index, status) in ["found", "not_found"].into_iter().enumerate() {
-            let summary = json!({
+            let mut summary = json!({
                 "route":"winrt-ocr", "captureRoute":"print-window", "observationStatus":status,
                 "wgcCleanup":{"apiAcknowledged":true,"resourceReleaseVerified":false},
                 "printWindowSourceDimensions":{"width":360,"height":220}, "printWindowResampled":true,
                 "foregroundPreserved":true, "cursorPreserved":false, "matchCount":1-index,
                 "ocrRegion":{"left":1, "top":2, "width":50, "height":50},
             });
+            if status == "not_found" {
+                summary["totalLines"] = json!(3);
+            }
             let mut read = summary.as_object().unwrap().clone();
             read.insert("observationCompleted".into(), json!(true));
             let outcome = if status == "found" {

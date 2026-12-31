@@ -428,7 +428,9 @@ impl Runtime {
                         tool,
                         started_at,
                         &err,
-                        if err.payload.contains_key("ocrRegion") || err.payload.get("degradedReason").and_then(Value::as_str) == Some("ocr_region_invalid") {
+                        if err.payload.get("observationStatus").and_then(Value::as_str) == Some("not_found") {
+                            "Check occurrence against matchCount. To inspect text, use ocr.read with the same window, region and language at evidenceLevel=standard."
+                        } else if err.payload.contains_key("ocrRegion") || err.payload.get("degradedReason").and_then(Value::as_str) == Some("ocr_region_invalid") {
                             "Check query.region against the captured frame, then verify query.text and the OCR language. Do not infer absence from an incomplete read."
                         } else {
                             "Inspect windowHandleHash, query.text and query.minimizedStrategy; explicit background_wake permits restoration but does not preserve minimized state."

@@ -817,29 +817,35 @@ mod imp {
             })?,
         };
 
-        let WindowRecognition { ocr, region, left, top, evidence } = recognize_window(
+        let recognition = recognize_window(
             target, window_hash, capture_options, language, query.get("region"), "$.query.region",
         )?;
+        resolve_recognized_text(recognition, window_hash, text, mode, case_sensitive, occurrence, started)
+    }
+
+    fn resolve_recognized_text(
+        recognition: WindowRecognition, window_hash: &str, text: &str, mode: OcrMatchMode,
+        case_sensitive: bool, occurrence: usize, started: Instant,
+    ) -> Result<JsonObject, ProviderError> {
+        let WindowRecognition { ocr, region, left, top, evidence } = recognition;
         let matches = find_ocr_matches(&ocr, text, mode, case_sensitive);
         let Some(chosen) = matches.get(occurrence) else {
-            let mut payload = JsonObject::new();
+            // This diagnostic also reaches summaries, wait observations and workflow receipts.
+            // Keep unrelated OCR text and the requested search string out of it.
+            let mut payload = evidence;
             let message = if matches.is_empty() {
-                format!("OCR did not find text '{text}' in target window.")
+                "OCR did not find the requested text in the target window.".to_string()
             } else {
-                format!("OCR found {} candidates for '{text}', but zero-based occurrence {occurrence} is out of range.", matches.len())
+                format!("OCR found {} candidates, but zero-based occurrence {occurrence} is out of range.", matches.len())
             };
             payload.insert("ok".to_string(), json!(false));
             payload.insert("code".to_string(), json!("target_not_found"));
             payload.insert("route".to_string(), json!("winrt-ocr"));
-            payload.extend(evidence);
             payload.insert("observationCompleted".to_string(), json!(true));
             payload.insert("observationStatus".to_string(), json!("not_found"));
             payload.insert("matchCount".to_string(), json!(matches.len()));
             payload.insert("occurrence".to_string(), json!(occurrence));
-            payload.insert(
-                "recognizedLines".to_string(),
-                json!(ocr.lines.iter().take(20).map(|l| l.text.as_str()).collect::<Vec<_>>()),
-            );
+            payload.insert("totalLines".to_string(), json!(ocr.lines.len()));
             payload.insert("message".to_string(), json!(message));
             return Err(ProviderError::new("target_not_found", message, payload));
         };
@@ -963,6 +969,43 @@ mod imp {
                 recognition
             };
             complete_ocr_recognition(result, cleanup.snapshot())
+        }
+
+        #[test]
+        fn ocr_miss_keeps_counts_without_returning_the_query_or_recognized_text() {
+            let tool = crate::catalog::tool_by_name("target.resolve").unwrap();
+            for (query, occurrence, count) in [("PrivateNeedle", 0, 0), ("PrivateLabel", 1, 1)] {
+                let mut ocr = sample_recognition();
+                ocr.lines = ["PrivateLabel", "UnrelatedContent"].into_iter().map(|text| OcrLineBox {
+                    text: text.into(), rect: OcrRect { left: 3, top: 4, width: 70, height: 12 }, words: Vec::new(),
+                }).collect();
+                let recognition = WindowRecognition {
+                    ocr, region: None, left: 0, top: 0,
+                    evidence: json!({"ocrResultDelivered":true, "captureRoute":"fixture"}).as_object().unwrap().clone(),
+                };
+                let err = resolve_recognized_text(
+                    recognition, "fixture", query, OcrMatchMode::Exact, false, occurrence, Instant::now(),
+                ).unwrap_err();
+                assert_eq!(err.code, "target_not_found");
+                let raw = crate::result::failure(
+                    &tool, crate::result::now_ms(), &err.code, err.message, "Check OCR settings.", err.payload, true,
+                );
+                for level in ["summary", "standard", "debug"] {
+                    let output = crate::result::apply_evidence_level(raw.clone(), Some(level), None);
+                    let evidence = &output["evidence"];
+                    assert_eq!(evidence["observationCompleted"], true);
+                    assert_eq!(evidence["observationStatus"], "not_found");
+                    assert_eq!(evidence["matchCount"], count);
+                    assert_eq!(evidence["occurrence"], occurrence);
+                    assert_eq!(evidence["totalLines"], 2);
+                    assert_eq!(evidence["ocrResultDelivered"], true);
+                    assert_eq!(evidence["captureRoute"], "fixture");
+                    let serialized = serde_json::to_string(&output).unwrap();
+                    for marker in ["PrivateNeedle", "PrivateLabel", "UnrelatedContent", "recognizedLines"] {
+                        assert!(!serialized.contains(marker), "unexpected OCR text at {level}");
+                    }
+                }
+            }
         }
 
         #[test]
