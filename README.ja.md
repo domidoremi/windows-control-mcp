@@ -137,6 +137,10 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 
 `target.list` はウィンドウの明示指定が必須で、その子孫コントロールだけを列挙します。UIA の `Value` の読み取り、操作、ターゲットのキャッシュ、`targetId` の発行は行いません。省略可能な `controlType` は ASCII の大文字と小文字を区別せずに完全一致で照合します。`limit` は 1–50（既定値 20）、`timeoutMs` は 50–5000（既定値 1000）です。
 
+`{"windowHandleHash":"<windowHandleHash>","name":"save","controlType":"Button","evidenceLevel":"standard"}` は「Save」や「Save a copy」などのボタンに一致します。「Save」だけを探す場合は代わりに `"nameExact":"Save"` を指定します。`name` は検索語の前後の空白を除き、ASCII の大文字と小文字を区別せず部分一致で検索します。`nameExact` は大文字と小文字、前後の空白を区別します。両方は指定できません。ページ分割やプレビューの短縮前に、完全な UIA 名で照合します。
+
+名前で絞り込む場合、保護されたコントロールは対象外です。保護状態や名前を取得できず、他の条件でも除外できない場合は、`truncationReason="name_unavailable"`、`searchComplete=false` でページを終了し、`nextOffset` は返しません。名前の条件を外すと取得可能な項目を確認できます。
+
 `target.list` の各行と `target.resolve` の UIA ターゲットで、`isEnabled`（有効）と `isOffscreen`（画面外）を確認できます。`null` は真偽値を取得できなかったことを示します。どちらも読み取り時点の状態で、`target.preview` はキャッシュ値を返します。有効になるまで待つには、`observe.waitFor` に `condition="uia_enabled"` を指定します。
 
 `isEnabled` と `isOffscreen` は個別にも組み合わせても指定できます。例：`{"windowHandleHash":"<windowHandleHash>","controlType":"Button","isEnabled":true,"isOffscreen":false,"evidenceLevel":"standard"}` は UIA が有効かつ画面内と報告したボタンを列挙します。クリックできる保証はありません。状態が不明で一致を判定できない場合、そこでページを終了し、`data.truncationReason="state_unknown"` と `searchComplete=false` を返します。`nextOffset` はありません。`evidence.unknownState` が示す条件を外して `offset=0` から再取得します。

@@ -330,6 +330,20 @@ fn ocr_read_schema() -> JsonObject {
     }), &["windowHandleHash"])
 }
 
+fn control_list_schema(mut properties: Value) -> JsonObject {
+    properties["name"] = json!({
+        "type": "string", "minLength": 1, "pattern": "\\S",
+        "description": "Match a substring of the full UIA name, trimming the query and ignoring ASCII case. Omit nameExact."
+    });
+    properties["nameExact"] = json!({
+        "type": "string", "minLength": 1, "pattern": "\\S",
+        "description": "Match the full UIA name including case and surrounding spaces. Omit name."
+    });
+    let mut schema = object_schema(properties, &["windowHandleHash"]);
+    schema.insert("not".into(), json!({"required":["nameExact", "name"]}));
+    schema
+}
+
 fn window_selector_schema(mut properties: Value) -> JsonObject {
     properties["processName"] = json!({
         "type": "string", "minLength": 1, "pattern": "\\S",
@@ -724,7 +738,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             risk: ToolRisk::Read,
             default_visible: true,
             enable_env: None,
-            input_schema: object_schema(
+            input_schema: control_list_schema(
                 json!({
                     "windowHandleHash": {
                         "type": "string", "minLength": 1, "pattern": "\\S",
@@ -742,12 +756,11 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     },
                     "offset": {
                         "type": "integer", "minimum": 0, "maximum": crate::providers::uia::MAX_LIST_OFFSET, "default": 0,
-                        "description": "Skip matching controls in breadth-first order after all filters. Skipped nodes consume traversal budgets. An unknown state that prevents deciding a match stops the page with state_unknown and no nextOffset. A partial search cannot establish absence."
+                        "description": "Skip matches in breadth-first order after all filters. Skipped nodes consume traversal budgets. Name filters exclude protected controls. An undecidable state or name stops the page with state_unknown or name_unavailable and no nextOffset. A partial search cannot establish absence."
                     },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 },
                     "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 1000 }
                 }),
-                &["windowHandleHash"],
             ),
         },
         ToolDefinition {

@@ -137,6 +137,10 @@ If `target.resolve` returns `stale_target` with `uiaFailureStage="target_readbac
 
 `target.list` requires an explicit window and lists only its descendants. It never reads UIA `Value`, performs actions, caches targets or issues a `targetId`. The optional `controlType` filter matches exactly, ignoring ASCII case. `limit` accepts 1–50 (default 20); `timeoutMs` accepts 50–5000 (default 1000).
 
+`{"windowHandleHash":"<windowHandleHash>","name":"save","controlType":"Button","evidenceLevel":"standard"}` finds buttons such as “Save” and “Save a copy”. Use `"nameExact":"Save"` instead for only the full label, including case and surrounding spaces. `name` trims the query and ignores ASCII case. Use one name filter at a time. Matching uses the full UIA name before preview truncation and pagination.
+
+Name filters exclude protected controls. If the protection state or name cannot be read and the row might match, the page ends with `truncationReason="name_unavailable"`, `searchComplete=false` and no `nextOffset`. Remove the name filter to inspect the available fields.
+
 Check `isEnabled` and `isOffscreen` in each `target.list` row or resolved UIA target. `null` means the property could not be read as a boolean. These are snapshots: `target.preview` returns cached values. To wait for an enabled control, use `observe.waitFor` with `condition="uia_enabled"`.
 
 Filter by `isEnabled`, `isOffscreen`, or both. For example, `{"windowHandleHash":"<windowHandleHash>","controlType":"Button","isEnabled":true,"isOffscreen":false,"evidenceLevel":"standard"}` requests enabled buttons that UIA reports as on-screen. This does not guarantee clickability. If an unknown state prevents deciding a match, the page ends with `data.truncationReason="state_unknown"`, `searchComplete=false` and no `nextOffset`. Remove the filter named by `evidence.unknownState` and restart at offset 0 to inspect those rows.

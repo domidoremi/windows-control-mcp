@@ -137,6 +137,10 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 `target.list` 必须显式指定窗口，只列出其后代控件，不读取 UIA `Value`、不执行动作、不缓存目标或生成 `targetId`。可选的 `controlType` 按完整名称匹配，忽略 ASCII 大小写。`limit` 范围为 1–50（默认 20），`timeoutMs` 范围为 50–5000（默认 1000）。
 
+`{"windowHandleHash":"<windowHandleHash>","name":"save","controlType":"Button","evidenceLevel":"standard"}` 可列出“Save”和“Save a copy”等按钮。只要“Save”时，将 `"name":"save"` 换成 `"nameExact":"Save"`。前者去除查询词首尾空白，按子串匹配并忽略 ASCII 大小写；后者区分大小写和首尾空白。两者不能同时使用。筛选依据完整的 UIA 名称，先匹配，再分页和截短预览。
+
+按名称筛选时跳过受保护控件。若无法读取保护状态或名称，且其他条件不能排除该控件，本页返回 `truncationReason="name_unavailable"`、`searchComplete=false`，不返回 `nextOffset`。移除名称条件可查看其余可读字段。
+
 查看 `target.list` 每一行或 `target.resolve` 返回的 UIA 目标中的 `isEnabled`（是否启用）和 `isOffscreen`（是否离屏）。`null` 表示无法读到有效的布尔值。这两个字段只反映读取时的状态，`target.preview` 返回缓存值。需要等待控件启用时，用 `observe.waitFor` 并指定 `condition="uia_enabled"`。
 
 可单独或组合使用 `isEnabled` 和 `isOffscreen` 筛选。例如 `{"windowHandleHash":"<windowHandleHash>","controlType":"Button","isEnabled":true,"isOffscreen":false,"evidenceLevel":"standard"}` 只列出 UIA 报告为已启用且未离屏的按钮，不保证可点击。若状态未知且无法判断是否匹配，本页到此结束，返回 `data.truncationReason="state_unknown"`、`searchComplete=false`，不返回 `nextOffset`。移除 `evidence.unknownState` 指出的筛选条件，从 `offset=0` 重新查看。

@@ -232,6 +232,25 @@ fn owned_desktop_native_capture_and_semantic_probe() {
             let discovered = listed["data"]["controls"].as_array().and_then(|items| {
                 items.iter().find(|item| item["name"] == "Commit marker")
             }).ok_or_else(|| ProviderError::unavailable("Button missing from discovery."))?;
+            for (field, value) in [
+                ("name", " MiT mArK "), ("nameExact", "Commit marker"),
+                ("nameExact", "commit marker"), ("nameExact", " Commit marker "),
+            ] {
+                let filtered = runtime.run_tool("target.list", &json!({
+                    "windowHandleHash":hash, "controlType":"Button", (field):value, "timeoutMs":3_000,
+                    "evidenceLevel":"standard", "maxOutputTokens":2000,
+                }));
+                let expected: Vec<_> = listed["data"]["controls"].as_array().unwrap().iter()
+                    .filter(|row| match field {
+                        "name" => row["name"].as_str().is_some_and(|s| s.to_ascii_lowercase().contains("mit mark")),
+                        _ => row["name"] == value,
+                    }).collect();
+                if filtered["ok"] != true || filtered["data"]["searchComplete"] != true
+                    || filtered["data"]["controls"] != json!(expected)
+                {
+                    return Err(ProviderError::new("verification_failed", "Button name filter differed from discovery.", filtered));
+                }
+            }
             let query = json!({
                 "windowHandleHash": hash, "controlType": "Button", "name": discovered["name"]
             });
