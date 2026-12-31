@@ -3175,6 +3175,8 @@ mod tests {
         let mut plans = std::collections::HashSet::new();
         for expected in [
             enabled.clone(),
+            json!({"condition":"uia_present", "query":query}),
+            json!({"condition":"uia_absent", "query":query}),
             json!({"condition":"uia_disabled", "query":query}),
             json!({"condition":"uia_toggle_state", "query":query, "expectedToggleState":"off"}),
             json!({"condition":"uia_toggle_state", "query":query, "expectedToggleState":"on"}),
@@ -3194,6 +3196,9 @@ mod tests {
 
         let mut invalid = vec![
             (toggle, "expectedToggleState"),
+            (json!({"condition":"uia_absent", "query":{"windowHandleHash":"w"}}), "query"),
+            (json!({"condition":"uia_present", "query":{"automationId":"save"}}), "query.windowHandleHash"),
+            (json!({"condition":"uia_absent", "query":query, "expectedToggleState":"off"}), "expectedToggleState"),
             (json!({"condition":"uia_toggle_state", "query":query, "expectedToggleState":"mixed"}), "expectedToggleState"),
             (json!({"condition":"uia_enabled", "query":query, "expectedToggleState":"on"}), "expectedToggleState"),
             (json!({"condition":"uia_enabled", "query":query, "sessionId":"s"}), "sessionId"),

@@ -6801,12 +6801,16 @@ mod tests {
         );
         assert!(evaluate_presence_observation("text_absent", Err(not_found.clone())).unwrap().0);
         assert!(!evaluate_presence_observation("text_present", Err(not_found.clone())).unwrap().0);
+        assert!(evaluate_presence_observation("uia_absent", Err(not_found.clone())).unwrap().0);
+        assert!(!evaluate_presence_observation("uia_present", Err(not_found.clone())).unwrap().0);
         for (completed, status) in [
             (None, None), (Some(false), Some("not_found")), (Some(true), Some("incomplete")),
+            (Some(false), Some("unavailable")),
         ] {
             let mut error = not_found.clone();
             error.payload.insert("observationCompleted".to_string(), json!(completed));
             error.payload.insert("observationStatus".to_string(), json!(status));
+            assert!(evaluate_presence_observation("uia_absent", Err(error.clone())).is_err());
             assert!(evaluate_presence_observation("text_absent", Err(error)).is_err());
         }
         assert!(!evaluate_presence_observation("text_absent", Ok(JsonObject::new())).unwrap().0);

@@ -359,7 +359,7 @@ pub(crate) static EXPECTED_CONDITION_SCHEMA: LazyLock<JsonObject> = LazyLock::ne
     // Reject malformed indices before dispatch, even on hosts with a wider usize.
     control["properties"]["index"] = json!({"type":"integer", "minimum":0, "maximum":u32::MAX});
     let mut schema = object_schema(json!({
-        "condition": {"type":"string", "enum":["window_present", "window_absent", "uia_enabled", "uia_disabled", "uia_toggle_state"]},
+        "condition": {"type":"string", "enum":["window_present", "window_absent", "uia_present", "uia_absent", "uia_enabled", "uia_disabled", "uia_toggle_state"]},
         "query": {"type":"object"},
         "expectedToggleState": {"type":"string", "enum":["off", "on", "indeterminate"]},
         "timeoutMs": {"type":"integer", "minimum":50, "maximum":30000, "default":3000},
@@ -369,7 +369,7 @@ pub(crate) static EXPECTED_CONDITION_SCHEMA: LazyLock<JsonObject> = LazyLock::ne
     schema.insert("if".into(), json!({"required":["condition"]}));
     schema.insert("then".into(), json!({
         "required":["query"],
-        "if":{"properties":{"condition":{"enum":["uia_enabled", "uia_disabled", "uia_toggle_state"]}}},
+        "if":{"properties":{"condition":{"enum":["uia_present", "uia_absent", "uia_enabled", "uia_disabled", "uia_toggle_state"]}}},
         "then":{
             "properties":{"query":control},
             "if":{"properties":{"condition":{"const":"uia_toggle_state"}}},
@@ -382,7 +382,7 @@ pub(crate) static EXPECTED_CONDITION_SCHEMA: LazyLock<JsonObject> = LazyLock::ne
         }
     }));
     schema.insert("else".into(), json!({"const":{}}));
-    schema.insert("description".into(), json!("After the action and optional preview, before any screenshot, poll for window presence/absence (nonempty window query) or a UIA state (query.windowHandleHash and at least one control selector, e.g. automationId). Only uia_toggle_state requires and accepts expectedToggleState. No session, wake or capture during this wait. Costs one step. Empty object skips the wait. conditionVerified describes an observation, not causation. Replay returns the historical result without checking again."));
+    schema.insert("description".into(), json!("After the action and optional preview, before any screenshot, poll for window presence/absence (nonempty window query) or UIA control presence, absence or state (query.windowHandleHash and at least one control selector, e.g. automationId). uia_absent requires a completed search with no matching control; losing the window does not count. Only uia_toggle_state requires and accepts expectedToggleState. No session, wake or capture during this wait. Costs one step. Empty object skips the wait. conditionVerified describes an observation, not causation. Replay returns the historical result without checking again."));
     schema
 });
 

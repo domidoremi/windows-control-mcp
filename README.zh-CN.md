@@ -255,7 +255,9 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 }
 ```
 
-要等待控件禁用，使用 `uia_disabled`；要等待开关状态，使用 `uia_toggle_state`，并指定 `expectedToggleState` 为 `on`、`off` 或 `indeterminate`。三种条件都要求 `query.windowHandleHash` 和控件选择器。检查只做轮询，不使用会话、不派发输入、不截图、不唤醒窗口。找不到控件不算禁用。
+使用 `uia_present` 等待匹配的控件出现，或用 `uia_absent` 等待完整搜索确认无匹配项。例如，可用进度条的 `automationId` 配合 `uia_absent` 等待进度条消失。窗口丢失或控件树读取失败不能证明控件已消失。
+
+要等待控件禁用，使用 `uia_disabled`；要等待开关状态，使用 `uia_toggle_state`，并指定 `expectedToggleState` 为 `on`、`off` 或 `indeterminate`。五种 UIA 条件都要求 `query.windowHandleHash` 和控件选择器。检查只做轮询，不使用会话、不派发输入、不截图、不唤醒窗口。找不到控件不算禁用。
 
 等待占用四步预算中的一步，在动作和可选预览之后、可选截图之前执行。超时会跳过截图。分别检查 `evidence.conditionResult` 和 `actionResult`。`conditionVerified: true` 只确认观察时的状态，不能证明该状态由本次动作引起。重放返回历史结果。如果动作可能已派发，仅使用相同的条件参数重试 `observe.waitFor`。
 
