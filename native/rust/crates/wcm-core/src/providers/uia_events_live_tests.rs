@@ -1244,6 +1244,8 @@ fn check_workflow_wait_binding(hash: &str, fixture: &Fixture) {
     direct["replayOnly"] = json!(true);
     let historical = runtime.run_tool("workflow.run", &direct);
     let after_replay = reads();
+    // The session workflow below resolves the same control and may replace this cache entry.
+    let cached = runtime.run_tool("target.preview", &json!({"targetId":waited["data"]["targetIds"]["1"]}));
 
     // This workflow never receives the fixture's hash. Check it on the registered subscription.
     let pid = std::process::id();
@@ -1286,7 +1288,7 @@ fn check_workflow_wait_binding(hash: &str, fixture: &Fixture) {
     assert_eq!(historical["data"]["targetIds"], json!({"1":direct_id}));
     assert_eq!(historical["evidence"]["stepsRun"], 0);
     assert_eq!(after_replay, after_wait);
-    let cached = runtime.run_tool("target.preview", &json!({"targetId":direct_id}));
+    assert_eq!(cached["ok"], true, "{cached:?}");
     assert_eq!(cached["data"]["cacheOnly"], true);
     assert_eq!(cached["data"]["target"]["windowHandleHash"], hash);
 
