@@ -8,7 +8,7 @@ use wcm_core::{AUTOMATION_PROFILE_NAMES, RuntimeEnv, is_trusted_full_auto, resol
 
 use crate::client_entry::{
     MCP_BIN_NAME, SERVER_NAME, absolutize, args_match, command_spec, default_root, inspect_entrypoint,
-    normalize_path_text, resolve_paths,
+    normalize_path_text, resolve_paths, CommandSpec, EntryPaths,
 };
 use crate::install::{
     client_target, config_file_exists, default_claude_config_path, default_codex_config_path,
@@ -72,6 +72,12 @@ fn project_binary(root: &Path, entry: &Map<String, Value>) -> Option<PathBuf> {
 }
 
 pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckResult {
+    check_client_config_with_command(options, command_spec)
+}
+
+fn check_client_config_with_command(
+    options: ClientConfigOptions, resolve_command: impl FnOnce(&EntryPaths) -> CommandSpec,
+) -> ClientConfigCheckResult {
     let base_root = match options.root.as_deref() {
         Some(path) if !path.as_os_str().is_empty() => absolutize(path),
         _ => default_root(),
@@ -151,7 +157,7 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
                 .join("main.rs"),
             binary_mode: false,
         });
-    let spec = command_spec(&entry_paths);
+    let spec = resolve_command(&entry_paths);
     let server_entry = inspect_entrypoint(&entry_paths);
 
     let mut issues = Vec::new();
@@ -168,7 +174,7 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
     if !entry_paths.binary_mode && !spec.command_resolved_from_path {
         issues.push(Issue::new(
             "cargo_command_unresolved",
-            "Cargo command could not be resolved from PATH.",
+            "Cargo command could not be resolved from PATH. Make Cargo available to the client process or configure the standalone server executable, then restart the client.",
             Some(json!({ "fallback": spec.command })),
         ));
     }
@@ -238,10 +244,25 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
     }
 
     let mut has_windows_control_mcp = false;
+    let mut entry_enabled = Some(true);
     let mut automation_profile: Option<String> = None;
     let mut observed_entry: Option<Value> = None;
 
     if let Some(entry) = parsed_entry.as_ref() {
+        if target.config_format == "codex-toml" {
+            entry_enabled = entry.get("enabled").map_or(Some(true), Value::as_bool);
+            let issue = match entry_enabled {
+                Some(false) => Some(("entry_disabled", "Codex has disabled this MCP server. Set enabled = true or remove enabled, then restart Codex or start a new Codex session.")),
+                None => Some(("entry_invalid", "Codex MCP server enabled must be a boolean. Set enabled = true or false, or remove it to use the default true.")),
+                Some(true) => None,
+            };
+            if let Some((code, message)) = issue {
+                issues.push(Issue::new(code, message, Some(json!({
+                    "path": "mcp_servers.windows-control-mcp.enabled",
+                    "actual": entry.get("enabled"),
+                }))));
+            }
+        }
         let command = entry
             .get("command")
             .and_then(Value::as_str)
@@ -263,12 +284,16 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
             .is_some_and(|args| args_match(args, &spec.args));
         has_windows_control_mcp = command_matches && args_matched;
 
-        observed_entry = Some(json!({
+        let mut observed = json!({
             "command": command,
             "args": entry_args,
             "automationProfile": effective_profile,
             "trustedFullAuto": is_trusted_full_auto(&profile_env),
-        }));
+        });
+        if target.config_format == "codex-toml" {
+            observed["enabled"] = entry.get("enabled").cloned().unwrap_or(json!(true));
+        }
+        observed_entry = Some(observed);
 
         if !command_matches {
             issues.push(Issue::new(
@@ -321,7 +346,7 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
     let has_invalid_entry = issues.iter().any(|issue| {
         matches!(
             issue.code.as_str(),
-            "command_mismatch" | "server_path_mismatch" | "profile_invalid" | "profile_mismatch"
+            "command_mismatch" | "server_path_mismatch" | "profile_invalid" | "profile_mismatch" | "entry_invalid"
         )
     });
 
@@ -333,10 +358,14 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
         "missing-entry"
     } else if has_invalid_entry {
         "entry-invalid"
+    } else if entry_enabled == Some(false) {
+        "entry-disabled"
     } else if missing_manifest || !server_entry.exists {
         "server-missing"
     } else if issues.iter().any(|i| i.code == "server_entry_invalid") {
         "server-entry-invalid"
+    } else if issues.iter().any(|i| i.code == "cargo_command_unresolved") {
+        "runtime-unavailable"
     } else {
         "configured"
     };
@@ -347,11 +376,28 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
         "entry-invalid" => Some(("reinstall-client-config", "entry-invalid")),
         _ => None,
     };
-    if !missing_manifest && let (Some(profile), Some((action, reason))) = (expected_profile, repair) {
+    if entry_enabled != Some(true) {
+        next_actions.push(NextAction {
+            action: if entry_enabled == Some(false) { "enable-client-config" } else { "fix-client-enabled" }.to_owned(),
+            command: format!(
+                "Edit {}: set enabled = true or remove enabled in [mcp_servers.windows-control-mcp], then restart Codex or start a new Codex session.",
+                config_path.display()
+            ),
+            reason: if entry_enabled == Some(false) { "entry_disabled" } else { "entry_invalid" }.to_owned(),
+        });
+    } else if !missing_manifest && let (Some(profile), Some((action, reason))) = (expected_profile, repair) {
         next_actions.push(NextAction {
             action: action.to_owned(),
             command: install_hint(profile),
             reason: reason.to_owned(),
+        });
+    }
+
+    if config_status == "runtime-unavailable" {
+        next_actions.push(NextAction {
+            action: "resolve-cargo-runtime".to_owned(),
+            command: "Get-Command cargo -ErrorAction Stop".to_owned(),
+            reason: "cargo_command_unresolved".to_owned(),
         });
     }
 
@@ -381,6 +427,63 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
         next_actions,
         expected_entry,
         observed_entry,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_config_reports_unavailable_cargo_without_changing_path_or_launching_programs() -> Result<(), String> {
+        let root = std::env::temp_dir().join(format!("wcm-dev-cargo-status-{}", wcm_core::trace_id()));
+        let rust = root.join("native/rust");
+        let source = rust.join("crates/wcm-mcp/src");
+        fs::create_dir_all(&source).map_err(|e| e.to_string())?;
+        fs::write(rust.join("Cargo.toml"), "[workspace]\n").map_err(|e| e.to_string())?;
+        fs::write(source.join("main.rs"), "fn main() { serve(); }").map_err(|e| e.to_string())?;
+        let binary = root.join("server.exe");
+        fs::write(&binary, b"fixture").map_err(|e| e.to_string())?;
+        let config = root.join("client.json");
+        let cargo_args = |paths: &EntryPaths| vec![
+            "run".to_owned(), "--quiet".to_owned(), "--manifest-path".to_owned(),
+            paths.manifest_path.to_string_lossy().into_owned(), "--bin".to_owned(), MCP_BIN_NAME.to_owned(),
+        ];
+        for (available, binary_mode, command_valid, expected_status) in [
+            (false, false, true, "runtime-unavailable"),
+            (true, false, true, "configured"),
+            (false, true, true, "configured"),
+            (false, false, false, "entry-invalid"),
+        ] {
+            let paths = resolve_paths(Some(&root), binary_mode.then_some(binary.as_path()))?;
+            let args = if binary_mode { Vec::new() } else { cargo_args(&paths) };
+            let command = if !command_valid { "other".to_owned() } else if binary_mode {
+                binary.to_string_lossy().into_owned()
+            } else { "cargo".to_owned() };
+            fs::write(&config, json!({"mcpServers":{SERVER_NAME:{"command":command, "args":args}}}).to_string())
+                .map_err(|e| e.to_string())?;
+            let result = check_client_config_with_command(ClientConfigOptions {
+                root: Some(root.clone()), config_path: Some(config.clone()),
+                entrypoint_path: binary_mode.then_some(binary.clone()), strict: true, ..Default::default()
+            }, |paths| CommandSpec {
+                runtime: "native-rust".to_owned(),
+                command: if paths.binary_mode { paths.entrypoint_path.to_string_lossy().into_owned() } else { "cargo".to_owned() },
+                args: if paths.binary_mode { Vec::new() } else { cargo_args(paths) },
+                command_resolved_from_path: available || paths.binary_mode,
+            });
+            assert_eq!(result.config_status, expected_status, "{:?}", result.issues);
+            assert_eq!(result.ok, expected_status == "configured");
+            assert_eq!(result.has_windows_control_mcp, command_valid);
+            if expected_status == "runtime-unavailable" {
+                assert_eq!(result.next_actions.len(), 1);
+                assert_eq!(result.next_actions[0].action, "resolve-cargo-runtime");
+                assert_eq!(result.next_actions[0].reason, "cargo_command_unresolved");
+                assert_eq!(result.next_actions[0].command, "Get-Command cargo -ErrorAction Stop");
+            } else {
+                assert!(!result.next_actions.iter().any(|action| action.action == "resolve-cargo-runtime"));
+            }
+        }
+        fs::remove_dir_all(root).map_err(|e| e.to_string())
     }
 }
 

@@ -869,6 +869,48 @@ mod tests {
     }
 
     #[test]
+    fn client_config_reports_codex_enabled_state_without_rewriting_settings() -> Result<(), String> {
+        let temp = make_temp_dir("codex-enabled")?;
+        let binary = temp.join("server.exe");
+        fs::write(&binary, b"fixture").map_err(|e| e.to_string())?;
+        let config = temp.join("config.toml");
+        for (setting, status, enabled, action) in [
+            ("", "configured", json!(true), None),
+            ("enabled = true\n", "configured", json!(true), None),
+            ("enabled = false\n", "entry-disabled", json!(false), Some("enable-client-config")),
+            ("enabled = 'false'\n", "entry-invalid", json!("false"), Some("fix-client-enabled")),
+            ("enabled = 1\n", "entry-invalid", json!(1), Some("fix-client-enabled")),
+            ("enabled = []\n", "entry-invalid", json!([]), Some("fix-client-enabled")),
+        ] {
+            let body = format!("[mcp_servers.windows-control-mcp]\ncommand = '{}'\n{setting}", binary.display());
+            fs::write(&config, &body).map_err(|e| e.to_string())?;
+            let checked = check_client_config(ClientConfigOptions {
+                root: Some(temp.clone()), config_path: Some(config.clone()),
+                entrypoint_path: Some(binary.clone()), strict: true, ..Default::default()
+            });
+            assert_eq!(checked.config_status, status, "{:?}", checked.issues);
+            assert_eq!(checked.ok, status == "configured");
+            assert!(checked.has_windows_control_mcp); // command and args still match
+            assert_eq!(checked.observed_entry.unwrap()["enabled"], enabled);
+            match action {
+                Some(action) => {
+                    assert_eq!(checked.next_actions.len(), 1);
+                    assert_eq!(checked.next_actions[0].action, action);
+                    assert!(checked.next_actions[0].command.contains("enabled = true"));
+                    assert!(!checked.next_actions[0].command.contains("install-client"));
+                }
+                None => assert!(checked.next_actions.is_empty()),
+            }
+            assert_eq!(fs::read_to_string(&config).map_err(|e| e.to_string())?, body);
+        }
+        // Do not assign Codex's enabled semantics to other clients' JSON entries.
+        let json_entry = check_binary_entry(json!({"enabled": false}))?;
+        assert!(json_entry.ok);
+        assert!(json_entry.observed_entry.unwrap().get("enabled").is_none());
+        fs::remove_dir_all(temp).map_err(|e| e.to_string())
+    }
+
+    #[test]
     fn client_config_check_parses_codex_toml_readonly() -> Result<(), String> {
         let temp = make_temp_dir("codex-toml")?;
         seed_rust_repo(&temp)?;

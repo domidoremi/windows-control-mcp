@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.50.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.50.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -67,6 +67,8 @@ For a read-only check, replace `<client-config-path>` with the path to your clie
 ~~~
 
 The check recognizes `windows-control-mcp-native.exe` in this project’s `native/rust/target/debug` or `native/rust/target/release` directory. For a custom location, append `--entrypoint-path '<path-to-exe>'` with the full path to the server executable. `--strict` returns exit code 1 if the check finds issues.
+
+`hasWindowsControlMcp=true` means only that command and arguments match, not that the server can start. In Codex TOML, `enabled=false` returns `configStatus="entry-disabled"`; a non-boolean returns `entry-invalid`. The check suggests editing the field and restarting the client; it never changes the config or enables the server. A valid Cargo entry with no resolvable Cargo returns `runtime-unavailable`: make Cargo visible to the client process through PATH or configure a standalone EXE, then restart the client. Invalid, disabled or missing-entrypoint states take precedence.
 
 To compare the effective profile, add `--expected-profile input-auto`. Names are case-insensitive and `full-auto` means `dev-auto`. Without this option the check does not require a particular profile. If you see `expected_profile_invalid`, correct the option before changing the client configuration.
 

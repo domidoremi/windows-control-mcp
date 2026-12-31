@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.50.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.50.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -67,6 +67,8 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 ~~~
 
 检查工具会自动识别本项目 `native/rust/target/debug` 或 `native/rust/target/release` 目录中的 `windows-control-mcp-native.exe`。若使用自定义目录，请追加 `--entrypoint-path '<path-to-exe>'`，填入服务端可执行文件的完整路径。指定 `--strict` 后，检查发现问题时返回退出码 1。
+
+`hasWindowsControlMcp=true` 只表示命令和参数匹配，不代表服务可启动。Codex TOML 中 `enabled=false` 返回 `configStatus="entry-disabled"`，非布尔值返回 `entry-invalid`；检查只给出编辑该字段及重启客户端的提示，不会更改配置或启用服务。有效 Cargo 配置缺少可解析的 Cargo 时返回 `runtime-unavailable`；须让客户端进程的 PATH 能找到 Cargo，或配置独立 EXE，然后重启客户端。配置错误、停用或入口缺失的状态优先。
 
 要核对实际生效的自动化模式，请追加 `--expected-profile input-auto`。名称不区分大小写，`full-auto` 等同于 `dev-auto`。省略该选项时不要求匹配指定模式。若收到 `expected_profile_invalid`，请先更正检查参数，无需因此重装客户端配置。
 
