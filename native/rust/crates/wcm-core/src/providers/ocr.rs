@@ -230,7 +230,7 @@ mod imp {
         rgba_to_bgra,
     };
     use crate::providers::ProviderError;
-    use crate::providers::screenshot::{CaptureOptions, VisualCapture};
+    use crate::providers::screenshot::{CaptureOptions, CaptureRegion, VisualCapture};
     use crate::providers::window::SessionObservation;
     use crate::providers::winrt::{
         NativeCleanupLog, NativeCleanupReport, WinRtApartmentGuard, WinRtCloseGuard, pin_system_module,
@@ -430,6 +430,14 @@ mod imp {
             width: right.saturating_sub(left).max(1),
             height: bottom.saturating_sub(top).max(1),
         }
+    }
+
+    fn project_match_bounds(
+        local: OcrRect, region: Option<CaptureRegion>, frame_left: i32, frame_top: i32,
+    ) -> (OcrRect, OcrRect) {
+        // The crop has already checked both offsets against the captured frame.
+        let frame = region.map_or(local, |r| local.offset(r.left as i32, r.top as i32));
+        (frame, frame.offset(frame_left, frame_top))
     }
 
     fn recognize_bitmap(
@@ -684,16 +692,31 @@ mod imp {
             })?,
         };
 
-        let frame = target.capture(window_hash, capture_options)?;
-        let (ocr, cleanup) = recognize_rgba_buffer_with_cleanup(&frame.rgba, frame.width, frame.height, language)
-            .map_err(|mut err| {
-                let mut capture_evidence = JsonObject::new();
-                frame.attach_capture_evidence(&mut capture_evidence);
-                for (key, value) in capture_evidence {
-                    err.payload.entry(key).or_insert(value);
-                }
-                err
-            })?;
+        let region = query.get("region").map(|value| CaptureRegion::parse(value, "$.query.region"))
+            .transpose().map_err(|path| ocr_validation_error(
+                &path, "ocr_region_invalid", "OCR query.region requires nonnegative integer offsets and positive integer dimensions.",
+            ))?;
+        let mut frame = target.capture(window_hash, capture_options)?;
+        // Record full capture dimensions and byte count before compacting the owned pixels.
+        let mut capture = JsonObject::new();
+        frame.attach_capture_evidence(&mut capture);
+        if let Some(region) = region {
+            capture.insert("ocrRegion".into(), json!(region));
+        }
+        let with_capture = |mut err: ProviderError| {
+            for (key, value) in &capture {
+                err.payload.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+            err
+        };
+        let (width, height) = if let Some(region) = region {
+            region.crop_for_recognition(frame.width, frame.height, &mut frame.rgba).map_err(with_capture)?;
+            (region.width, region.height)
+        } else {
+            (frame.width, frame.height)
+        };
+        let (ocr, cleanup) = recognize_rgba_buffer_with_cleanup(&frame.rgba, width, height, language)
+            .map_err(with_capture)?;
         let matches = find_ocr_matches(&ocr, text, mode, case_sensitive);
         let Some(chosen) = matches.get(occurrence) else {
             let mut payload = JsonObject::new();
@@ -705,7 +728,7 @@ mod imp {
             payload.insert("ok".to_string(), json!(false));
             payload.insert("code".to_string(), json!("target_not_found"));
             payload.insert("route".to_string(), json!("winrt-ocr"));
-            frame.attach_capture_evidence(&mut payload);
+            payload.extend(capture);
             attach_ocr_recognition_evidence(&mut payload, &cleanup);
             payload.insert("observationCompleted".to_string(), json!(true));
             payload.insert("observationStatus".to_string(), json!("not_found"));
@@ -720,7 +743,7 @@ mod imp {
             return Err(ProviderError::new("target_not_found", message, payload));
         };
 
-        let screen_rect = chosen.rect.offset(frame.left, frame.top);
+        let (frame_rect, screen_rect) = project_match_bounds(chosen.rect, region, frame.left, frame.top);
         let target_id = format!("ocr:{}", trace_id());
         let mut target = JsonObject::new();
         target.insert("targetId".to_string(), json!(target_id));
@@ -733,19 +756,19 @@ mod imp {
         target.insert("matchCount".to_string(), json!(matches.len()));
         target.insert("score".to_string(), json!(chosen.score));
         target.insert("language".to_string(), json!(ocr.language));
-        frame.attach_capture_evidence(&mut target);
+        target.extend(capture.clone());
         attach_ocr_recognition_evidence(&mut target, &cleanup);
         target.insert("bounds".to_string(), Value::Object(screen_rect.to_bounds_object()));
         target.insert(
             "frameBounds".to_string(),
-            Value::Object(chosen.rect.to_bounds_object()),
+            Value::Object(frame_rect.to_bounds_object()),
         );
 
         let mut out = JsonObject::new();
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
         out.insert("route".to_string(), json!("winrt-ocr"));
-        frame.attach_capture_evidence(&mut out);
+        out.extend(capture);
         attach_ocr_recognition_evidence(&mut out, &cleanup);
         out.insert("observationCompleted".to_string(), json!(true));
         out.insert("observationStatus".to_string(), json!("found"));
@@ -792,6 +815,16 @@ mod imp {
             assert_eq!(screen["top"], 220);
             assert_eq!(screen["width"], 4);
             assert_eq!(screen["height"], 4);
+        }
+
+        #[test]
+        fn ocr_region_projects_matches_into_full_frame_and_negative_screen_coordinates() {
+            let local = OcrRect { left: 15, top: 10, width: 90, height: 25 };
+            let region = CaptureRegion { left: 35, top: 120, width: 290, height: 74 };
+            let (frame, screen) = project_match_bounds(local, Some(region), -438, -318);
+            assert_eq!(frame, OcrRect { left: 50, top: 130, ..local });
+            assert_eq!(screen, OcrRect { left: -388, top: -188, ..local });
+            assert_eq!(project_match_bounds(frame, None, -438, -318), (frame, screen));
         }
 
         fn acknowledge_close(_: &()) -> windows::core::Result<()> {
@@ -1004,6 +1037,12 @@ mod imp {
         #[test]
         fn ocr_query_rejects_invalid_selectors_and_options_before_capture_or_wake() {
             for (query, expected_path, expected_reason) in [
+                (
+                    json!({"windowHandleHash":"fixture", "text":"Save", "minimizedStrategy":"background_wake",
+                        "region":{"left":0, "top":0, "width":2.5, "height":1}}),
+                    "$.query.region.width",
+                    "ocr_region_invalid",
+                ),
                 (
                     json!({ "windowHandleHash": 123, "text": "Save" }),
                     "$.query.windowHandleHash",
@@ -1317,7 +1356,8 @@ mod tests {
                 let sized = unsafe { GetClientRect(hwnd, &mut rc) }.is_ok();
                 let brush = HBRUSH(unsafe { GetStockObject(WHITE_BRUSH) }.0);
                 let filled = unsafe { FillRect(hdc, &rc, brush) } != 0;
-                let font_name: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+                // Keep the two Ls separated across full and cropped recognizer inputs.
+                let font_name: Vec<u16> = "Consolas\0".encode_utf16().collect();
                 let font = unsafe {
                     CreateFontW(
                         48,
@@ -1470,6 +1510,27 @@ mod tests {
         let bounds = found["target"]["bounds"].as_object().unwrap();
         assert!(bounds["width"].as_i64().unwrap_or(0) > 10);
         assert!(bounds["height"].as_i64().unwrap_or(0) > 10);
+
+        // Recognize the same centered label without the window edges. The OCR box
+        // may move a few pixels, but it must still use the original coordinate spaces.
+        let size = &found["captureFrameDimensions"];
+        q.insert("region".into(), serde_json::json!({
+            "left": 32, "top": 28,
+            "width": size["width"].as_u64().unwrap() - 64,
+            "height": size["height"].as_u64().unwrap() - 40,
+        }));
+        let cropped = ocr_find_in_window(&q).unwrap();
+        assert_eq!(cropped["ocrRegion"], q["region"]);
+        assert_eq!(cropped["target"]["ocrRegion"], q["region"]);
+        assert_eq!(cropped["captureFrameDimensions"], *size);
+        assert_eq!(cropped["captureFrameByteCount"], found["captureFrameByteCount"]);
+        for space in ["frameBounds", "bounds"] {
+            for axis in ["left", "top"] {
+                let full = found["target"][space][axis].as_i64().unwrap();
+                let part = cropped["target"][space][axis].as_i64().unwrap();
+                assert!(full.abs_diff(part) < 12, "{space}.{axis}: {full} vs {part}");
+            }
+        }
 
         resources.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         resources.worker.take().unwrap().join().unwrap();

@@ -389,7 +389,11 @@ impl Runtime {
                         tool,
                         started_at,
                         &err,
-                        "Inspect windowHandleHash, query.text and query.minimizedStrategy; explicit background_wake permits restoration but does not preserve minimized state.",
+                        if err.payload.contains_key("ocrRegion") || err.payload.get("degradedReason").and_then(Value::as_str) == Some("ocr_region_invalid") {
+                            "Check query.region against the captured frame, then verify query.text and the OCR language. Do not infer absence from an incomplete read."
+                        } else {
+                            "Inspect windowHandleHash, query.text and query.minimizedStrategy; explicit background_wake permits restoration but does not preserve minimized state."
+                        },
                     ),
                 }
             }
@@ -2881,6 +2885,7 @@ mod tests {
             if kind == "ocr" {
                 payload["matchCount"] = json!(3);
                 payload["occurrence"] = json!(1);
+                payload["ocrRegion"] = json!({"left":2,"top":4,"width":10,"height":20});
                 payload["ocrResultDelivered"] = json!(true);
             } else {
                 payload["imageMatch"] = json!({"completed": true});

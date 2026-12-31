@@ -3655,6 +3655,34 @@ mod tests {
     }
 
     #[test]
+    fn automation_step_ocr_region_validates_and_normalizes_before_resolution() {
+        let runtime = Runtime::new(crate::RuntimeEnv::new());
+        for kind in ["text", "ocr"] {
+            let mut args = json!({"dryRun":true, "resolve":{"kind":kind, "query":{
+                "windowHandleHash":"fixture", "text":"Save", "occurrence":1,
+                "region":{"left":1, "top":2, "width":20, "height":10}
+            }}});
+            let baseline = runtime.run_tool("automation.step", &args);
+            assert_eq!(baseline["ok"], true);
+            args["expectedPlanId"] = baseline["data"]["planId"].clone();
+            for (top, status) in [(2.0, "matched"), (3.0, "changed")] {
+                args["resolve"]["query"]["region"]["top"] = json!(top);
+                let plan = runtime.run_tool("automation.step", &args);
+                assert_eq!(plan["evidence"]["planDiff"]["status"], status);
+            }
+            args["resolve"]["query"]["region"]["top"] = json!(-1);
+            for preview in [true, false] {
+                args["dryRun"] = json!(preview);
+                let result = runtime.run_tool("automation.step", &args);
+                assert_eq!(result["error"]["code"], "validation_failed");
+                assert_eq!(result["evidence"]["inputPath"], "$.resolve.query.region.top");
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert_eq!(result["evidence"]["captureAttempted"], false);
+            }
+        }
+    }
+
+    #[test]
     fn automation_step_visual_plan_matches_equal_numbers_only() {
         let runtime = Runtime::new(crate::RuntimeEnv::new());
         for (kind, field, different) in [

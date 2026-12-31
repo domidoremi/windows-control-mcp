@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.28.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.29.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -78,6 +78,10 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 捕获仍按整帧计算预算，保存和内联输出的 PNG 仅含裁剪区域。`captureRegion` 记录相对偏移和尺寸，结果中的 `left` 和 `top` 是裁剪区域左上角的屏幕坐标。`pngDimensions` 表示输出尺寸，`captureFrameDimensions` 表示整帧尺寸。裁剪后全黑的图像会标记为不可靠。裁剪不能保证排除敏感信息。
 
 在 `automation.step` 中，设置 `verify.screenshot=true` 后可用 `verify.region` 指定同样的矩形（仅限非 DOM 目标）。`point` 和 `window-region` 需要提供 `resolve.windowHandleHash` 或已绑定窗口的 `resolve.sessionId`。裁剪以动作后实际捕获的原生窗口帧左上角为原点，单位为物理像素。截图失败不会撤销动作。请先检查动作结果，只重试截图。已保存的裁剪区域见 `savedScreenshot.captureRegion`，工作流中见 `savedScreenshots[index].captureRegion`。
+
+要限定 OCR 识别范围，可在 `target.resolve` 或 `automation.step.resolve`（`kind` 为 `ocr` 或 `text`）中设置 `query.region`。`observe.waitFor` 的 `text_present` 和 `text_absent` 条件也支持该字段。`target.resolve` 示例：`{"kind":"ocr","query":{"windowHandleHash":"<windowHandleHash>","text":"Save","region":{"left":20,"top":40,"width":320,"height":180}},"evidenceLevel":"standard"}`。
+
+以实际捕获的窗口帧左上角为原点，单位为物理像素。偏移量必须是非负整数，宽高必须是正整数。先按整帧预算捕获，再裁剪并仅识别选区。越界的矩形会被拒绝，全黑的选区不可用，两者都不能证明文字不存在。`occurrence` 在选区内从 0 开始编号，`matchCount` 只统计选区内的匹配项。`frameBounds` 仍相对整帧，`bounds` 为屏幕坐标。使用 `standard` 级别的证据可查看选区 `ocrRegion`。
 
 | 任务 | 路径与默认行为 |
 | --- | --- |

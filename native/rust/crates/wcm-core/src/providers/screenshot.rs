@@ -40,6 +40,21 @@ pub(crate) struct CaptureRegion {
     pub height: u32,
 }
 
+impl CaptureRegion {
+    pub(crate) fn parse(value: &serde_json::Value, path: &str) -> Result<Self, String> {
+        if let Some(issue) = crate::schema_validation::validate_against_schema(
+            value, &crate::catalog::CAPTURE_REGION_SCHEMA, path,
+        ) {
+            return Err(issue.path);
+        }
+        // JSON Schema also accepts integral floating-point values such as 1.0.
+        let pixel = |name: &str| value[name].as_f64().unwrap() as u32;
+        Ok(Self {
+            left: pixel("left"), top: pixel("top"), width: pixel("width"), height: pixel("height"),
+        })
+    }
+}
+
 #[cfg(windows)]
 impl CaptureOptions {
     pub(crate) fn for_visual_query(
@@ -86,7 +101,7 @@ pub(crate) fn copy_capture_evidence(
     for key in [
         "backgroundSafe", "foregroundPreserved", "cursorPreserved", "sessionObservationReason",
         "ocrCleanup", "ocrRecognitionAttempted", "ocrRecognitionCompleted", "ocrResultDelivered",
-        "ocrMaxImageDimension", "ocrImageDimensions", "occurrence", "matchCount",
+        "ocrMaxImageDimension", "ocrImageDimensions", "ocrRegion", "occurrence", "matchCount",
         "windowMinimizedBefore", "windowMinimizedAfter",
         "windowStateChanged", "minimizedStrategy", "observationCompleted", "observationStatus",
         "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
@@ -1220,6 +1235,24 @@ mod imp {
     }
 
     impl CaptureRegion {
+        pub(crate) fn crop_for_recognition(
+            self, width: u32, height: u32, rgba: &mut Vec<u8>,
+        ) -> Result<(), ProviderError> {
+            let frame = NormalizedBounds { left: 0, top: 0, width, height, negative_origin: false, empty: false };
+            self.crop(frame, rgba).map_err(|mut err| {
+                if err.code == "validation_failed" {
+                    err.payload.insert("inputPath".into(), json!("$.query.region"));
+                }
+                err
+            })?;
+            if is_black_frame(rgba, self.width, self.height) {
+                let mut err = ProviderError::unavailable("Selected recognition region is entirely black.");
+                err.payload.insert("degradedReason".into(), json!("recognition_region_black"));
+                return Err(err);
+            }
+            Ok(())
+        }
+
         fn crop(self, frame: NormalizedBounds, rgba: &mut Vec<u8>) -> Result<NormalizedBounds, ProviderError> {
             let outside = || {
                 let mut payload = JsonObject::new();
@@ -2220,6 +2253,28 @@ mod imp {
                 assert_eq!(progress["pngPlaceholder"], json!(false));
                 assert_eq!(progress["pngDimensions"], progress["captureFrameDimensions"]);
             }
+        }
+
+        #[test]
+        fn ocr_region_compacts_only_selected_rows_and_rejects_unusable_crops() {
+            let region = CaptureRegion { left: 1, top: 1, width: 2, height: 2 };
+            let pixels = || (0..9u8).flat_map(|n| [n, 0, 0, 255]).collect::<Vec<_>>();
+            let mut rgba = pixels();
+            region.crop_for_recognition(3, 3, &mut rgba).unwrap();
+            assert_eq!(rgba, [4,0,0,255, 5,0,0,255, 7,0,0,255, 8,0,0,255]);
+            for left in [2, u32::MAX] {
+                let mut rgba = pixels();
+                let outside = CaptureRegion { left, ..region };
+                let err = outside.crop_for_recognition(3, 3, &mut rgba).unwrap_err();
+                assert_eq!(err.code, "validation_failed");
+                assert_eq!(err.payload["inputPath"], "$.query.region");
+                assert_eq!(rgba, pixels());
+            }
+            let mut dark = vec![0; 36];
+            dark[0] = 255; // Light outside the requested area cannot make it usable.
+            let err = region.crop_for_recognition(3, 3, &mut dark).unwrap_err();
+            assert_eq!(err.code, "provider_unavailable");
+            assert_eq!(err.payload["degradedReason"], "recognition_region_black");
         }
 
         #[test]

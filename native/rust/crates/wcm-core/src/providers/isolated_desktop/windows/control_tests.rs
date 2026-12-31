@@ -198,13 +198,8 @@ fn owned_desktop_native_capture_and_semantic_probe() {
                 ));
             }
             let first = crate::providers::screenshot::capture_window_rgba(&hash)?;
-            let query = json!({
-                "windowHandleHash": hash, "controlType": "Button", "name": "Commit marker"
-            });
-            let found = crate::providers::uia::uia_find(query.as_object().unwrap(), 1_000)?;
-            let button = found["target"].as_object().ok_or_else(|| {
-                ProviderError::unavailable("Controlled UIA query did not return a target.")
-            })?;
+            // Exercise discovery on a cold UIA root. The first ElementFromHandle on a new
+            // desktop can take over a second; keep the tighter budgets for subsequent lookups.
             let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
             let listed = runtime.run_tool("target.list", &json!({
                 "windowHandleHash":hash, "controlType":"Button", "timeoutMs":3_000,
@@ -216,6 +211,13 @@ fn owned_desktop_native_capture_and_semantic_probe() {
             let discovered = listed["data"]["controls"].as_array().and_then(|items| {
                 items.iter().find(|item| item["name"] == "Commit marker")
             }).ok_or_else(|| ProviderError::unavailable("Button missing from discovery."))?;
+            let query = json!({
+                "windowHandleHash": hash, "controlType": "Button", "name": discovered["name"]
+            });
+            let found = crate::providers::uia::uia_find(query.as_object().unwrap(), 1_000)?;
+            let button = found["target"].as_object().ok_or_else(|| {
+                ProviderError::unavailable("Controlled UIA query did not return a target.")
+            })?;
             let exact = runtime.run_tool("target.resolve", &json!({
                 "kind":"uia", "windowHandleHash":hash, "timeoutMs":1_000,
                 "query":{"controlType":"Button", "nameExact":"Commit marker"},

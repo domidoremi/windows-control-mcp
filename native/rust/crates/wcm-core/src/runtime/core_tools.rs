@@ -2625,7 +2625,7 @@ fn retain_visual_wait_observation(
             for key in [
                 "route", "captureRoute", "captureReliable", "wgcFrameTiming", "wgcCleanup",
                 "printWindowSourceDimensions", "printWindowResampled", "observationStatus",
-                "matchCount", "occurrence", "score", "minScore", "foregroundPreserved", "cursorPreserved",
+                "matchCount", "occurrence", "ocrRegion", "score", "minScore", "foregroundPreserved", "cursorPreserved",
             ] {
                 if let Some(value) = previous.get(key) {
                     summary.insert(key.into(), value.clone());
@@ -7223,12 +7223,13 @@ mod tests {
         let result = runtime.wait_for_matched(
             &tool, now_ms(), "text_absent", 1, Instant::now(),
             json!({"observationCompleted": true, "observationStatus": "not_found",
-                "occurrence": 1, "matchCount": 1})
+                "occurrence": 1, "matchCount": 1, "ocrRegion":{"left":5,"top":6,"width":30,"height":20}})
                 .as_object().unwrap().clone(),
         );
         for view in [&result["data"], &result["evidence"]] {
             assert_eq!(view["occurrence"], 1);
             assert_eq!(view["matchCount"], 1);
+            assert_eq!(view["ocrRegion"]["left"], 5);
         }
         assert_eq!(result["data"]["conditionVerified"], json!(true));
         assert_eq!(result["data"]["verified"], json!(false));
@@ -7726,6 +7727,7 @@ mod tests {
                 "wgcCleanup":{"apiAcknowledged":true,"resourceReleaseVerified":false},
                 "printWindowSourceDimensions":{"width":360,"height":220}, "printWindowResampled":true,
                 "foregroundPreserved":true, "cursorPreserved":false, "matchCount":1-index,
+                "ocrRegion":{"left":1, "top":2, "width":50, "height":50},
             });
             let mut read = summary.as_object().unwrap().clone();
             read.insert("observationCompleted".into(), json!(true));
