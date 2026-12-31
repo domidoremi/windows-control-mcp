@@ -1201,13 +1201,18 @@ pub fn build_workflow_plan_checked(
     let mut stopped = HashSet::new();
     for (index, step) in steps.iter().enumerate() {
         if let Some(source) = step.window_from_step {
-            let list = &steps[source];
-            if list.tool != "window.list" || !["windowHandleHash", "processName", "processId", "titleContains", "titleExact", "className"]
-                .iter().any(|key| list.arguments.contains_key(*key))
-            {
+            let lookup = &steps[source];
+            let filtered = match lookup.tool.as_str() {
+                "window.list" => ["windowHandleHash", "processName", "processId", "titleContains", "titleExact", "className"]
+                    .iter().any(|key| lookup.arguments.contains_key(*key)),
+                // The wait schema requires a window selector and checks its fields during preflight.
+                "observe.waitFor" => lookup.arguments.get("condition").and_then(Value::as_str) == Some("window_present"),
+                _ => false,
+            };
+            if !filtered {
                 return Err(WorkflowPlanError::new(
                     format!("$.steps[{index}].windowFromStep"),
-                    "Reference an earlier window.list filtered by windowHandleHash, processName, processId, titleContains, titleExact or className.",
+                    "Reference an earlier filtered window.list or observe.waitFor with condition=window_present.",
                 ));
             }
             if step.arguments.contains_key("requestKey") {

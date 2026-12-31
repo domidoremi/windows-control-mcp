@@ -1180,6 +1180,42 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
     });
 }
 
+fn check_workflow_wait_binding(hash: &str) {
+    let dir = std::env::temp_dir().join(format!("wcm-workflow-window-{}", crate::trace_id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut env = RuntimeEnv::new();
+    env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+    env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+    let runtime = Runtime::new(env);
+    // The workflow never receives the fixture's hash. Check it on the registered subscription.
+    let pid = std::process::id();
+    let result = runtime.run_tool("workflow.run", &json!({"steps":[
+        {"tool":"observe.waitFor","arguments":{"condition":"window_present","timeoutMs":3000,
+            "query":{"processId":pid,"className":format!("WcmNativeUiaEvents_{pid}")}}},
+        {"tool":"observe.start","windowFromStep":0,"arguments":{
+            "includeWindowSummary":false,"includeUiaEvents":true,"ttlMs":10000}},
+        {"tool":"observe.stop","sessionFromStep":1,"alwaysRun":true}
+    ]}));
+    if result["ok"] != true && let Some(id) = result["evidence"]["observationSessionIds"]["1"].as_str() {
+        runtime.run_tool("observe.stop", &json!({"sessionId":id}));
+    }
+    let audit = crate::audit::audit_log_path(runtime.env());
+    if audit.exists() {
+        std::fs::remove_file(audit).unwrap();
+    }
+    std::fs::remove_dir(&dir).unwrap();
+    assert_eq!(result["ok"], true, "{result:?}");
+    assert_eq!(result["data"]["stepsRun"], 3);
+    let receipts = &result["evidence"]["stepReceipts"];
+    assert_eq!(receipts["0"]["result"]["evidence"]["windowMatchCount"], 1);
+    assert_eq!(receipts["0"]["windowBindingSatisfied"], true);
+    assert_eq!(receipts["1"]["windowFromStep"], 0);
+    assert_eq!(receipts["1"]["result"]["evidence"]["nativeUiaEvents"]["windowHandleHash"], hash);
+    let stop = &result["data"]["observationStops"]["2"];
+    assert_eq!(stop["releasedBuffers"], true);
+    assert_eq!(stop["nativeHandlerRemovalAcknowledged"], true);
+}
+
 #[test]
 fn native_wait_rechecks_expected_state_preserves_events_and_cancels_with_its_session() {
     let before = SessionSnapshot::capture();
@@ -1205,6 +1241,7 @@ fn native_wait_rechecks_expected_state_preserves_events_and_cancels_with_its_ses
         assert_eq!(absent["data"]["observationCompleted"], true);
         assert!(absent["data"].get("windowHandleHash").is_none());
     }
+    check_workflow_wait_binding(&hash);
     let start = runtime.run_tool(
         "observe.start",
         &json!({

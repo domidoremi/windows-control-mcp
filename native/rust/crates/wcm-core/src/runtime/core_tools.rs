@@ -3279,7 +3279,7 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
     screenshot::copy_capture_evidence(source, destination);
     for key in [
         "route", "requestedIndex", "uiaSearchTiming", "searchComplete", "visitedNodes", "maxDepthReached", "truncated",
-        "truncationReason", "providerReadError", "enumerationScope", "enumerationComplete", "requestedProcessId",
+        "truncationReason", "providerReadError", "enumerationScope", "enumerationComplete", "requestedProcessId", "windowMatchCount",
         "beforeCapture", "afterCapture", "visualChangeObserved", "visualChangeObservedDuringWait",
         "resized", "diff", "frameRegion", "imageMatch",
         "baselineReset", "baselineResetReason", "previousCaptureRoute", "baselineUnchanged", "discardedReason",
@@ -3390,6 +3390,7 @@ fn match_window_list(query: &JsonObject, list: &JsonObject) -> Result<JsonObject
 
     let enumerated = list.get("observationCompleted").and_then(Value::as_bool) == Some(true);
     let mut matched = None;
+    let mut match_count = 0usize;
     let mut unreadable = None;
     for item in windows {
         let Some(obj) = item.as_object() else {
@@ -3439,6 +3440,7 @@ fn match_window_list(query: &JsonObject, list: &JsonObject) -> Result<JsonObject
             unreadable.get_or_insert(field);
         } else {
             matched.get_or_insert(item);
+            match_count += 1;
         }
         // A hit establishes presence, but a later unreadable candidate can still
         // change searchComplete. Stop only when both outcomes are settled.
@@ -3459,6 +3461,10 @@ fn match_window_list(query: &JsonObject, list: &JsonObject) -> Result<JsonObject
         }
     }
     payload.insert("searchComplete".to_string(), json!(complete));
+    // count describes the candidate page, not the number satisfying every selector.
+    if complete {
+        payload.insert("windowMatchCount".into(), json!(match_count));
+    }
     payload.insert("observationCompleted".to_string(), json!(matched.is_some() || complete));
     if let Some(window) = matched {
         payload.insert("window".to_string(), window.clone());
@@ -6982,6 +6988,34 @@ mod tests {
     }
 
     #[test]
+    fn window_wait_counts_only_definite_matches_after_a_complete_search() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        let query = json!({"className":"Report"});
+        let first = json!({"className":"Report", "windowHandleHash":"first"});
+        let other = json!({"className":"Other", "windowHandleHash":"other"});
+        let second = json!({"className":"Report", "windowHandleHash":"second"});
+        let unknown = json!({"className":"", "windowHandleHash":"unknown"});
+        for (windows, truncated, expected) in [
+            (json!([other, first]), false, Some(json!(1))),
+            (json!([first, second]), false, Some(json!(2))),
+            (json!([first, unknown]), false, None),
+            (json!([first]), true, None),
+        ] {
+            let list = json!({"observationCompleted":!truncated, "truncated":truncated,
+                "count":windows.as_array().unwrap().len(), "windows":windows});
+            let payload = match_window_list(query.as_object().unwrap(), list.as_object().unwrap()).unwrap();
+            let wait = runtime.wait_for_matched(&tool, now_ms(), "window_present", 1, Instant::now(), payload);
+            assert_eq!(wait["data"]["window"], first);
+            for part in ["data", "evidence"] {
+                assert_eq!(wait[part]["conditionVerified"], true);
+                assert_eq!(wait[part]["searchComplete"], expected.is_some());
+                assert_eq!(wait[part].get("windowMatchCount"), expected.as_ref());
+            }
+        }
+    }
+
+    #[test]
     fn window_wait_unreadable_process_name_allows_a_later_match_and_independent_exclusions() {
         let query = json!({"className":"Editor", "processName":"editor"});
         let known = json!({"className":"Editor", "processName":"EDITOR"});
@@ -7011,6 +7045,7 @@ mod tests {
             let (absent, evidence) = evaluate_presence_observation("window_absent", sample).unwrap();
             assert!(absent);
             assert_eq!(evidence["searchComplete"], true);
+            assert_eq!(evidence["windowMatchCount"], 0);
             assert_eq!(evidence["observationStatus"], "not_found");
         }
     }

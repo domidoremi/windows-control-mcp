@@ -2630,6 +2630,16 @@ mod tests {
             assert_eq!(plan["data"]["windowBindings"], json!({"1":0}));
             assert_eq!(plan["data"]["sessionBindings"], json!({"2":1, "3":1}));
         }
+        let mut wait = args.clone();
+        wait["steps"][0] = json!({"tool":"observe.waitFor", "arguments":{
+            "condition":"window_absent", "query":{"className":"Dialog"}
+        }});
+        assert_eq!(preview(&wait)["evidence"]["inputPath"], "$.steps[1].windowFromStep");
+        wait["recoveryPatches"] = json!([{"stepIndex":0,"arguments":{"condition":"window_present"}}]);
+        let patched = preview(&wait);
+        assert_eq!(patched["ok"], true, "{patched}");
+        assert_eq!(patched["data"]["windowBindings"], json!({"1":0}));
+        assert_eq!(patched["data"]["sessionBindings"], json!({"2":1, "3":1}));
         let mut blank = args.clone();
         blank["steps"][0]["arguments"] = json!({"processName":" \t "});
         let rejected = preview(&blank);
