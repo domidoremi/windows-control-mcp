@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.31.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.31.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -58,6 +58,14 @@ Claude Desktop and other mcpServers clients use the same executable path in JSON
 ~~~
 
 Restart the client after configuration changes.
+
+For a read-only check, replace `<client-config-path>` with the path to your client’s TOML or JSON file and run this in PowerShell from the repository root:
+
+~~~powershell
+./native/rust/target/debug/windows-control-dev.exe client-config-check --config-path '<client-config-path>' --strict
+~~~
+
+The check recognizes `windows-control-mcp-native.exe` in this project’s `native/rust/target/debug` or `native/rust/target/release` directory. For a custom location, append `--entrypoint-path '<path-to-exe>'` with the full path to the server executable. `--strict` returns exit code 1 if the check finds issues.
 
 ## Capture and observe
 

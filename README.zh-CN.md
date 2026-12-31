@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.31.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.31.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -58,6 +58,14 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 ~~~
 
 修改配置后须重启客户端。
+
+将 `<client-config-path>` 替换为客户端的 TOML 或 JSON 配置文件路径，在仓库根目录用 PowerShell 运行只读检查：
+
+~~~powershell
+./native/rust/target/debug/windows-control-dev.exe client-config-check --config-path '<client-config-path>' --strict
+~~~
+
+检查工具会自动识别本项目 `native/rust/target/debug` 或 `native/rust/target/release` 目录中的 `windows-control-mcp-native.exe`。若使用自定义目录，请追加 `--entrypoint-path '<path-to-exe>'`，填入服务端可执行文件的完整路径。指定 `--strict` 后，检查发现问题时返回退出码 1。
 
 ## 捕获与观察
 

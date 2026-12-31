@@ -1,12 +1,12 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use wcm_core::{AUTOMATION_PROFILE_NAMES, RuntimeEnv, is_trusted_full_auto, resolve_automation_profile};
 
 use crate::client_entry::{
-    SERVER_NAME, absolutize, args_match, command_spec, default_root, inspect_entrypoint,
+    MCP_BIN_NAME, SERVER_NAME, absolutize, args_match, command_spec, default_root, inspect_entrypoint,
     normalize_path_text, resolve_paths,
 };
 use crate::install::{
@@ -58,25 +58,23 @@ fn parse_json_entry(path: &Path, text: &str) -> Result<Option<Map<String, Value>
     }
 }
 
+// Infer only the documented build outputs. Never inspect an arbitrary client command.
+fn project_binary(root: &Path, entry: &Map<String, Value>) -> Option<PathBuf> {
+    let command = normalize_path_text(entry.get("command")?.as_str()?);
+    // Resolve an explicit --root . before comparing with a client's full build path.
+    let target = std::path::absolute(root).ok()?.join("native").join("rust").join("target");
+    let filename = format!("{MCP_BIN_NAME}.exe");
+    ["debug", "release"]
+        .into_iter()
+        .map(|profile| target.join(profile).join(&filename))
+        .find(|path| normalize_path_text(&path.to_string_lossy()) == command)
+}
+
 pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckResult {
     let base_root = match options.root.as_deref() {
         Some(path) if !path.as_os_str().is_empty() => absolutize(path),
         _ => default_root(),
     };
-    let entry_paths = resolve_paths(Some(&base_root), options.entrypoint_path.as_deref())
-        .unwrap_or_else(|_| crate::client_entry::EntryPaths {
-            root: base_root.clone(),
-            manifest_path: base_root.join("native").join("rust").join("Cargo.toml"),
-            entrypoint_path: base_root
-                .join("native")
-                .join("rust")
-                .join("crates")
-                .join("wcm-mcp")
-                .join("src")
-                .join("main.rs"),
-            binary_mode: false,
-        });
-
     let config_path = match options.config_path {
         Some(path) if !path.as_os_str().is_empty() => absolutize(&path),
         _ => {
@@ -89,6 +87,69 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
     };
 
     let target = client_target(&config_path);
+    let mut config_issue = None;
+    let file = config_file_exists(&config_path);
+    let config_exists = matches!(file, Ok(true));
+    let contents = file.and_then(|exists| {
+        if exists {
+            fs::read_to_string(&config_path).map(Some).map_err(|err| err.to_string())
+        } else {
+            Ok(None)
+        }
+    });
+    let (parsed_entry, config_error) = match contents {
+        Err(err) => {
+            config_issue = Some(Issue::new(
+                "config_read_failed",
+                "Client config could not be read.",
+                Some(json!({ "path": config_path.to_string_lossy(), "error": err })),
+            ));
+            (None, Some("read-error"))
+        }
+        Ok(None) => {
+            config_issue = Some(Issue::new(
+                "config_missing",
+                "Client config file is missing.",
+                Some(json!({ "path": config_path.to_string_lossy() })),
+            ));
+            (None, None)
+        }
+        Ok(Some(text)) => {
+            let parsed = if target.config_format == "codex-toml" {
+                parse_codex_toml_entry(&text)
+            } else {
+                parse_json_entry(&config_path, &text)
+            };
+            match parsed {
+                Ok(entry) => (entry, None),
+                Err(err) => {
+                    config_issue = Some(Issue::new(
+                        "config_parse_failed",
+                        "Client config could not be parsed.",
+                        Some(json!({ "path": config_path.to_string_lossy(), "error": err })),
+                    ));
+                    (None, Some("parse-error"))
+                }
+            }
+        }
+    };
+
+    let entrypoint = options.entrypoint_path
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| project_binary(&base_root, parsed_entry.as_ref()?));
+    let entry_paths = resolve_paths(Some(&base_root), entrypoint.as_deref())
+        .unwrap_or_else(|_| crate::client_entry::EntryPaths {
+            root: base_root.clone(),
+            manifest_path: base_root.join("native").join("rust").join("Cargo.toml"),
+            entrypoint_path: base_root
+                .join("native")
+                .join("rust")
+                .join("crates")
+                .join("wcm-mcp")
+                .join("src")
+                .join("main.rs"),
+            binary_mode: false,
+        });
     let spec = command_spec(&entry_paths);
     let server_entry = inspect_entrypoint(&entry_paths);
 
@@ -139,11 +200,7 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
             powershell_literal(&config_path.to_string_lossy()),
             powershell_literal(&expected_profile),
         );
-        if options
-            .entrypoint_path
-            .as_deref()
-            .is_some_and(|path| !path.as_os_str().is_empty())
-        {
+        if entrypoint.is_some() {
             command.push_str(&format!(
                 " --entrypoint-path {}",
                 powershell_literal(&entry_paths.entrypoint_path.to_string_lossy()),
@@ -152,56 +209,14 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
         command
     };
 
-    let file = config_file_exists(&config_path);
-    let config_exists = matches!(file, Ok(true));
-    let contents = file.and_then(|exists| {
-        if exists {
-            fs::read_to_string(&config_path).map(Some).map_err(|err| err.to_string())
-        } else {
-            Ok(None)
-        }
-    });
-    let (parsed_entry, config_error) = match contents {
-        Err(err) => {
-            issues.push(Issue::new(
-                "config_read_failed",
-                "Client config could not be read.",
-                Some(json!({ "path": config_path.to_string_lossy(), "error": err })),
-            ));
-            (None, Some("read-error"))
-        }
-        Ok(None) => {
-            issues.push(Issue::new(
-                "config_missing",
-                "Client config file is missing.",
-                Some(json!({ "path": config_path.to_string_lossy() })),
-            ));
-            next_actions.push(NextAction {
-                action: "install-client-config".to_owned(),
-                command: install_hint.clone(),
-                reason: "config_missing".to_owned(),
-            });
-            (None, None)
-        }
-        Ok(Some(text)) => {
-            let parsed = if target.config_format == "codex-toml" {
-                parse_codex_toml_entry(&text)
-            } else {
-                parse_json_entry(&config_path, &text)
-            };
-            match parsed {
-                Ok(entry) => (entry, None),
-                Err(err) => {
-                    issues.push(Issue::new(
-                        "config_parse_failed",
-                        "Client config could not be parsed.",
-                        Some(json!({ "path": config_path.to_string_lossy(), "error": err })),
-                    ));
-                    (None, Some("parse-error"))
-                }
-            }
-        }
-    };
+    issues.extend(config_issue);
+    if !config_exists && config_error.is_none() {
+        next_actions.push(NextAction {
+            action: "install-client-config".to_owned(),
+            command: install_hint.clone(),
+            reason: "config_missing".to_owned(),
+        });
+    }
 
     if config_exists && config_error.is_none() && parsed_entry.is_none() {
         let missing_path = if target.config_format == "codex-toml" {

@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.31.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.31.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -58,6 +58,14 @@ Claude Desktop などの mcpServers クライアントは JSON で同じ実行�
 ~~~
 
 設定を変更したらクライアントを再起動します。
+
+`<client-config-path>` をクライアントの TOML または JSON 設定ファイルのパスに置き換え、リポジトリのルートから PowerShell で読み取り専用のチェックを実行します。
+
+~~~powershell
+./native/rust/target/debug/windows-control-dev.exe client-config-check --config-path '<client-config-path>' --strict
+~~~
+
+このチェックでは、プロジェクト内の `native/rust/target/debug` または `native/rust/target/release` にある `windows-control-mcp-native.exe` を自動認識します。別の場所にある場合は、`--entrypoint-path '<path-to-exe>'` を追加し、サーバーの実行ファイルのフルパスを指定します。`--strict` を指定すると、問題が見つかった場合に終了コード 1 を返します。
 
 ## 画像取得と観測
 

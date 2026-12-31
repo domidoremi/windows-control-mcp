@@ -525,6 +525,123 @@ mod tests {
     }
 
     #[test]
+    fn client_config_recognizes_project_binaries_in_json_and_toml() -> Result<(), String> {
+        let root = make_temp_dir("project binary")?;
+        seed_rust_repo(&root)?;
+        for profile in ["debug", "release"] {
+            let dir = root.join("native/rust/target").join(profile);
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let exe = dir.join("windows-control-mcp-native.exe");
+            fs::write(&exe, b"fixture").map_err(|e| e.to_string())?;
+            let command = exe.to_string_lossy().replace('\\', "/");
+            let json = json!({"mcpServers":{"windows-control-mcp":{
+                "command":command, "args":[], "env":{"WINDOWS_CONTROL_MCP_PROFILE":"manual"}
+            }}});
+            let toml = format!(
+                "[mcp_servers.windows-control-mcp]\ncommand = {}\nargs = ['--stdio']\n",
+                json!(command),
+            );
+            for (name, text, project) in [
+                ("client.json", json.to_string(), root.clone()),
+                ("config.toml", toml, root.join(".")),
+            ] {
+                let path = root.join(name);
+                fs::write(&path, &text).map_err(|e| e.to_string())?;
+                let checked = check_client_config(ClientConfigOptions {
+                    root: Some(project), config_path: Some(path.clone()),
+                    expected_profile: Some("manual".to_owned()), strict: true, ..Default::default()
+                });
+                assert!(checked.ok && checked.has_windows_control_mcp, "{:?}", checked.issues);
+                assert_eq!(checked.config_status, "configured");
+                assert_eq!(Path::new(&checked.command), exe);
+                assert!(checked.server_entry.valid && checked.args.is_empty());
+                assert!(checked.next_actions.is_empty());
+                assert_eq!(fs::read_to_string(&path).map_err(|e| e.to_string())?, text);
+            }
+        }
+        fs::remove_dir_all(root).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn client_config_checks_the_project_binary_without_trusting_other_paths() -> Result<(), String> {
+        let root = make_temp_dir("binary-source")?;
+        seed_rust_repo(&root)?;
+        let dir = root.join("native").join("rust").join("target").join("debug");
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let exe = dir.join("windows-control-mcp-native.exe");
+        let custom = root.join("windows-control-mcp-native.exe");
+        fs::write(&custom, b"fixture").map_err(|e| e.to_string())?;
+        let path = root.join("client.json");
+        let check = |command: &Path, args: Value, entrypoint_path| -> Result<ClientConfigCheckResult, String> {
+            let json = json!({"mcpServers":{"windows-control-mcp":{"command":command, "args":args}}});
+            fs::write(&path, json.to_string()).map_err(|e| e.to_string())?;
+            Ok(check_client_config(ClientConfigOptions {
+                root: Some(root.clone()), config_path: Some(path.clone()), entrypoint_path,
+                ..Default::default()
+            }))
+        };
+        let missing = check(&exe, json!([]), None)?;
+        fs::write(&exe, b"").map_err(|e| e.to_string())?;
+        let empty = check(&exe, json!([]), None)?;
+        fs::write(&exe, b"fixture").map_err(|e| e.to_string())?;
+        let bad_args = check(&exe, json!(["--version"]), None)?;
+        let unrelated = check(&custom, json!([]), None)?;
+        let conflict = check(&exe, json!([]), Some(custom.clone()))?;
+        let explicit = check(&custom, json!([]), Some(custom.clone()))?;
+        fs::remove_dir_all(&root).map_err(|e| e.to_string())?;
+
+        assert_eq!(missing.config_status, "server-missing");
+        assert_eq!(empty.config_status, "server-entry-invalid");
+        for report in [missing, empty] {
+            assert!(!report.ok && report.has_windows_control_mcp && report.next_actions.is_empty());
+            assert_eq!(Path::new(&report.server_entry.path), exe);
+        }
+        assert_eq!(bad_args.issues[0].code, "server_path_mismatch");
+        let hint = &bad_args.next_actions[0].command;
+        assert!(hint.contains(&format!("--entrypoint-path '{}'", exe.display())), "{hint}");
+        assert_eq!(Path::new(&conflict.command), custom);
+        for report in [unrelated, conflict] {
+            assert!(!report.ok && !report.has_windows_control_mcp);
+            assert!(report.issues.iter().any(|issue| issue.code == "command_mismatch"));
+        }
+        assert!(explicit.ok);
+        Ok(())
+    }
+
+    #[test]
+    fn client_config_accepts_dot_root_for_cargo_and_relative_override() -> Result<(), String> {
+        let root = make_temp_dir("dot-root")?;
+        seed_rust_repo(&root)?;
+        let config = root.join("client.json");
+        let exe = root.join("server.exe");
+        fs::write(&exe, b"fixture").map_err(|e| e.to_string())?;
+        let cargo = json!({
+            "command": "cargo",
+            "args": ["run", "--quiet", "--manifest-path", root.join("native/rust/Cargo.toml"),
+                "--bin", "windows-control-mcp-native"]
+        });
+        for (entry, override_path, valid) in [
+            (cargo, None, true),
+            (json!({"command": exe}), Some("./server.exe"), true),
+            (json!({"command": "./server.exe"}), Some("server.exe"), false),
+            (json!({"command": root.join("./server.exe/")}), Some("server.exe"), false),
+        ] {
+            let source = json!({"mcpServers":{"windows-control-mcp":entry}}).to_string();
+            fs::write(&config, source).map_err(|e| e.to_string())?;
+            let checked = check_client_config(ClientConfigOptions {
+                root: Some(root.join(".")),
+                config_path: Some(config.clone()),
+                entrypoint_path: override_path.map(PathBuf::from),
+                strict: true,
+                ..Default::default()
+            });
+            assert_eq!(checked.ok, valid, "{:?}", checked.issues);
+            assert_eq!(checked.has_windows_control_mcp, valid);
+        }
+        fs::remove_dir_all(root).map_err(|e| e.to_string())
+    }
+
+    #[test]
     fn client_config_checks_command_even_when_binary_is_missing() -> Result<(), String> {
         let temp = make_temp_dir("missing-binary")?;
         let config = temp.join("client.json");
