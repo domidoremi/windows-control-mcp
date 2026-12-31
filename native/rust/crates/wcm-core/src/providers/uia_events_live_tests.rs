@@ -1115,6 +1115,72 @@ fn native_enabled_wait_polls_disabled_and_rereads_after_enabled_signal() {
 }
 
 #[test]
+fn native_step_verifies_uia_state_and_replays_without_rereading() {
+    let (before, input_before) = quiet_session_before_fixture();
+    let mut fixture = Fixture::start();
+    let hash = hash_handle_from_hwnd(fixture.hwnd);
+    let runtime = Runtime::new(RuntimeEnv::new());
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let reads = || (
+            fixture.state.name_reads.load(Ordering::Acquire),
+            fixture.state.toggle_reads.load(Ordering::Acquire),
+        );
+        for condition in ["uia_enabled", "uia_disabled", "uia_toggle_state"] {
+            let enabled = condition != "uia_disabled";
+            fixture.state.enabled.store(enabled, Ordering::Release);
+            let mut expected = json!({
+                "condition":condition, "timeoutMs":3000,
+                "query":{"windowHandleHash":hash, "nameExact":"uia-event-initial"},
+            });
+            if condition == "uia_toggle_state" {
+                expected["expectedToggleState"] = json!("off");
+            }
+            let mut args = json!({
+                "resolve":{"kind":"point", "bounds":{"left":5,"top":5,"width":10,"height":10}},
+                "action":{"type":"preview"}, "verify":{"expected":expected}, "idempotencyKey":condition,
+            });
+            let result = runtime.run_tool("automation.step", &args);
+            assert_eq!(result["ok"], true, "{result:?}");
+            assert_eq!(result["data"]["condition"], condition);
+            assert_eq!(result["data"]["conditionVerified"], true);
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["verified"], false);
+            assert_eq!(evidence["actionResult"]["evidence"]["dispatched"], false);
+            let observed = &evidence["conditionResult"]["evidence"];
+            assert_eq!(observed["conditionVerified"], true);
+            for key in ["dispatched", "captureAttempted", "minimizedWakeAttempted"] {
+                assert_eq!(observed[key], false, "{key}: {observed}");
+            }
+            // Invert the matching state before replay. No new lookup or pattern read is allowed.
+            if condition == "uia_toggle_state" {
+                assert_eq!(observed["toggleState"], "off");
+                assert_eq!(observed["toggleStateObservation"]["readCompleted"], true);
+                fixture.change_toggle(ToggleState_On, false);
+            } else {
+                assert_eq!(observed["isEnabled"], enabled);
+                assert_eq!(observed["enabledObservation"]["readCompleted"], true);
+                fixture.state.enabled.store(!enabled, Ordering::Release);
+            }
+            let prior_reads = reads();
+            args["replayOnly"] = json!(true);
+            let replay = runtime.run_tool("automation.step", &args);
+            assert_eq!(replay["ok"], true, "{replay:?}");
+            assert_eq!(replay["data"]["replayed"], true);
+            assert_eq!(replay["data"]["conditionVerified"], true);
+            assert_eq!(replay["evidence"]["stepsRun"], 0);
+            assert_eq!(reads(), prior_reads, "{condition}");
+        }
+    }));
+    complete_acceptance_after_cleanup(outcome, || {
+        fixture.finish();
+        assert_eq!(fixture.state.toggle_calls.load(Ordering::Acquire), 0);
+        assert_eq!(fixture.state.value_writes.load(Ordering::Acquire), 0);
+        assert_eq!(SessionSnapshot::capture(), before);
+        assert_eq!(last_input_tick(), Some(input_before));
+    });
+}
+
+#[test]
 fn native_wait_rechecks_expected_state_preserves_events_and_cancels_with_its_session() {
     let before = SessionSnapshot::capture();
     let input_before = last_input_tick();

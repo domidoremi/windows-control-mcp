@@ -204,7 +204,7 @@ In the four-step example, pass `summary.targetIds["2"]` (`data.targetIds["2"]` i
 
 Preview reads the cache only (`cacheOnly: true`, `liveReadAttempted: false`). `cacheAgeMs` measures milliseconds since the current entry was stored. Replacing the entry under the same ID resets the age; reading it does not. Even 0 does not prove the UI is unchanged. A post-action preview in `automation.step` can still show pre-action coordinates. Resolve again for current control properties or use `observe.waitFor` to check state.
 
-## Check a window after an action
+## Check a window or control after an action
 
 Set `verify.expected` on `automation.step` to wait for a visible top-level window to match (`window_present`) or for no matching window to remain (`window_absent`). Supply at least one of `titleExact`, `titleContains`, `className`, `processName`, `processId`, `windowHandleHash` inside `query`. All supplied fields must match. As in `window.list`, use at most one title filter.
 
@@ -219,6 +219,17 @@ Set `verify.expected` on `automation.step` to wait for a visible top-level windo
   }
 }
 ```
+
+To wait for a control, set `verify.expected` as shown below. Replace the hash with the value from `window.list`. The query selects the window and control independently of `resolve`.
+
+```json
+{
+  "condition": "uia_enabled",
+  "query": { "windowHandleHash": "<windowHandleHash>", "automationId": "Save" }
+}
+```
+
+Use `uia_disabled` for a disabled control, or `uia_toggle_state` with `expectedToggleState` set to `on`, `off` or `indeterminate`. All three require `query.windowHandleHash` and a control selector. These checks poll without a session, input, capture or wake. A missing control does not count as disabled.
 
 The wait uses one of the four steps, after the action and optional preview, before an optional screenshot. A timeout stops the screenshot. Check `evidence.conditionResult` and `actionResult` separately. `conditionVerified: true` confirms what was observed, not which action caused it. Replay returns the historical result. If the action may have run, retry only `observe.waitFor` with the same condition arguments.
 

@@ -326,20 +326,38 @@ pub(crate) static WINDOW_QUERY_SCHEMA: LazyLock<JsonObject> = LazyLock::new(|| {
     }))
 });
 
-pub(crate) static EXPECTED_WINDOW_SCHEMA: LazyLock<JsonObject> = LazyLock::new(|| {
-    let mut query = WINDOW_QUERY_SCHEMA.clone();
-    query.insert("not".into(), json!({"const":{}}));
+pub(crate) static EXPECTED_CONDITION_SCHEMA: LazyLock<JsonObject> = LazyLock::new(|| {
+    let mut window = WINDOW_QUERY_SCHEMA.clone();
+    window.insert("not".into(), json!({"const":{}}));
+    let mut control = UIA_ENABLED_QUERY_SCHEMA.clone();
+    control.insert("required".into(), json!(["windowHandleHash"]));
+    // Reject malformed indices before dispatch, even on hosts with a wider usize.
+    control["properties"]["index"] = json!({"type":"integer", "minimum":0, "maximum":u32::MAX});
     let mut schema = object_schema(json!({
-        "condition": {"type":"string", "enum":["window_present", "window_absent"]},
-        "query": query,
+        "condition": {"type":"string", "enum":["window_present", "window_absent", "uia_enabled", "uia_disabled", "uia_toggle_state"]},
+        "query": {"type":"object"},
+        "expectedToggleState": {"type":"string", "enum":["off", "on", "indeterminate"]},
         "timeoutMs": {"type":"integer", "minimum":50, "maximum":30000, "default":3000},
         "intervalMs": {"type":"integer", "minimum":50, "maximum":2000, "default":200}
     }), &[]);
     // Preserve the original empty object as a no-op; all other forms need a selector.
     schema.insert("if".into(), json!({"required":["condition"]}));
-    schema.insert("then".into(), json!({"required":["query"]}));
+    schema.insert("then".into(), json!({
+        "required":["query"],
+        "if":{"properties":{"condition":{"enum":["uia_enabled", "uia_disabled", "uia_toggle_state"]}}},
+        "then":{
+            "properties":{"query":control},
+            "if":{"properties":{"condition":{"const":"uia_toggle_state"}}},
+            "then":{"required":["expectedToggleState"]},
+            "else":{"not":{"required":["expectedToggleState"]}}
+        },
+        "else":{
+            "properties":{"query":window},
+            "not":{"required":["expectedToggleState"]}
+        }
+    }));
     schema.insert("else".into(), json!({"const":{}}));
-    schema.insert("description".into(), json!("After the action and optional preview, before any verification screenshot, wait for a window matching all supplied query fields to be present or absent. Requires at least one selector and consumes one step, no screenshots. Empty object skips the wait. conditionVerified describes an observation, not causation. Replay returns the historical result without checking again."));
+    schema.insert("description".into(), json!("After the action and optional preview, before any screenshot, poll for window presence/absence (nonempty window query) or a UIA state (query.windowHandleHash and at least one control selector, e.g. automationId). Only uia_toggle_state requires and accepts expectedToggleState. No session, wake or capture during this wait. Costs one step. Empty object skips the wait. conditionVerified describes an observation, not causation. Replay returns the historical result without checking again."));
     schema
 });
 
@@ -653,7 +671,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                                 "description": "Explicit minimized-window policy forwarded when verify.screenshot=true."
                             },
                             "region": &*CAPTURE_REGION_SCHEMA,
-                            "expected": &*EXPECTED_WINDOW_SCHEMA
+                            "expected": &*EXPECTED_CONDITION_SCHEMA
                         }
                     },
                     "budget": {

@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::catalog::{CAPTURE_REGION_SCHEMA, DEFAULT_TOOL_NAMES, EXPECTED_WINDOW_SCHEMA, UIA_QUERY_SCHEMA};
+use crate::catalog::{CAPTURE_REGION_SCHEMA, DEFAULT_TOOL_NAMES, EXPECTED_CONDITION_SCHEMA, UIA_QUERY_SCHEMA};
 use crate::runtime::strip_response_control_args;
 use crate::schema_validation::validate_against_schema;
 use crate::types::JsonObject;
@@ -139,6 +139,7 @@ pub struct AutomationPlan {
     pub verify_screenshot: bool,
     pub verify_region: Option<Value>,
     pub verify_minimized_strategy: String,
+    /// Arguments for the post-action window or UIA wait. The public field retains its original name.
     pub expected_window: Option<Value>,
     pub max_steps: usize,
     pub max_screenshots: usize,
@@ -848,10 +849,10 @@ pub fn build_automation_plan_checked(
         None => None,
         Some(Value::Object(obj)) if obj.is_empty() => None,
         Some(expected) => {
-            if let Some(issue) = validate_against_schema(expected, &EXPECTED_WINDOW_SCHEMA, "$.verify.expected") {
+            if let Some(issue) = validate_against_schema(expected, &EXPECTED_CONDITION_SCHEMA, "$.verify.expected") {
                 return Err(AutomationPlanError::new(
                     issue.path,
-                    "verify.expected requires window_present or window_absent, a non-empty window query and valid wait options.",
+                    "Use a nonempty window query for window_present/window_absent. For uia_enabled, uia_disabled or uia_toggle_state supply query.windowHandleHash and a control selector; supply expectedToggleState only for uia_toggle_state.",
                 ));
             }
             Some(expected.clone())
@@ -1639,6 +1640,38 @@ mod tests {
             assert_eq!(err.input_path, expected_path, "{invalid}");
             assert!(build_workflow_plan(invalid.as_object().unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn automation_plan_binds_uia_state_to_the_selector_and_one_wait_step() {
+        let mut args = json!({
+            "resolve":{"kind":"point","bounds":{"left":1,"top":1,"width":0,"height":0}},
+            "action":{"type":"click"},
+            "verify":{"preview":true,"expected":{
+                "condition":"uia_enabled", "query":{"windowHandleHash":"first", "automationId":"save", "index":0}
+            }}
+        });
+        let build = |args: &Value| build_automation_plan_checked(args.as_object().unwrap());
+        let plan = build(&args).unwrap();
+        assert_eq!(plan.planned_tools, ["target.resolve", "action.click", "target.preview", "observe.waitFor"]);
+        assert_eq!(plan.planned_screenshots, 0);
+        assert_eq!(plan.exceeded_budget_field(), None);
+        assert_eq!(plan.expected_window.as_ref(), Some(&args["verify"]["expected"]));
+        for (field, value) in [("windowHandleHash", json!("second")), ("automationId", json!("next")), ("index", json!(1))] {
+            let mut changed = args.clone();
+            changed["verify"]["expected"]["query"][field] = value;
+            assert_ne!(build(&changed).unwrap().current_plan_id, plan.current_plan_id);
+        }
+        args["verify"]["expected"]["condition"] = json!("uia_disabled");
+        assert_ne!(build(&args).unwrap().current_plan_id, plan.current_plan_id);
+        args["verify"]["expected"]["condition"] = json!("uia_toggle_state");
+        assert_eq!(build(&args).unwrap_err().input_path, "$.verify.expected.expectedToggleState");
+        args["verify"]["expected"]["expectedToggleState"] = json!("on");
+        let toggle = build(&args).unwrap();
+        args["verify"]["expected"]["expectedToggleState"] = json!("off");
+        assert_ne!(build(&args).unwrap().current_plan_id, toggle.current_plan_id);
+        args["verify"]["screenshot"] = json!(true);
+        assert_eq!(build(&args).unwrap().exceeded_budget_field(), Some("$.budget.maxSteps"));
     }
 
     #[test]

@@ -204,7 +204,7 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 
 プレビューはキャッシュだけを読みます（`cacheOnly: true`、`liveReadAttempted: false`）。`cacheAgeMs` は現在の項目を保存してからの経過時間（ミリ秒）です。同じ ID で置き換えるとリセットされますが、読み取りではリセットされません。0 でも UI が変わっていないとは限りません。`automation.step` の操作後のプレビューには操作前の座標が表示されることがあります。現在の属性を取得するには再度特定し、状態を確認するには `observe.waitFor` を使用します。
 
-## 操作後のウィンドウ状態を確認する
+## 操作後のウィンドウまたはコントロールの状態を確認する
 
 `automation.step` の `verify.expected` で、条件に合う可視トップレベルウィンドウの存在（`window_present`）または不在（`window_absent`）を確認できます。`query` に `titleExact`、`titleContains`、`className`、`processName`、`processId`、`windowHandleHash` のいずれかを指定します。指定したすべての項目が一致する必要があります。`window.list` と同様に、タイトル条件は 1 つだけ指定できます。
 
@@ -219,6 +219,17 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
   }
 }
 ```
+
+コントロールの状態を待つには、次のように `verify.expected` を設定し、ハッシュを `window.list` の戻り値に置き換えます。`resolve` とは別に確認対象を指定できます。
+
+```json
+{
+  "condition": "uia_enabled",
+  "query": { "windowHandleHash": "<windowHandleHash>", "automationId": "Save" }
+}
+```
+
+無効になるのを待つ場合は `uia_disabled`、トグル状態を待つ場合は `uia_toggle_state` と `expectedToggleState`（`on`、`off`、`indeterminate`）を指定します。いずれも `query.windowHandleHash` とコントロールのセレクターが必要です。セッションを使わずにポーリングし、入力、画面取得、ウィンドウの復帰は行いません。見つからないコントロールを無効とは判定しません。
 
 待機は最大 4 ステップのうち 1 ステップを使い、操作と任意のプレビューの後、任意の画面取得の前に実行されます。タイムアウトすると画面取得は行いません。`evidence.conditionResult` と `actionResult` は別々に確認してください。`conditionVerified: true` は観測時の状態を示し、操作との因果関係は証明しません。再生時は過去の結果を返します。操作が送信された可能性がある場合、同じ条件で `observe.waitFor` のみを再試行します。
 

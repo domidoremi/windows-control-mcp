@@ -2963,6 +2963,86 @@ mod tests {
     }
 
     #[test]
+    fn stdio_automation_uia_state_conditions_require_scoped_controls_before_resolution() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        let query = json!({"windowHandleHash":"not-a-window-hash", "automationId":"save"});
+        let enabled = json!({"condition":"uia_enabled", "query":query});
+        let toggle = json!({"condition":"uia_toggle_state", "query":query});
+        let mut plans = std::collections::HashSet::new();
+        for expected in [
+            enabled.clone(),
+            json!({"condition":"uia_disabled", "query":query}),
+            json!({"condition":"uia_toggle_state", "query":query, "expectedToggleState":"off"}),
+            json!({"condition":"uia_toggle_state", "query":query, "expectedToggleState":"on"}),
+            json!({"condition":"uia_toggle_state", "query":query, "expectedToggleState":"indeterminate"}),
+            json!({"condition":"uia_enabled", "timeoutMs":100, "intervalMs":50,
+                   "query":{"windowHandleHash":"w", "nameExact":"Save", "index":u32::MAX}}),
+        ] {
+            let plan = stdio_point_preview(&server, json!({
+                "dryRun":true, "evidenceLevel":"standard", "verify":{"expected":expected}
+            }));
+            assert_eq!(plan["ok"], true, "{plan}");
+            assert_eq!(plan["data"]["plannedTools"], json!(["target.resolve", "target.preview", "observe.waitFor"]));
+            assert!(plans.insert(plan["data"]["planId"].as_str().unwrap().to_owned()), "{expected}");
+            assert_eq!(plan["evidence"]["stepsRun"], 0);
+            assert!(plan["evidence"].get("conditionResult").is_none());
+        }
+
+        let mut invalid = vec![
+            (toggle, "expectedToggleState"),
+            (json!({"condition":"uia_toggle_state", "query":query, "expectedToggleState":"mixed"}), "expectedToggleState"),
+            (json!({"condition":"uia_enabled", "query":query, "expectedToggleState":"on"}), "expectedToggleState"),
+            (json!({"condition":"uia_enabled", "query":query, "sessionId":"s"}), "sessionId"),
+            (json!({"condition":"uia_disabled", "query":{"name":"Save"}}), "query.windowHandleHash"),
+            (json!({"condition":"uia_disabled", "query":{"windowHandleHash":"w", "index":0}}), "query"),
+            (json!({"condition":"uia_toggle_state", "expectedToggleState":"off", "query":{"windowHandleHash":"w"}}), "query"),
+        ];
+        for index in [json!(-1), json!(0.5), json!(u64::from(u32::MAX) + 1)] {
+            let mut expected = enabled.clone();
+            expected["query"]["index"] = index;
+            invalid.push((expected, "query.index"));
+        }
+        for (expected, field) in invalid {
+            let result = stdio_point_preview(&server, json!({"verify":{"expected":expected}}));
+            assert_eq!(result["error"]["code"], "validation_failed", "{expected}");
+            let ev = &result["evidence"];
+            assert_eq!(ev["inputPath"], format!("$.verify.expected.{field}"), "{expected}");
+            assert_eq!(ev["stepsRun"], 0);
+            assert_eq!(ev["dispatched"], false);
+            assert_eq!(ev["verified"], false);
+            assert!(ev.get("resolveResult").is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stdio_automation_uia_state_never_treats_a_missing_window_as_disabled() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        // No real window can match this non-hash. The point preview dispatches no input.
+        let result = stdio_point_preview(&server, json!({
+            "evidenceLevel":"standard", "verify":{"expected":{
+                "condition":"uia_disabled", "query":{"windowHandleHash":"not-a-window-hash", "name":"Save"}
+            }}
+        }));
+        assert_eq!(result["error"]["code"], "stale_target", "{result}");
+        let ev = &result["evidence"];
+        assert_eq!(ev["stepsRun"], 3);
+        assert_eq!(ev["failedStep"], "observe.waitFor");
+        assert_eq!(ev["actionResult"]["evidence"]["dispatched"], false);
+        assert_eq!(ev["conditionVerified"], false);
+        assert_eq!(ev["verified"], false);
+        let wait = &ev["conditionResult"]["evidence"];
+        assert_eq!(wait["uiaStateIdentityMatched"], false);
+        assert_eq!(wait["enabledObservation"]["readAttempted"], false);
+        assert_eq!(wait.get("isEnabled"), Some(&Value::Null));
+        assert_eq!(wait["captureAttempted"], false);
+        assert_eq!(wait["dispatched"], false);
+        assert_eq!(wait["conditionVerified"], false);
+    }
+
+    #[test]
     fn stdio_automation_window_condition_plans_and_rejects_invalid_selectors_before_resolution() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);
