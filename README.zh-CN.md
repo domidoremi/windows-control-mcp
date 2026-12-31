@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.46.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.46.2](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -11,6 +11,7 @@ Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows �
 - 原生执行需要 Windows 10 或 11；虚拟桌面归属管理使用 Windows 11 API。
 - `maa.run` 默认只检查流水线。请求原生执行会返回 `provider_unavailable`，模拟执行会标记 `simulated=true`。检查和模拟都不会派发动作（`pipelineExecuted=false`）。
 - `workflow.run` 在预览或执行前，按各工具的输入规范检查应用 `recoveryPatches` 后的步骤参数。嵌套的 `automation.step` 还会检查重放选项、预期计划 ID 和预算。输入规范不匹配时返回 `validation_failed`，`evidence.inputPath` 指向出错字段，`stepsRun: 0` 表示本次没有执行任何步骤。预检通过不保证执行时窗口或会话仍然可用。
+- `target.preview` 仅读取缓存。请提供非空白的 `targetId`，省略 `includeScreenshot` 或设为 `false`。如需截图，请将 `targetId` 传给 `screenshot.capture`。
 - 响应丢失时，使用原计划和原 `idempotencyKey` 再次调用 `automation.step` 或 `workflow.run`，设置 `replayOnly: true` 并省略 `dryRun`。此时只查缓存，不执行步骤。重启或缓存淘汰后，`idempotency_receipt_unavailable` 不代表计划从未执行。
 - 工作流失败后，如已启用 audit.query，可用原 idempotencyKey、action=workflow.run、includeSummary=true 和 evidenceLevel=standard 查询失败步骤序号（failedStepIndex，从 0 开始）、工具名（failedStep）和副作用标记（sideEffectObserved）。记录缺失或标记为 false 均不能证明重试安全。
 - `exec.run` 仅在未超时且退出码为 0 时成功。非零退出（`process_failed`）或超时（`timeout`）会中止工作流。进程启动后，即使工作流在后续步骤失败，同一运行时仍会在缓存期内阻止同一 `idempotencyKey` 重跑。重启或缓存淘汰后此保护失效；重试前须检查已产生的影响。

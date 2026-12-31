@@ -785,9 +785,10 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             enable_env: None,
             input_schema: object_schema(
                 json!({
-                    "targetId": { "type": "string" },
+                    "targetId": { "type": "string", "minLength": 1, "pattern": "\\S" },
                     "includeScreenshot": {
                         "type": "boolean",
+                        "const": false,
                         "default": false,
                         "description": "Must be omitted or false. target.preview never captures screenshots; includeScreenshot=true returns validation_failed."
                     }
