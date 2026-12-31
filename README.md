@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.38.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.42.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -217,6 +217,8 @@ If Save is visible before it becomes available, replace the wait step’s `condi
 ### Resolve a target in the same window
 
 After a successful three-step workflow, pass `summary.targetIds["1"]` (`data.targetIds["1"]` in standard mode) to `target.preview` in the same server process. This uses the target found by the wait without another search. Waits without a target, such as `uia_absent`, have no entry.
+
+For `uia_present` and `uia_absent` with an explicit or session window, the first read pins the window handle, thread and process. Each search checks them before and after the read. Losing the original window ends the wait without confirming either condition. Check `uiaStateIdentityMatched` and `uiaStateIdentityPhase` in standard evidence.
 
 To locate the button again, insert this step between the wait and stop. For resolution alone, replace the wait with this step and omit `includeUiaEvents` on start.
 

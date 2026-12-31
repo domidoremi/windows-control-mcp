@@ -1124,7 +1124,7 @@ mod imp {
     }
 
     pub fn uia_find(query: &JsonObject, timeout_ms: u64) -> Result<JsonObject, ProviderError> {
-        observe_search(|| uia_find_dispatch(query, timeout_ms))
+        observe_search(|| uia_find_dispatch(query, timeout_ms, None))
     }
 
     fn observe_search(
@@ -1147,7 +1147,8 @@ mod imp {
             payload.insert(key.to_string(), json!(false));
         }
         payload.insert("visualChangeObserved".to_string(), Value::Null);
-        observation.attach(payload, true);
+        let identity_lost = payload.get("uiaStateIdentityMatched") == Some(&Value::Bool(false));
+        observation.attach(payload, !identity_lost);
         result
     }
 
@@ -1309,7 +1310,9 @@ mod imp {
         Ok((page.controls, payload))
     }
 
-    fn uia_find_dispatch(query: &JsonObject, timeout_ms: u64) -> Result<JsonObject, ProviderError> {
+    fn uia_find_dispatch(
+        query: &JsonObject, timeout_ms: u64, wait: Option<&mut WaitReader>,
+    ) -> Result<JsonObject, ProviderError> {
         let query = UiaQuery::from_object(query).map_err(|mut error| {
             for key in [
                 "uiaInitializationAttempted", "uiaSearchAttempted", "targetResolved",
@@ -1321,7 +1324,7 @@ mod imp {
             error.payload.insert("observationStatus".to_string(), json!("unavailable"));
             error
         })?;
-        (|| {
+        let search = || {
             let _com = ComGuard::init()?;
             let automation = create_automation()?;
             let (resolved, latency_ms, outcome) = find_element(&automation, &query, timeout_ms)?;
@@ -1337,15 +1340,74 @@ mod imp {
             out.insert("observationStatus".to_string(), json!("found"));
             outcome.insert_evidence(&mut out);
             Ok(out)
-        })().map_err(|mut error: ProviderError| {
+        };
+        let result = match (wait, query.window_handle_hash) {
+            (Some(reader), Some(hash)) => guard_presence(
+                reader.binding.is_some(), || reader.bind_or_match(hash), search,
+            ),
+            _ => search(),
+        };
+        result.map_err(|mut error: ProviderError| {
             // The validated selection must survive initialization and search failures alike.
             error.payload.insert("requestedIndex".to_string(), json!(query.index));
             error
         })
     }
 
+    fn stale_window_read(result: Result<JsonObject, ProviderError>, action: &str) -> ProviderError {
+        let mut payload = match result {
+            Ok(payload) => payload,
+            Err(error) => {
+                let mut payload = error.payload;
+                payload.insert("uiaStateReadFailure".into(), json!({"code":error.code, "message":error.message}));
+                payload
+            }
+        };
+        let error = uia_error("stale_target", "The original UIA window identity is unavailable or changed.", action);
+        payload.extend(error.payload);
+        payload.remove("target");
+        payload.insert("targetResolved".into(), json!(false));
+        ProviderError::new(error.code, error.message, payload)
+    }
+
+    // Both a positive match and a completed negative search belong to the original window.
+    fn guard_presence(
+        bound: bool, mut matches: impl FnMut() -> bool,
+        search: impl FnOnce() -> Result<JsonObject, ProviderError>,
+    ) -> Result<JsonObject, ProviderError> {
+        let before = matches();
+        let mut result = if before {
+            search()
+        } else {
+            let code = if bound { "stale_target" } else { "target_not_found" };
+            let mut error = uia_error(code, "The requested UIA window is unavailable or changed.", "find");
+            error.payload.insert("uiaInitializationAttempted".into(), json!(false));
+            error.payload.insert("uiaSearchAttempted".into(), json!(false));
+            Err(error)
+        };
+        let matched = before && matches();
+        if before && !matched {
+            result = Err(stale_window_read(result, "find"));
+        }
+        let payload = match &mut result {
+            Ok(payload) => payload,
+            Err(error) => &mut error.payload,
+        };
+        payload.insert("uiaStateIdentityScope".into(), json!("top_level_handle_thread_process_snapshots"));
+        payload.insert("uiaStateIdentityPhase".into(), json!(if before { "after_read" } else { "before_read" }));
+        payload.insert("uiaStateIdentityMatched".into(), json!(matched));
+        if !matched {
+            payload.remove("target");
+            for key in ["targetResolved", "searchComplete", "observationCompleted"] {
+                payload.insert(key.into(), json!(false));
+            }
+            payload.insert("observationStatus".into(), json!("unavailable"));
+        }
+        result
+    }
+
     #[derive(Default)]
-    pub(crate) struct StateReader {
+    pub(crate) struct WaitReader {
         binding: Option<(String, VisualTarget)>,
         identity_lost: bool,
     }
@@ -1396,7 +1458,11 @@ mod imp {
         }
     }
 
-    impl StateReader {
+    impl WaitReader {
+        pub(crate) fn find(&mut self, query: &JsonObject, timeout_ms: u64) -> Result<JsonObject, ProviderError> {
+            observe_search(|| uia_find_dispatch(query, timeout_ms, Some(self)))
+        }
+
         fn bind_or_match(&mut self, hash: &str) -> bool {
             if self.identity_lost {
                 return false;
@@ -1526,22 +1592,7 @@ mod imp {
             Err(error) => &error.payload,
         }.get("uiaStateIdentityMatched") == Some(&json!(false));
         if identity_failed {
-            let mut payload = match result {
-                Ok(payload) => payload,
-                Err(error) => {
-                    let mut payload = error.payload;
-                    payload.insert("uiaStateReadFailure".into(), json!({ "code": error.code, "message": error.message }));
-                    payload
-                }
-            };
-            let error = uia_error(
-                "stale_target", "The original UIA window identity is unavailable or changed.",
-                observation.property.action(),
-            );
-            payload.extend(error.payload);
-            payload.remove("target");
-            payload.insert("targetResolved".into(), json!(false));
-            result = Err(ProviderError::new(error.code, error.message, payload));
+            result = Err(stale_window_read(result, observation.property.action()));
         }
         let state_read = result.is_ok();
         let not_found = result.as_ref().is_err_and(|error| error.code == "target_not_found"
@@ -2640,6 +2691,52 @@ mod imp {
         }
 
         #[test]
+        fn presence_wait_missing_or_replaced_window_skips_search() {
+            for (bound, code) in [(false, "target_not_found"), (true, "stale_target")] {
+                let error = guard_presence(bound, || false, || panic!("search must not start")).unwrap_err();
+                assert_eq!(error.code, code);
+                assert_eq!(error.payload["uiaStateIdentityPhase"], "before_read");
+                for key in ["uiaStateIdentityMatched", "uiaSearchAttempted", "uiaInitializationAttempted",
+                            "observationCompleted", "searchComplete", "targetResolved"] {
+                    assert_eq!(error.payload[key], false, "{key}");
+                }
+            }
+        }
+
+        #[test]
+        fn presence_wait_identity_loss_revokes_both_positive_and_negative_reads() {
+            for found in [true, false] {
+                let search = || {
+                    let mut payload = json!({"observationCompleted":true, "searchComplete":true, "visitedNodes":4})
+                        .as_object().unwrap().clone();
+                    if found {
+                        payload.insert("target".into(), json!({"targetId":"unconfirmed"}));
+                        Ok(payload)
+                    } else {
+                        payload.insert("observationStatus".into(), json!("not_found"));
+                        Err(ProviderError::new("target_not_found", "Missing", payload))
+                    }
+                };
+                let mut checks = [true, false].into_iter();
+                let error = guard_presence(false, || checks.next().unwrap(), search).unwrap_err();
+                assert_eq!(error.code, "stale_target");
+                assert_eq!(error.payload["uiaStateIdentityPhase"], "after_read");
+                assert_eq!(error.payload["uiaStateIdentityMatched"], false);
+                assert_eq!(error.payload["observationCompleted"], false);
+                assert_eq!(error.payload["observationStatus"], "unavailable");
+                assert_eq!(error.payload["visitedNodes"], 4);
+                assert!(!error.payload.contains_key("target"));
+                if !found {
+                    assert_eq!(error.payload["uiaStateReadFailure"]["code"], "target_not_found");
+                    let stable = guard_presence(true, || true, search).unwrap_err();
+                    assert_eq!(stable.code, "target_not_found");
+                    assert_eq!(stable.payload["observationCompleted"], true);
+                    assert_eq!(stable.payload["uiaStateIdentityMatched"], true);
+                }
+            }
+        }
+
+        #[test]
         fn toggle_state_reader_never_rebinds_after_handle_owner_hash_or_availability_change() {
             use windows::Win32::Foundation::HWND;
             let original = (HWND::default(), TargetIdentity { thread: 7, process: 11 });
@@ -2650,7 +2747,7 @@ mod imp {
                 ("fixture", Some((original.0, TargetIdentity { thread: 8, process: 11 }))),
                 ("fixture", Some((original.0, TargetIdentity { thread: 7, process: 12 }))),
             ] {
-                let mut reader = StateReader::default();
+                let mut reader = WaitReader::default();
                 assert!(reader.bind_or_match_target("fixture", Some(original)));
                 assert!(reader.bind_or_match_target("FIXTURE", Some(original)));
                 assert!(!reader.bind_or_match_target(hash, current));
@@ -3529,7 +3626,7 @@ mod imp {
 pub use imp::{uia_find, uia_invoke, uia_scroll, uia_select, uia_set_value};
 
 #[cfg(windows)]
-pub(crate) use imp::{ComGuard, StateReader, create_automation, uia_list};
+pub(crate) use imp::{ComGuard, WaitReader, create_automation, uia_list};
 
 #[derive(Clone, Copy, Default)]
 pub(crate) enum StateProperty {
@@ -3583,10 +3680,16 @@ fn mark_state_read_only(payload: &mut crate::types::JsonObject, property: StateP
 
 #[cfg(not(windows))]
 #[derive(Default)]
-pub(crate) struct StateReader {}
+pub(crate) struct WaitReader {}
 
 #[cfg(not(windows))]
-impl StateReader {
+impl WaitReader {
+    pub(crate) fn find(
+        &mut self, query: &crate::types::JsonObject, timeout_ms: u64,
+    ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+        uia_find(query, timeout_ms)
+    }
+
     pub(crate) fn read(
         &mut self, property: StateProperty, query: &crate::types::JsonObject, _timeout_ms: u64,
     ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {

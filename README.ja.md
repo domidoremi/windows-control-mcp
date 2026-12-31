@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.38.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.42.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -217,6 +217,8 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 ### 同じウィンドウ内でターゲットを特定する
 
 上の 3 ステップが成功したら、`summary.targetIds["1"]`（標準モードでは `data.targetIds["1"]`）を同じサーバープロセスで `target.preview` に渡します。再検索せずに待機中に見つかったボタンを確認できます。`uia_absent` など、ターゲットを返さない待機には対応する項目がありません。
+
+`uia_present` と `uia_absent` でウィンドウを明示するかセッションを使う場合、初回の読み取りでウィンドウハンドル、スレッド、プロセスを記録し、検索の前後に照合します。元のウィンドウを確認できなくなると、コントロールの存在も不在も確定せずに待機を終了します。標準の証跡で `uiaStateIdentityMatched` と `uiaStateIdentityPhase` を確認できます。
 
 ボタンを再検索するには、待機と停止の間に次のステップを挿入します。特定だけが必要な場合は、待機をこのステップで置き換え、開始時の `includeUiaEvents` を省略できます。
 

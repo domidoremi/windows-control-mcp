@@ -1157,6 +1157,8 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
                 assert_eq!(observed["toggleStateObservation"]["readCompleted"], true);
                 fixture.change_toggle(ToggleState_On, false);
             } else if matches!(condition, "uia_present" | "uia_absent") {
+                assert_eq!(observed["uiaStateIdentityPhase"], "after_read");
+                assert_eq!(observed["uiaStateIdentityMatched"], true);
                 let action_id = &result["data"]["targetId"];
                 assert!(action_id.is_string());
                 assert_eq!(action_id, &evidence["resolveResult"]["data"]["targetId"]);
@@ -1407,6 +1409,7 @@ fn native_wait_rechecks_expected_state_preserves_events_and_cancels_with_its_ses
         "{periodic:?}"
     );
     assert_eq!(periodic["data"]["nativeEventWakeups"], json!(0));
+    assert_eq!(periodic["data"]["uiaStateIdentityMatched"], true);
     assert_eq!(periodic["data"]["conditionVerified"], json!(true));
     assert_eq!(periodic["data"]["verified"], json!(false));
     assert_eq!(
