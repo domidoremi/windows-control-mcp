@@ -237,6 +237,16 @@ pub(crate) fn resolve_window_hash<'a>(
     Ok(selected)
 }
 
+pub(crate) fn integral_json_usize(value: &Value) -> Option<usize> {
+    if let Some(integer) = value.as_u64() {
+        return usize::try_from(integer).ok();
+    }
+    let number = value.as_f64()?;
+    // usize::MAX rounds up to this exact, exclusive bound as f64 on x64.
+    (number.fract() == 0.0 && (0.0..2.0_f64.powi(usize::BITS as i32)).contains(&number))
+        .then_some(number as usize)
+}
+
 pub(crate) fn integral_json_i64(
     value: &Value,
     range: std::ops::RangeInclusive<i64>,
@@ -549,7 +559,12 @@ pub fn build_automation_plan_checked(
                 "automation.step resolve.query must be an object.",
             )
         })?;
-        if resolve_kind == "image"
+        if resolve_kind == "uia"
+            && let Some(value) = query.get("index")
+        {
+            crate::providers::uia::parse_index(value)
+                .map_err(|msg| AutomationPlanError::new("$.resolve.query.index", msg))?;
+        } else if resolve_kind == "image"
             && let Some(value) = query.get_mut("minScore")
         {
             let score = crate::providers::vision::parse_min_score_value(value)
