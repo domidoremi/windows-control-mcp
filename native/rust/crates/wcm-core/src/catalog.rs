@@ -1337,6 +1337,10 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                             "properties": {
                                 "tool": { "type": "string" },
                                 "arguments": { "type": "object" },
+                                "targetFromStep": {
+                                    "type": "integer", "minimum": 0, "maximum": 18,
+                                    "description": "For target.read, target.preview or screenshot.capture: use the target ID from an earlier target.resolve in this run (zero-based index). Omit arguments.targetId, arguments.windowHandleHash, windowFromStep and sessionFromStep. target.read requires a window-scoped UIA source. Missing source IDs stop at the source before later steps. Preview shows targetBindings without resolving targets. Replays retain historical receipts without rereading. Values stay out of workflow receipts."
+                                },
                                 "windowFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,
                                     "description": "For observe.start, screenshot.capture, non-DOM target.resolve or polling observe.waitFor (UIA, text, image or frame_changed): reference an earlier filtered window.list with offset=0 or observe.waitFor with condition=window_present (zero-based index). Execution stops at that step unless the search is complete with exactly one match. Omit sessionId and sessionFromStep on directly bound steps. Omit window hashes on bound steps and their sessionFromStep consumers. Omit requestKey on the start and targetId on the capture. Preview shows windowBindings without selecting a window."

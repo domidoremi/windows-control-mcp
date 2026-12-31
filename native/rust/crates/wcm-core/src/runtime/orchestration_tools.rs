@@ -1154,6 +1154,10 @@ impl Runtime {
                     // Validate the scoped tool without enumerating windows during preview.
                     arguments["windowHandleHash"] = json!("window_pending");
                 }
+                if step.target_from_step.is_some() {
+                    // Validate shape only; execution uses this run's resolve receipt.
+                    arguments["targetId"] = json!("target_pending");
+                }
                 if let Some(issue) = validate_against_schema(
                     &arguments, &enabled.input_schema, &path,
                 ) {
@@ -1294,6 +1298,12 @@ impl Runtime {
             if !windows.is_empty() {
                 data.insert("windowBindings".into(), Value::Object(windows));
             }
+            let targets: JsonObject = plan.steps.iter().enumerate().filter_map(|(index, step)| {
+                step.target_from_step.map(|source| (index.to_string(), json!(source)))
+            }).collect();
+            if !targets.is_empty() {
+                data.insert("targetBindings".into(), Value::Object(targets));
+            }
             data.insert(
                 "appliedRecoveryPatchCount".to_string(),
                 json!(plan.applied_patch_count),
@@ -1379,6 +1389,7 @@ impl Runtime {
             }
             let mut receipt = workflow_step_receipt(idx, &step.tool, &step_res);
             let mut binding_failed = false;
+            let mut target_binding_failed = false;
             if ok && step.tool == "window.list" {
                 receipt["windowsCount"] = step_res["data"]["count"].clone();
             }
@@ -1388,6 +1399,13 @@ impl Runtime {
                 receipt["windowBindingSatisfied"] = json!(bound);
                 binding_failed = !bound;
             }
+            if ok && step.tool == "target.resolve"
+                && let Some(bound) = bind_workflow_targets(idx, &step_res["data"], pending.as_mut_slice())
+            {
+                receipt["targetBindingSatisfied"] = json!(bound);
+                target_binding_failed = !bound;
+                binding_failed |= !bound;
+            }
             if let Some(source) = step.window_from_step {
                 receipt["windowFromStep"] = json!(source);
             }
@@ -1396,6 +1414,9 @@ impl Runtime {
                 if step.always_run {
                     record_marked_stop(&mut resource_ids, idx, source, false, &step_res);
                 }
+            }
+            if let Some(source) = step.target_from_step {
+                receipt["targetFromStep"] = json!(source);
             }
             step_receipts.insert(idx.to_string(), receipt);
             step_results.push(json!({
@@ -1411,8 +1432,9 @@ impl Runtime {
                 let code = step_error
                     .and_then(|e| e.get("code"))
                     .and_then(Value::as_str)
-                    .unwrap_or(if binding_failed { "target_not_found" } else { "internal_error" });
+                    .unwrap_or(if binding_failed && !target_binding_failed { "target_not_found" } else { "internal_error" });
                 let recoverable = !side_effect_observed
+                    && !target_binding_failed
                     && (binding_failed || step_error.and_then(|e| e.get("recoverable")) == Some(&Value::Bool(true)));
                 // A non-recoverable provider or validation error can still be retried when
                 // it proves that no action was dispatched. Only retain the key when the
@@ -1463,7 +1485,9 @@ impl Runtime {
                     tool,
                     started_at,
                     code,
-                    if binding_failed {
+                    if target_binding_failed {
+                        format!("targetFromStep requires a target ID from target.resolve at step {idx}.")
+                    } else if binding_failed {
                         format!("windowFromStep requires one confirmed match at {} step {idx}.", step.tool)
                     } else {
                         format!("workflow.run failed at step {idx} ({}).", step.tool)
@@ -1524,6 +1548,19 @@ fn bind_observation_windows(source: usize, tool: &str, data: &Value, pending: &m
     };
     for consumer in consumers {
         consumer.arguments.insert("windowHandleHash".into(), json!(hash));
+    }
+    Some(true)
+}
+
+// Bind only this run's successful resolve output, never a caller-supplied fallback.
+fn bind_workflow_targets(index: usize, data: &Value, pending: &mut [WorkflowStep]) -> Option<bool> {
+    let consumers: Vec<_> = pending.iter_mut().filter(|step| step.target_from_step == Some(index)).collect();
+    if consumers.is_empty() { return None; }
+    let Some(id) = data["targetId"].as_str().filter(|id| !id.trim().is_empty()) else {
+        return Some(false);
+    };
+    for consumer in consumers {
+        consumer.arguments.insert("targetId".into(), json!(id));
     }
     Some(true)
 }
@@ -2210,10 +2247,66 @@ mod tests {
     }
 
     #[test]
+    fn workflow_target_binding_previews_without_resources_then_replays_without_resolving() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-target-binding");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let runtime = Runtime::new(env);
+        let mut args = json!({"dryRun":true,"idempotencyKey":"bound-target", "steps":[
+            {"tool":"target.resolve","arguments":point_plan()["resolve"]},
+            {"tool":"target.preview","targetFromStep":0}
+        ]});
+        let preview = runtime.run_tool("workflow.run", &args);
+        assert_eq!(preview["ok"], true, "{preview:?}");
+        assert_eq!(preview["data"]["targetBindings"], json!({"1":0}));
+        assert!(runtime.state.read().unwrap().targets.is_empty());
+        assert!(!dir.path().exists());
+        args["expectedPlanId"] = preview["data"]["planId"].clone();
+        args["dryRun"] = json!(false);
+        let fresh = runtime.run_tool("workflow.run", &args);
+        assert_eq!(fresh["ok"], true, "{fresh:?}");
+        let id = fresh["data"]["targetIds"]["0"].as_str().unwrap();
+        let receipts = &fresh["evidence"]["stepReceipts"];
+        assert_eq!(receipts["0"]["targetBindingSatisfied"], true);
+        assert_eq!(receipts["1"]["targetFromStep"], 0);
+        assert_eq!(receipts["1"]["result"]["ok"], true);
+        assert_eq!(receipts["1"]["result"]["evidence"]["cacheOnly"], true);
+        assert!(receipts["1"]["result"].get("data").is_none());
+        let stored = runtime.cached_target(id).unwrap().stored_at;
+        args["replayOnly"] = json!(true);
+        let replay = runtime.run_tool("workflow.run", &args);
+        assert_eq!(replay["ok"], true, "{replay:?}");
+        assert_eq!(replay["evidence"]["replayed"], true);
+        assert_eq!(replay["evidence"]["stepsRun"], 0);
+        assert_eq!(runtime.cached_target(id).unwrap().stored_at, stored);
+        assert_eq!(runtime.state.read().unwrap().targets.len(), 1);
+        assert_eq!(std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn workflow_target_binding_requires_a_nonempty_source_id_and_updates_only_consumers() {
+        let consumer = |source| WorkflowStep {
+            tool:"target.preview".into(), arguments:JsonObject::new(), session_from_step:None,
+            window_from_step:None, target_from_step:Some(source), always_run:false,
+        };
+        let mut pending = [consumer(0),consumer(1),consumer(0)];
+        assert_eq!(bind_workflow_targets(2, &json!({}), &mut pending), None);
+        for data in [json!({}),json!({"targetId":null}),json!({"targetId":" "}),json!({"targetId":42})] {
+            assert_eq!(bind_workflow_targets(0, &data, &mut pending), Some(false));
+            assert!(pending.iter().all(|step| step.arguments.is_empty()));
+        }
+        assert_eq!(bind_workflow_targets(0, &json!({"targetId":"current","values":[{"text":"not-shared"}]}), &mut pending), Some(true));
+        assert_eq!(pending[0].arguments, json!({"targetId":"current"}).as_object().unwrap().clone());
+        assert!(pending[1].arguments.is_empty());
+        assert_eq!(pending[2].arguments, pending[0].arguments);
+    }
+
+    #[test]
     fn workflow_window_binding_requires_the_unique_hash_and_updates_only_its_consumers() {
         let consumer = |tool: &str, source| WorkflowStep {
             tool: tool.into(), arguments: JsonObject::new(),
-            session_from_step: None, window_from_step: Some(source), always_run: false,
+            session_from_step: None, window_from_step: Some(source), target_from_step: None, always_run: false,
         };
         let mut pending = [
             consumer("observe.start", 0), consumer("screenshot.capture", 1), consumer("screenshot.capture", 0),
@@ -2322,7 +2415,7 @@ mod tests {
     fn workflow_native_wait_binds_only_the_requested_start_receipt() {
         let mut step = WorkflowStep {
             tool: "observe.waitFor".to_string(), arguments: JsonObject::new(), session_from_step: Some(1),
-            window_from_step: None, always_run: false,
+            window_from_step: None, target_from_step: None, always_run: false,
         };
         let mut ids = JsonObject::new();
         assert_eq!(bind_observation_session(&mut step, &ids), Err(1));
@@ -2501,7 +2594,7 @@ mod tests {
         let mut receipts = JsonObject::new();
         let pending = [0, 2, 1].into_iter().map(|source| WorkflowStep {
             tool: "observe.stop".into(), arguments: JsonObject::new(),
-            session_from_step: Some(source), window_from_step: None, always_run: true,
+            session_from_step: Some(source), window_from_step: None, target_from_step: None, always_run: true,
         });
         let mut stopped = Vec::new();
         run_failure_stops(3, pending, &mut resources, &mut receipts, |args| {

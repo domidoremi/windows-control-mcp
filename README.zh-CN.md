@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.52.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.53.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -168,6 +168,24 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 读取输入值必须显式传入 `{"targetId":"<targetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}`。仅明确为非密码控件时才读取 ValuePattern 正文，并在 `data.values[0].text` 返回。检查 `valueObservation`、`valueLength`（Unicode 标量数）和 `valueTruncated`；成功读取空字符串与值不可用不同。默认摘要和工作流回执不包含正文。`maxChars` 范围为 1–16384，默认 4096。
 
 读取会重新定位控件，在采样前后检查窗口和运行时身份；身份丢失时丢弃样本。不更新缓存目标，不点击、不聚焦、不写入、不唤醒、不截图，也不回退到 OCR 或剪贴板。`timeoutMs`（50–5000，默认 1000）限制目标搜索，不构成 COM 调用的硬截止时间。读取结果仅表示采样时状态，不保证后续操作前保持不变。
+
+### 在同一工作流中定位并读取
+
+启用 `workflow.run` 后，用 `targetFromStep` 将前序 `target.resolve` 生成的 ID 传给 `target.read`、`target.preview` 或 `screenshot.capture`，无需拆成两次调用。下例先预览，确认后将 `dryRun` 设为 `false` 执行。用真实窗口哈希和控件 AutomationId 替换占位符。
+
+```json
+{
+  "dryRun": true,
+  "steps": [
+    {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"<windowHandleHash>","query":{"automationId":"SaveCommand"}}},
+    {"tool":"target.read","targetFromStep":0}
+  ]
+}
+```
+
+预览返回 `targetBindings: {"1":0}`，不定位控件或读取缓存。索引从 0 开始，只能引用更早的 `target.resolve`，不能引用等待或动作步骤。读取来源必须是窗口范围的 UIA 目标，窗口可直接指定，也可来自已有的窗口或会话步骤绑定。
+
+引用步骤不得同时设置 `arguments.targetId`、`arguments.windowHandleHash`、`windowFromStep` 或 `sessionFromStep`；补丁后的冲突在第一步前被拒绝。来源成功但未提供 ID 时在来源处停止，`targetBindingSatisfied=false`，不运行中间或后续步骤。回执中的 `targetFromStep` 记录引用关系；即使启用值读取也不含正文。幂等重放只返回历史回执，不重新定位或读取，状态仍可能在步骤之间变化。
 
 ## 找回观察会话 ID
 
