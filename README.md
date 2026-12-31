@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.50.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.51.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -160,6 +160,14 @@ Filter by `isEnabled`, `isOffscreen`, or both. For example, `{"windowHandleHash"
 Each call rescans the live UIA tree, so rows can repeat or be missed if the UI changes. Skipped controls still count toward time and traversal limits. `data.searchComplete` describes this scan, not the skipped rows. If it is false, a missing row does not establish absence, even when there is no `nextOffset`.
 
 For protected controls or unknown protection status, `labelsOmitted` explains why `name` and `automationId` are absent. Labels longer than 128 characters appear as `namePreview` or `automationIdPreview`; do not use these prefixes as exact selectors.
+
+## Recover observation session IDs
+
+Call `observe.list` with `{}` to find sessions retained by this server process. The default summary keeps full IDs as keys in `summary.sessions` (`data.sessions` with `evidenceLevel: "standard"`). Pass an ID to `observe.stop` to release it, or to observation reads while it is still unexpired.
+
+Each entry reports `expiresAt`, `nativeSubscriptionRetained` and `state`: `unexpired` or `expired` describes a cached session; `cleanup_retained` identifies a native cleanup retry record. These states do not establish subscription health. Listing reads metadata only: it does not enumerate windows, return titles, hints, events or images, drain events, extend TTL, prune records or attempt native cleanup.
+
+The default page contains up to 20 entries. Use `limit` (1–64) and `nextOffset` as the next `offset` (0–128). IDs sort lexicographically; every page takes a new snapshot, so concurrent changes can shift pages. In-flight starts and other processes are excluded. An empty list does not prove all native cleanup has completed.
 
 ## Use an observation session within a workflow
 

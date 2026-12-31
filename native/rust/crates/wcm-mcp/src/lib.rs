@@ -126,11 +126,12 @@ mod tests {
     fn mcp_default_annotations_cover_background_wake_and_session_mutations() {
         let definitions = wcm_core::list_mcp_tool_definitions(&RuntimeEnv::new());
         let tools: Vec<Value> = definitions.iter().map(to_mcp_tool).collect();
-        assert_eq!(tools.len(), 21);
+        assert_eq!(tools.len(), 22);
         for (name, risk, read_only, destructive) in [
             ("health", "read", true, false),
             ("capabilities.list", "read", true, false),
             ("provider.health", "read", true, false),
+            ("observe.list", "read", true, false),
             ("observe.start", "observe", false, true),
             ("observe.snapshot", "observe", false, true),
             ("observe.events", "observe", false, true),
@@ -255,9 +256,9 @@ mod tests {
             json!(wcm_core::SERVER_VERSION)
         );
 
-        // tools/list uses injected RuntimeEnv (desktop-auto => 27 tools)
+        // tools/list uses injected RuntimeEnv (desktop-auto => 28 tools)
         let tools = lines[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 27);
+        assert_eq!(tools.len(), 28);
         assert!(tools[0].get("outputSchema").is_some());
         assert!(tools[0].get("annotations").is_some());
         let isolation = tools.iter().find(|tool| tool["name"] == "window.isolation").unwrap();
@@ -469,7 +470,7 @@ mod tests {
         let responses: Vec<Value> = String::from_utf8(output).unwrap().lines()
             .map(|line| serde_json::from_str(line).unwrap()).collect();
         let tools = responses[0]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 23);
         let tool = tools.iter().find(|tool| tool["name"] == "isolation.session").unwrap();
         assert_eq!(tool["_meta"]["windows-control-mcp/risk"], json!("exec"));
         assert_eq!(tool["annotations"]["readOnlyHint"], json!(false));
@@ -1235,6 +1236,60 @@ mod tests {
                 assert!(failure.get("targetId").is_none());
             }
         }
+    }
+
+    #[test]
+    fn observation_list_preserves_summary_ids_and_rejects_invalid_pages_before_dispatch() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        let start = server.handle(json!(1), "tools/call", &json!({
+            "name":"observe.start", "arguments":{"includeWindowSummary":false, "evidenceLevel":"standard"}
+        }));
+        let id = start["result"]["structuredContent"]["data"]["sessionId"].as_str().unwrap();
+        let request = json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
+            "params":{"name":"observe.list", "arguments":{}}});
+        let mut output = Vec::new();
+        server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        let result = &response["result"]["structuredContent"];
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["summary"]["sessions"][id]["state"], "unexpired");
+        assert_eq!(result["summary"]["sessions"][id]["nativeSubscriptionRetained"], false);
+        assert_eq!(result["evidence"]["sessionRegistryRead"], true);
+        for args in [json!({"limit":0}), json!({"limit":65}), json!({"limit":1.5}),
+            json!({"offset":-1}), json!({"offset":129}), json!({"offset":null}), json!({"unknown":true})] {
+            let response = server.handle(json!(3), "tools/call", &json!({"name":"observe.list", "arguments":args}));
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["error"]["code"], "validation_failed", "{args}");
+            assert_eq!(result["evidence"]["sessionRegistryRead"], false);
+            for flag in ["liveReadAttempted", "nativeEventBufferDrained", "nativeCleanupAttempted",
+                "ttlExtended", "captureAttempted", "dispatched", "verified"] {
+                assert_eq!(result["evidence"][flag], false, "{flag}/{result}");
+            }
+        }
+        let stop = server.handle(json!(4), "tools/call", &json!({"name":"observe.stop", "arguments":{"sessionId":id}}));
+        assert_eq!(stop["result"]["structuredContent"]["ok"], true);
+    }
+
+    #[test]
+    fn observation_list_workflow_preview_checks_pages_without_reading_registry() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        for (args, valid) in [(json!({}), true), (json!({"limit":64.0,"offset":128.0}), true),
+            (json!({"limit":0}), false), (json!({"offset":129}), false)] {
+            let response = server.handle(json!(1), "tools/call", &json!({
+                "name":"workflow.run", "arguments":{"dryRun":true,"steps":[
+                    {"tool":"observe.list", "arguments":args}
+                ]}
+            }));
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["ok"], valid, "{result}");
+            assert_eq!(result["evidence"]["stepsRun"], 0);
+            assert_eq!(result["evidence"]["dispatched"], false);
+            if !valid { assert_eq!(result["error"]["code"], "validation_failed"); }
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
     }
 
     #[test]

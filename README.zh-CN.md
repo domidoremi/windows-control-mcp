@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.50.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.51.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -160,6 +160,14 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 每次调用都会重新扫描实时 UIA 树，界面变化可能导致跨页重复或遗漏。跳过的控件仍计入时间和遍历预算。`data.searchComplete` 只说明本次扫描是否完成，不表示已返回跳过的控件。若为 `false`，即使没有 `nextOffset`，也不能据此断定未列出的控件不存在。
 
 控件受保护或保护状态未知时，`labelsOmitted` 说明省略 `name` 和 `automationId` 的原因。超过 128 个字符的标签只返回 `namePreview` 或 `automationIdPreview`，不能将预览前缀用作精确选择器。
+
+## 找回观察会话 ID
+
+调用 `observe.list`，参数为 `{}`，可列出当前服务进程保留的会话。默认摘要在 `summary.sessions` 中以完整 ID 为键保留条目（`evidenceLevel: "standard"` 时为 `data.sessions`）。将 ID 传给 `observe.stop` 释放会话；未过期的会话也可继续用于观察读取。
+
+每项返回 `expiresAt`、`nativeSubscriptionRetained` 和 `state`：`unexpired`、`expired` 表示缓存会话的期限状态；`cleanup_retained` 表示原生清理重试记录。这些状态不代表订阅健康。列表只读取元数据，不枚举窗口，不返回标题、提示、事件或图像，不消耗事件、不延长 TTL、不淘汰记录、不尝试原生清理。
+
+默认最多返回 20 项。可设置 `limit`（1–64），将 `nextOffset` 作为下一页 `offset`（0–128）。ID 按字典序排列；每页读取新快照，并发变化可能使分页位置移动。不包含尚未存储的启动请求或其他进程的会话。空列表不能证明所有原生清理均已完成。
 
 ## 在工作流内使用观察会话
 

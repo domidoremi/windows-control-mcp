@@ -17,6 +17,7 @@ pub const DEFAULT_TOOL_NAMES: &[&str] = &[
     "health",
     "capabilities.list",
     "provider.health",
+    "observe.list",
     "observe.start",
     "observe.snapshot",
     "observe.events",
@@ -496,6 +497,23 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 }),
                 &[],
             ),
+        },
+        ToolDefinition {
+            name: "observe.list",
+            title: "List Observation Sessions",
+            description: "List retained observation session IDs in this runtime, including expired sessions and native cleanup retry handles. Reads cached registry metadata only: no window enumeration, event consumption, subscription status read, TTL extension, pruning or cleanup. A retained unexpired session is not proof of a healthy native subscription. Reservations and starts not yet stored are not listed. Use a returned sessionId with observe.snapshot, observe.events or observe.stop as appropriate.",
+            capability: "observe.session",
+            provider: "core",
+            risk: ToolRisk::Read,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(json!({
+                "offset": {
+                    "type":"integer", "minimum":0, "maximum":crate::runtime::MAX_SESSIONS + crate::runtime::MAX_PENDING_NATIVE_CLEANUPS, "default":0,
+                    "description":"Skip retained IDs in lexicographic order. Each call takes a fresh registry snapshot; concurrent starts, stops and expiry cleanup can change pages."
+                },
+                "limit": {"type":"integer", "minimum":1, "maximum":64, "default":20}
+            }), &[]),
         },
         ToolDefinition {
             name: "observe.start",
@@ -1864,10 +1882,10 @@ mod tests {
         let env = RuntimeEnv::new();
         let visible = list_visible_tool_definitions(&env);
         let mcp = list_mcp_tool_definitions(&env);
-        assert_eq!(tool_catalog().len(), 37);
-        assert_eq!(DEFAULT_TOOL_NAMES.len(), 21);
-        assert_eq!(visible.len(), 21);
-        assert_eq!(mcp.len(), 21);
+        assert_eq!(tool_catalog().len(), 38);
+        assert_eq!(DEFAULT_TOOL_NAMES.len(), 22);
+        assert_eq!(visible.len(), 22);
+        assert_eq!(mcp.len(), 22);
         let names: Vec<&str> = mcp.iter().map(|tool| tool.name).collect();
         assert_eq!(names.as_slice(), DEFAULT_TOOL_NAMES);
         for &(name, path) in VISUAL_QUERY_PATHS {
