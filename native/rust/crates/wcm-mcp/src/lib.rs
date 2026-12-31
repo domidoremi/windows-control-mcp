@@ -3947,6 +3947,7 @@ mod tests {
         for (tool_name, args, expected_path, expected_flag) in [
             ("target.preview", json!({ "targetId": "x", "includeScreenshot": "false" }), "$.includeScreenshot", "captureAttempted"),
             ("target.preview", json!({ "targetId": "x", "includeScreenshot": true }), "$.includeScreenshot", "captureAttempted"),
+            ("target.preview", json!({ "targetId": " \t " }), "$.targetId", "liveReadAttempted"),
             ("automation.step", json!({ "resolve": { "kind": "point" }, "verify": { "unknown": 1 } }), "$.verify.unknown", "dispatched"),
             ("automation.step", json!({ "resolve": { "kind": "point" }, "verify": { "expected": { "a": 1 } } }), "$.verify.expected", "dispatched"),
             ("clipboard.set", json!({ "text": 1 }), "$.text", "wroteText"),

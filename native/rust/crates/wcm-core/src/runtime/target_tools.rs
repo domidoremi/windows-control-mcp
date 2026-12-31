@@ -7,6 +7,10 @@ use crate::types::{JsonObject, ToolDefinition};
 
 use super::Runtime;
 
+pub(super) const PREVIEW_TARGET_REQUIRED: &str = "target.preview requires a non-empty string targetId.";
+pub(super) const PREVIEW_NO_CAPTURE: &str =
+    "target.preview is read-only and does not capture screenshots; call screenshot.capture with targetId instead of includeScreenshot=true.";
+
 pub(super) fn mark_cached_preview(fields: &mut JsonObject) {
     fields.insert("previewOnly".into(), json!(true));
     fields.insert("cacheOnly".into(), json!(true));
@@ -708,7 +712,7 @@ impl Runtime {
                     tool,
                     started_at,
                     "$.targetId",
-                    "target.preview requires a non-empty string targetId.",
+                    PREVIEW_TARGET_REQUIRED,
                 );
             }
         };
@@ -719,7 +723,7 @@ impl Runtime {
                     tool,
                     started_at,
                     "$.includeScreenshot",
-                    "target.preview is read-only and does not capture screenshots; call screenshot.capture with targetId instead of includeScreenshot=true.",
+                    PREVIEW_NO_CAPTURE,
                 );
             }
             Some(_) => {

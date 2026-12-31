@@ -30,6 +30,8 @@ pub fn observation_schema_message(
     name: &str, issue: &crate::schema_validation::SchemaValidationIssue, root: &str,
 ) -> Option<String> {
     let message = match (name, issue.path.strip_prefix(root)?, issue.reason.as_str()) {
+        ("target.preview", ".targetId", _) => super::target_tools::PREVIEW_TARGET_REQUIRED,
+        ("target.preview", ".includeScreenshot", "const") => super::target_tools::PREVIEW_NO_CAPTURE,
         ("observe.snapshot" | "observe.events" | "observe.stop", ".sessionId", _) =>
             return Some(format!("{name} requires a non-empty string sessionId.")),
         ("observe.start", ".windowHandleHash", "required") => NATIVE_START_WINDOW_REQUIRED,

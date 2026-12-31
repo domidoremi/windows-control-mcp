@@ -2774,6 +2774,50 @@ mod tests {
     }
 
     #[test]
+    fn workflow_rejects_invalid_cached_previews_before_starting_a_session() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-target-preview");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let runtime = Runtime::new(env);
+        for (field, invalid, valid, reason, hint) in [
+            ("targetId", json!(""), json!("point:unknown"), "minLength", "non-empty string targetId"),
+            ("targetId", json!(" \t"), json!("point:unknown"), "pattern", "non-empty string targetId"),
+            ("includeScreenshot", json!(true), json!(false), "const", "screenshot.capture"),
+        ] {
+            let mut plan = json!({
+                "idempotencyKey":"preview-preflight",
+                "steps":[
+                    {"tool":"observe.start", "arguments":{"includeWindowSummary":false}},
+                    {"tool":"target.preview", "arguments":{"targetId":"point:unknown"}}
+                ]
+            });
+            plan["steps"][1]["arguments"][field] = invalid.clone();
+            for dry_run in [true, false] {
+                plan["dryRun"] = json!(dry_run);
+                let blocked = runtime.run_tool("workflow.run", &plan);
+                assert_eq!(blocked["error"]["code"], "validation_failed");
+                assert!(blocked["error"]["message"].as_str().unwrap().contains(hint));
+                let ev = &blocked["evidence"];
+                assert_eq!(ev["inputPath"], format!("$.steps[1].arguments.{field}"));
+                assert_eq!(ev["validationReason"], reason);
+                assert_eq!(ev["stepsRun"], 0);
+                assert_eq!(ev["captureAttempted"], false);
+                assert!(!dir.path().exists());
+                let state = runtime.state.read().unwrap();
+                assert!(state.sessions.is_empty() && state.in_flight_plans.is_empty() && state.cached_plans.is_empty());
+            }
+            // Repairing the arguments must not require the target to exist during preview.
+            plan["dryRun"] = json!(true);
+            plan["recoveryPatches"] = json!([{"stepIndex":1,"arguments":{(field):valid}}]);
+            assert_eq!(runtime.run_tool("workflow.run", &plan)["ok"], true);
+            plan["steps"][1]["arguments"][field] = valid;
+            plan["recoveryPatches"][0]["arguments"][field] = invalid;
+            assert_eq!(runtime.run_tool("workflow.run", &plan)["evidence"]["validationReason"], reason);
+        }
+    }
+
+    #[test]
     fn workflow_preflights_nested_automation_without_looking_up_receipts() {
         let dir = TestWorkflowRuntimeDirectory::new("workflow-automation-preflight");
         let mut env = crate::RuntimeEnv::new();
