@@ -234,10 +234,15 @@ pub fn inspect_entrypoint(paths: &EntryPaths) -> EntrypointInspection {
 
 pub fn normalize_path_text(input: &str) -> String {
     let windows_path = input.trim().replace('/', "\\");
-    strip_extended_prefix(Path::new(&windows_path))
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase()
+    let path = strip_extended_prefix(Path::new(&windows_path));
+    let text = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    // --root . can leave dot components in absolute commands and manifest paths.
+    // Keep relative commands, parent components and trailing separators distinct.
+    if path.is_absolute() && text.contains("/./") {
+        text.split_inclusive('/').filter(|part| *part != "./").collect()
+    } else {
+        text
+    }
 }
 
 pub fn args_match(actual: &[String], expected: &[String]) -> bool {

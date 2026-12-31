@@ -609,6 +609,39 @@ mod tests {
     }
 
     #[test]
+    fn client_config_accepts_dot_root_for_cargo_and_relative_override() -> Result<(), String> {
+        let root = make_temp_dir("dot-root")?;
+        seed_rust_repo(&root)?;
+        let config = root.join("client.json");
+        let exe = root.join("server.exe");
+        fs::write(&exe, b"fixture").map_err(|e| e.to_string())?;
+        let cargo = json!({
+            "command": "cargo",
+            "args": ["run", "--quiet", "--manifest-path", root.join("native/rust/Cargo.toml"),
+                "--bin", "windows-control-mcp-native"]
+        });
+        for (entry, override_path, valid) in [
+            (cargo, None, true),
+            (json!({"command": exe}), Some("./server.exe"), true),
+            (json!({"command": "./server.exe"}), Some("server.exe"), false),
+            (json!({"command": root.join("./server.exe/")}), Some("server.exe"), false),
+        ] {
+            let source = json!({"mcpServers":{"windows-control-mcp":entry}}).to_string();
+            fs::write(&config, source).map_err(|e| e.to_string())?;
+            let checked = check_client_config(ClientConfigOptions {
+                root: Some(root.join(".")),
+                config_path: Some(config.clone()),
+                entrypoint_path: override_path.map(PathBuf::from),
+                strict: true,
+                ..Default::default()
+            });
+            assert_eq!(checked.ok, valid, "{:?}", checked.issues);
+            assert_eq!(checked.has_windows_control_mcp, valid);
+        }
+        fs::remove_dir_all(root).map_err(|e| e.to_string())
+    }
+
+    #[test]
     fn client_config_checks_command_even_when_binary_is_missing() -> Result<(), String> {
         let temp = make_temp_dir("missing-binary")?;
         let config = temp.join("client.json");
