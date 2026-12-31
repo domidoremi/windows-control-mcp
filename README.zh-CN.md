@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.44.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.45.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -74,6 +74,7 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
    用 {"className":"#32770"} 按 Win32 窗口类名精确筛选，区分大小写，空格也参与匹配。可与 processId 和任一标题条件组合，窗口必须满足所有条件才占用 limit 名额。若可能匹配的窗口类名无法读取，classNameFilterComplete 和 observationCompleted 均为 false。
    应用重启、进程 ID 改变后，可用 {"processName":"notepad"} 查找窗口。填写窗口记录中的完整 processName（不含 .exe），仅 ASCII 字母忽略大小写，空格参与匹配。可与 processId、className 和一种标题条件组合。若可能匹配的进程名无法读取，该窗口不列出，processNameFilterComplete 和 observationCompleted 均为 false。
    要复查已知窗口，可向 `window.list` 传入 `{"windowHandleHash":"<windowHandleHash>","processId":42}`。哈希忽略首尾空白和 ASCII 字母大小写。无标题窗口需设置 `includeUntitled:true`。窗口句柄可能被复用，建议同时核对所属进程或类名。按哈希筛选的列表也能作为 `windowFromStep` 的来源。
+   窗口较多时，可先传 `{"processId":42,"limit":10,"evidenceLevel":"standard"}`。如果 `data.nextOffset` 为 10，下次保留原条件并加上 `"offset":10`。`offset` 默认为 0，只跳过已确认匹配的窗口。若有筛选条件无法完整判断，即使 `truncated=true` 也不返回 `nextOffset`。每次调用都重新枚举窗口，顺序可能变化。只有第一页可以为 `windowFromStep` 确认唯一匹配。
    使用以上任一筛选条件时，如果搜索完整且只有一个匹配项，默认摘要就会返回 summary.windowHandleHash。截断后只显示一行不算唯一匹配。进程退出后，Windows 可能复用其 ID。
    用 observe.waitFor 等待 window_present 或 window_absent 时，query 只接受 titleExact、titleContains、processId、className、processName 和 windowHandleHash，未知字段返回 validation_failed。未指定句柄时，标题、进程 ID、进程名或类名明确不匹配的窗口不占用 200 个候选名额。若标题无法读取且其他条件也无法排除该窗口，则不能确认目标不存在。
 2. 将标识传给 screenshot.capture，通常先使用 minimizedStrategy: "report_only"。使用结果前检查 ok、error 和帧可靠性。默认摘要的 summary.path 保留已保存 PNG 的完整路径。保存后内联读取失败时，检查 evidence.path 和 pngReadError。
