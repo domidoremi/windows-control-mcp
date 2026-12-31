@@ -1347,7 +1347,7 @@ impl Runtime {
             record_workflow_resource(&mut resource_ids, idx, &step.tool, &step_res);
             // Return only the handle, never the target payload. Unlike cleanup IDs,
             // these process-local references do not belong in the persistent audit.
-            if ok && step.tool == "target.resolve"
+            if ok && matches!(step.tool.as_str(), "target.resolve" | "observe.waitFor")
                 && let Some(id) = step_res["data"]["targetId"].as_str()
             {
                 target_ids.insert(idx.to_string(), json!(id));

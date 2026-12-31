@@ -1189,31 +1189,47 @@ fn check_workflow_wait_binding(hash: &str) {
     let runtime = Runtime::new(env);
     // The workflow never receives the fixture's hash. Check it on the registered subscription.
     let pid = std::process::id();
-    let result = runtime.run_tool("workflow.run", &json!({"steps":[
+    let mut plan = json!({"idempotencyKey":"wait-for-fixture", "steps":[
         {"tool":"observe.waitFor","arguments":{"condition":"window_present","timeoutMs":3000,
             "query":{"processId":pid,"className":format!("WcmNativeUiaEvents_{pid}")}}},
         {"tool":"observe.start","windowFromStep":0,"arguments":{
             "includeWindowSummary":false,"includeUiaEvents":true,"ttlMs":10000}},
+        {"tool":"observe.waitFor","sessionFromStep":1,"arguments":{
+            "condition":"uia_present","query":{"nameExact":"uia-event-initial"},"timeoutMs":3000}},
         {"tool":"observe.stop","sessionFromStep":1,"alwaysRun":true}
-    ]}));
+    ]});
+    let result = runtime.run_tool("workflow.run", &plan);
     if result["ok"] != true && let Some(id) = result["evidence"]["observationSessionIds"]["1"].as_str() {
         runtime.run_tool("observe.stop", &json!({"sessionId":id}));
     }
+    plan["replayOnly"] = json!(true);
+    let replay = runtime.run_tool("workflow.run", &plan);
     let audit = crate::audit::audit_log_path(runtime.env());
+    let log = std::fs::read_to_string(&audit);
     if audit.exists() {
         std::fs::remove_file(audit).unwrap();
     }
     std::fs::remove_dir(&dir).unwrap();
     assert_eq!(result["ok"], true, "{result:?}");
-    assert_eq!(result["data"]["stepsRun"], 3);
+    assert_eq!(result["data"]["stepsRun"], 4);
     let receipts = &result["evidence"]["stepReceipts"];
     assert_eq!(receipts["0"]["result"]["evidence"]["windowMatchCount"], 1);
     assert_eq!(receipts["0"]["windowBindingSatisfied"], true);
     assert_eq!(receipts["1"]["windowFromStep"], 0);
     assert_eq!(receipts["1"]["result"]["evidence"]["nativeUiaEvents"]["windowHandleHash"], hash);
-    let stop = &result["data"]["observationStops"]["2"];
+    let stop = &result["data"]["observationStops"]["3"];
     assert_eq!(stop["releasedBuffers"], true);
     assert_eq!(stop["nativeHandlerRemovalAcknowledged"], true);
+
+    let id = result["data"]["targetIds"]["2"].as_str().unwrap();
+    assert_eq!(result["data"]["targetIds"], json!({"2":id}));
+    assert_eq!(replay["data"]["targetIds"], json!({"2":id}));
+    assert_eq!(replay["evidence"]["stepsRun"], 0);
+    assert!(!log.unwrap().contains(id));
+    let preview = runtime.run_tool("target.preview", &json!({"targetId":id}));
+    assert_eq!(preview["ok"], true);
+    assert_eq!(preview["data"]["cacheOnly"], true);
+    assert_eq!(preview["data"]["target"]["windowHandleHash"], hash);
 }
 
 #[test]
