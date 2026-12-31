@@ -135,7 +135,9 @@ If `target.resolve` returns `stale_target` with `uiaFailureStage="target_readbac
 
 Check `isEnabled` and `isOffscreen` in each `target.list` row or resolved UIA target. `null` means the property could not be read as a boolean. These are snapshots: `target.preview` returns cached values. To wait for an enabled control, use `observe.waitFor` with `condition="uia_enabled"`.
 
-`offset` (0–1998, default 0) skips matching controls in breadth-first order after `controlType` filtering. Only `data.truncationReason="result_limit"` confirms another match and returns `data.nextOffset`. If it is 20, request the next page with the same window and filter: `{"windowHandleHash":"<windowHandleHash>","controlType":"Button","offset":20,"evidenceLevel":"standard"}`.
+Filter by `isEnabled`, `isOffscreen`, or both. For example, `{"windowHandleHash":"<windowHandleHash>","controlType":"Button","isEnabled":true,"isOffscreen":false,"evidenceLevel":"standard"}` requests enabled buttons that UIA reports as on-screen. This does not guarantee clickability. If an unknown state prevents deciding a match, the page ends with `data.truncationReason="state_unknown"`, `searchComplete=false` and no `nextOffset`. Remove the filter named by `evidence.unknownState` and restart at offset 0 to inspect those rows.
+
+`offset` (0–1998, default 0) skips matching controls in breadth-first order after all filters. Only `data.truncationReason="result_limit"` confirms another match and returns `data.nextOffset`. If it is 20, request the next page with the same window and filter: `{"windowHandleHash":"<windowHandleHash>","controlType":"Button","offset":20,"evidenceLevel":"standard"}`.
 
 Each call rescans the live UIA tree, so rows can repeat or be missed if the UI changes. Skipped controls still count toward time and traversal limits. `data.searchComplete` describes this scan, not the skipped rows. If it is false, a missing row does not establish absence, even when there is no `nextOffset`.
 

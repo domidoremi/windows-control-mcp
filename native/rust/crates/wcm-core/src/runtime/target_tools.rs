@@ -92,13 +92,17 @@ impl Runtime {
 
     pub(super) fn target_list(
         &self, tool: &ToolDefinition, started_at: i64, args: &Value,
-        list: impl FnOnce(&str, Option<&str>, usize, usize, u64) -> Result<(Vec<Value>, JsonObject), ProviderError>,
+        list: impl FnOnce(&str, uia::ControlFilter<'_>, usize, usize, u64) -> Result<(Vec<Value>, JsonObject), ProviderError>,
     ) -> JsonObject {
         if let Some(invalid) = window_read_validation_failure(tool, started_at, args) {
             return invalid;
         }
         let window = args["windowHandleHash"].as_str().expect("validated window scope").trim();
-        let filter = args["controlType"].as_str().map(str::trim);
+        let filter = uia::ControlFilter {
+            control_type: args["controlType"].as_str().map(str::trim),
+            is_enabled: args["isEnabled"].as_bool(),
+            is_offscreen: args["isOffscreen"].as_bool(),
+        };
         let offset = args["offset"].as_f64().unwrap_or(0.0) as usize;
         let limit = args["limit"].as_f64().unwrap_or(20.0) as usize;
         let timeout = args["timeoutMs"].as_f64().unwrap_or(1000.0) as u64;
@@ -2876,11 +2880,14 @@ mod tests {
             (json!({"windowHandleHash":" fixture "}), (None, 0, 20, 1000)),
             (json!({"windowHandleHash":"fixture", "offset":5.0, "limit":1.0, "timeoutMs":50}), (None, 5, 1, 50)),
             (json!({"windowHandleHash":"fixture", "limit":50, "timeoutMs":5000.0,
-                "controlType":" Button "}), (Some("Button"), 0, 50, 5000)),
+                "controlType":" Button ", "isEnabled":true, "isOffscreen":false}), (Some("Button"), 0, 50, 5000)),
+            (json!({"windowHandleHash":"fixture", "isEnabled":false}), (None, 0, 20, 1000)),
         ] {
-            let result = runtime.target_list(&tool, crate::result::now_ms(), &args, |window, kind, offset, limit, timeout| {
+            let result = runtime.target_list(&tool, crate::result::now_ms(), &args, |window, filter, offset, limit, timeout| {
                 assert_eq!(window, "fixture");
-                assert_eq!((kind, offset, limit, timeout), expected);
+                assert_eq!((filter.control_type, offset, limit, timeout), expected);
+                assert_eq!(json!(filter.is_enabled), args["isEnabled"]);
+                assert_eq!(json!(filter.is_offscreen), args["isOffscreen"]);
                 let controls = vec![json!({"name":"Fixture label", "runtimeIdHash":"abc"})];
                 let evidence = json!({"searchComplete":false, "truncated":true, "truncationReason":"timeout",
                     "dispatched":false, "captureAttempted":false});

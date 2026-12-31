@@ -730,9 +730,15 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                         "type": "string", "minLength": 1, "pattern": "\\S",
                         "description": "Match a UIA control type exactly, ignoring ASCII case as in target.resolve."
                     },
+                    "isEnabled": {
+                        "type": "boolean", "description": "Match the observed UIA enabled state. Omit to include any state."
+                    },
+                    "isOffscreen": {
+                        "type": "boolean", "description": "Match the observed UIA offscreen state. False does not guarantee visibility or clickability."
+                    },
                     "offset": {
                         "type": "integer", "minimum": 0, "maximum": crate::providers::uia::MAX_LIST_OFFSET, "default": 0,
-                        "description": "Skip this many matching controls in breadth-first order after controlType filtering. Skipped nodes still consume time and traversal budgets. A partial search without nextOffset cannot establish absence."
+                        "description": "Skip matching controls in breadth-first order after all filters. Skipped nodes consume traversal budgets. An unknown state that prevents deciding a match stops the page with state_unknown and no nextOffset. A partial search cannot establish absence."
                     },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 },
                     "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 1000 }
