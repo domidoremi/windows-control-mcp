@@ -530,11 +530,18 @@ mod imp {
     pub(crate) fn ocr_find_with_target(
         query: &JsonObject, target: VisualCapture<'_>,
     ) -> Result<JsonObject, ProviderError> {
+        observe_ocr(|| ocr_find_in_window_dispatch(query, target).map(|payload| ((), payload)))
+            .map(|(_, payload)| payload)
+    }
+
+    fn observe_ocr<T>(
+        run: impl FnOnce() -> Result<(T, JsonObject), ProviderError>,
+    ) -> Result<(T, JsonObject), ProviderError> {
         let before = crate::providers::window::SessionSnapshot::capture();
-        let mut result = ocr_find_in_window_dispatch(query, target);
+        let mut result = run();
         let observation = crate::providers::window::SessionSnapshot::capture().observation_since(before);
         let payload = match &mut result {
-            Ok(payload) => payload,
+            Ok((_, payload)) => payload,
             Err(err) => {
                 err.payload.entry("route".to_string()).or_insert(json!("winrt-ocr"));
                 for key in ["ocrRecognitionAttempted", "ocrRecognitionCompleted", "ocrResultDelivered"] {
@@ -556,24 +563,121 @@ mod imp {
         result
     }
 
+    fn ocr_validation_error(input_path: &str, degraded_reason: &str, message: &str) -> ProviderError {
+        let mut payload = JsonObject::new();
+        payload.insert("ok".to_string(), json!(false));
+        payload.insert("code".to_string(), json!("validation_failed"));
+        payload.insert("route".to_string(), json!("winrt-ocr"));
+        payload.insert("inputPath".to_string(), json!(input_path));
+        payload.insert("degradedReason".to_string(), json!(degraded_reason));
+        payload.insert("message".to_string(), json!(message));
+        crate::providers::screenshot::mark_capture_not_attempted(&mut payload);
+        payload.insert("minimizedWakeAttempted".to_string(), json!(false));
+        payload.insert("minimizedWakeApplied".to_string(), json!(false));
+        payload.insert("wokeFromMinimized".to_string(), json!(false));
+        ProviderError::new("validation_failed", message, payload)
+    }
+
+    struct WindowRecognition {
+        ocr: OcrFrameResult,
+        region: Option<CaptureRegion>,
+        left: i32,
+        top: i32,
+        evidence: JsonObject,
+    }
+
+    fn recognize_window(
+        target: VisualCapture<'_>, window_hash: &str, options: CaptureOptions, language: Option<&str>,
+        region: Option<&Value>, region_path: &str,
+    ) -> Result<WindowRecognition, ProviderError> {
+        let region = region.map(|value| CaptureRegion::parse(value, region_path))
+            .transpose().map_err(|path| ocr_validation_error(
+                &path, "ocr_region_invalid", &format!(
+                    "OCR {} requires nonnegative integer offsets and positive integer dimensions.",
+                    region_path.trim_start_matches("$."),
+                ),
+            ))?;
+        let mut frame = target.capture(window_hash, options)?;
+        // Record full capture dimensions and byte count before compacting the owned pixels.
+        let mut evidence = JsonObject::new();
+        frame.attach_capture_evidence(&mut evidence);
+        if let Some(region) = region {
+            evidence.insert("ocrRegion".into(), json!(region));
+        }
+        let with_capture = |mut err: ProviderError| {
+            for (key, value) in &evidence {
+                err.payload.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+            err
+        };
+        let (width, height) = if let Some(region) = region {
+            region.crop_for_recognition(frame.width, frame.height, &mut frame.rgba).map_err(|mut err| {
+                if err.code == "validation_failed" {
+                    err.payload.insert("inputPath".into(), json!(region_path));
+                }
+                with_capture(err)
+            })?;
+            (region.width, region.height)
+        } else {
+            (frame.width, frame.height)
+        };
+        let (ocr, cleanup) = recognize_rgba_buffer_with_cleanup(&frame.rgba, width, height, language)
+            .map_err(with_capture)?;
+        attach_ocr_recognition_evidence(&mut evidence, &cleanup);
+        evidence.insert("language".into(), json!(ocr.language));
+        Ok(WindowRecognition { ocr, region, left: frame.left, top: frame.top, evidence })
+    }
+
+    pub(crate) fn ocr_read_window(query: &JsonObject) -> Result<(Vec<Value>, JsonObject), ProviderError> {
+        observe_ocr(|| {
+            let started = Instant::now();
+            let hash = query.get("windowHandleHash").and_then(Value::as_str).map(str::trim)
+                .filter(|hash| !hash.is_empty()).ok_or_else(|| ocr_validation_error(
+                    "$.windowHandleHash", "ocr_query_window_handle_hash_invalid", "ocr.read requires windowHandleHash.",
+                ))?;
+            let recognition = recognize_window(
+                VisualCapture::Single, hash, CaptureOptions::default(),
+                query.get("language").and_then(Value::as_str), query.get("region"), "$.region",
+            )?;
+            let (lines, mut metadata) = ocr_read_page(recognition, query);
+            metadata.insert("latencyMs".into(), json!(started.elapsed().as_millis() as u64));
+            Ok((lines, metadata))
+        })
+    }
+
+    fn ocr_read_page(recognition: WindowRecognition, query: &JsonObject) -> (Vec<Value>, JsonObject) {
+        let WindowRecognition { ocr, region, left, top, mut evidence } = recognition;
+        // The tool schema accepts integral JSON numbers including 1.0.
+        let offset = query.get("offset").and_then(Value::as_f64).unwrap_or(0.0) as usize;
+        let limit = query.get("limit").and_then(Value::as_f64).unwrap_or(20.0) as usize;
+        let lines: Vec<Value> = ocr.lines.iter().enumerate().skip(offset).take(limit).map(|(index, line)| {
+            let (frame, screen) = project_match_bounds(line.rect, region, left, top);
+            let end = line.text.char_indices().nth(512).map(|(pos, _)| pos);
+            json!({
+                "index":index, "text":&line.text[..end.unwrap_or(line.text.len())], "textTruncated":end.is_some(),
+                "frameBounds":frame.to_bounds_object(), "bounds":screen.to_bounds_object(),
+            })
+        }).collect();
+        evidence.insert("provider".into(), json!("windows-rust"));
+        evidence.insert("route".into(), json!("winrt-ocr"));
+        let next = offset + lines.len();
+        evidence.insert("totalLines".into(), json!(ocr.lines.len()));
+        evidence.insert("offset".into(), json!(offset));
+        evidence.insert("limitedTo".into(), json!(limit));
+        evidence.insert("truncated".into(), json!(next < ocr.lines.len()));
+        if next < ocr.lines.len() {
+            evidence.insert("nextOffset".into(), json!(next));
+        }
+        evidence.insert("textTruncated".into(), json!(lines.iter().any(|line| line["textTruncated"] == true)));
+        evidence.insert("observationCompleted".into(), json!(true));
+        evidence.insert("observationStatus".into(), json!("read"));
+        (lines, evidence)
+    }
+
     fn ocr_find_in_window_dispatch(
         query: &JsonObject, target: VisualCapture<'_>,
     ) -> Result<JsonObject, ProviderError> {
         let started = Instant::now();
-        let ocr_validation_error = |input_path: &str, degraded_reason: &str, message: &str| {
-            let mut payload = JsonObject::new();
-            payload.insert("ok".to_string(), json!(false));
-            payload.insert("code".to_string(), json!("validation_failed"));
-            payload.insert("route".to_string(), json!("winrt-ocr"));
-            payload.insert("inputPath".to_string(), json!(input_path));
-            payload.insert("degradedReason".to_string(), json!(degraded_reason));
-            payload.insert("message".to_string(), json!(message));
-            crate::providers::screenshot::mark_capture_not_attempted(&mut payload);
-            payload.insert("minimizedWakeAttempted".to_string(), json!(false));
-            payload.insert("minimizedWakeApplied".to_string(), json!(false));
-            payload.insert("wokeFromMinimized".to_string(), json!(false));
-            ProviderError::new("validation_failed", message, payload)
-        };
 
         let window_hash = match query.get("windowHandleHash") {
             Some(Value::String(raw)) if !raw.trim().is_empty() => raw.trim(),
@@ -692,31 +796,9 @@ mod imp {
             })?,
         };
 
-        let region = query.get("region").map(|value| CaptureRegion::parse(value, "$.query.region"))
-            .transpose().map_err(|path| ocr_validation_error(
-                &path, "ocr_region_invalid", "OCR query.region requires nonnegative integer offsets and positive integer dimensions.",
-            ))?;
-        let mut frame = target.capture(window_hash, capture_options)?;
-        // Record full capture dimensions and byte count before compacting the owned pixels.
-        let mut capture = JsonObject::new();
-        frame.attach_capture_evidence(&mut capture);
-        if let Some(region) = region {
-            capture.insert("ocrRegion".into(), json!(region));
-        }
-        let with_capture = |mut err: ProviderError| {
-            for (key, value) in &capture {
-                err.payload.entry(key.clone()).or_insert_with(|| value.clone());
-            }
-            err
-        };
-        let (width, height) = if let Some(region) = region {
-            region.crop_for_recognition(frame.width, frame.height, &mut frame.rgba).map_err(with_capture)?;
-            (region.width, region.height)
-        } else {
-            (frame.width, frame.height)
-        };
-        let (ocr, cleanup) = recognize_rgba_buffer_with_cleanup(&frame.rgba, width, height, language)
-            .map_err(with_capture)?;
+        let WindowRecognition { ocr, region, left, top, evidence } = recognize_window(
+            target, window_hash, capture_options, language, query.get("region"), "$.query.region",
+        )?;
         let matches = find_ocr_matches(&ocr, text, mode, case_sensitive);
         let Some(chosen) = matches.get(occurrence) else {
             let mut payload = JsonObject::new();
@@ -728,11 +810,9 @@ mod imp {
             payload.insert("ok".to_string(), json!(false));
             payload.insert("code".to_string(), json!("target_not_found"));
             payload.insert("route".to_string(), json!("winrt-ocr"));
-            payload.extend(capture);
-            attach_ocr_recognition_evidence(&mut payload, &cleanup);
+            payload.extend(evidence);
             payload.insert("observationCompleted".to_string(), json!(true));
             payload.insert("observationStatus".to_string(), json!("not_found"));
-            payload.insert("language".to_string(), json!(ocr.language));
             payload.insert("matchCount".to_string(), json!(matches.len()));
             payload.insert("occurrence".to_string(), json!(occurrence));
             payload.insert(
@@ -743,7 +823,7 @@ mod imp {
             return Err(ProviderError::new("target_not_found", message, payload));
         };
 
-        let (frame_rect, screen_rect) = project_match_bounds(chosen.rect, region, frame.left, frame.top);
+        let (frame_rect, screen_rect) = project_match_bounds(chosen.rect, region, left, top);
         let target_id = format!("ocr:{}", trace_id());
         let mut target = JsonObject::new();
         target.insert("targetId".to_string(), json!(target_id));
@@ -755,9 +835,7 @@ mod imp {
         target.insert("occurrence".to_string(), json!(occurrence));
         target.insert("matchCount".to_string(), json!(matches.len()));
         target.insert("score".to_string(), json!(chosen.score));
-        target.insert("language".to_string(), json!(ocr.language));
-        target.extend(capture.clone());
-        attach_ocr_recognition_evidence(&mut target, &cleanup);
+        target.extend(evidence.clone());
         target.insert("bounds".to_string(), Value::Object(screen_rect.to_bounds_object()));
         target.insert(
             "frameBounds".to_string(),
@@ -768,11 +846,9 @@ mod imp {
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
         out.insert("route".to_string(), json!("winrt-ocr"));
-        out.extend(capture);
-        attach_ocr_recognition_evidence(&mut out, &cleanup);
+        out.extend(evidence);
         out.insert("observationCompleted".to_string(), json!(true));
         out.insert("observationStatus".to_string(), json!("found"));
-        out.insert("language".to_string(), json!(ocr.language));
         out.insert("matchCount".to_string(), json!(matches.len()));
         out.insert("occurrence".to_string(), json!(occurrence));
         out.insert("latencyMs".to_string(), json!(started.elapsed().as_millis() as u64));
@@ -866,6 +942,76 @@ mod imp {
                 recognition
             };
             complete_ocr_recognition(result, cleanup.snapshot())
+        }
+
+        #[test]
+        fn ocr_read_pages_preserve_line_indices_unicode_and_full_frame_coordinates() {
+            let exact = "汉🦀".repeat(256);
+            let sample = |text: String| OcrLineBox {
+                text, rect: OcrRect { left: 8, top: 5, width: 45, height: 12 }, words: Vec::new(),
+            };
+            let mut ocr = sample_recognition();
+            ocr.lines = vec![sample("first".into()), sample(exact.clone()), sample(format!("{exact}尾")), sample("last".into())];
+            let recognition = WindowRecognition {
+                ocr, left: -140, top: -80, evidence: JsonObject::new(),
+                region: Some(CaptureRegion { left: 20, top: 30, width: 100, height: 60 }),
+            };
+            let query = json!({"offset":1.0, "limit":2.0});
+            let (lines, metadata) = ocr_read_page(recognition, query.as_object().unwrap());
+            assert_eq!(metadata["totalLines"], 4);
+            assert_eq!(metadata["nextOffset"], 3);
+            assert_eq!(metadata["textTruncated"], true);
+            assert_eq!(lines.len(), 2);
+            for (i, line) in lines.iter().enumerate() {
+                assert_eq!(line["index"], i + 1);
+                assert_eq!(line["text"], exact);
+                assert_eq!(line["textTruncated"], i == 1);
+                assert_eq!(line["frameBounds"]["left"], 28);
+                assert_eq!(line["frameBounds"]["top"], 35);
+                assert_eq!(line["bounds"]["left"], -112);
+                assert_eq!(line["bounds"]["top"], -45);
+            }
+            let diagnostics = serde_json::to_string(&metadata).unwrap();
+            for text in ["Save", "first", "汉", "last"] {
+                assert!(!diagnostics.contains(text));
+            }
+        }
+
+        #[test]
+        fn ocr_read_empty_default_and_past_end_pages_are_complete_observations() {
+            for (count, query, returned, next) in [
+                (0, json!({}), 0, None),
+                (21, json!({}), 20, Some(20)),
+                (21, json!({"offset":20}), 1, None),
+                (1, json!({"offset":u32::MAX}), 0, None),
+            ] {
+                let mut ocr = sample_recognition();
+                ocr.lines = vec![OcrLineBox {
+                    text: "sample".into(), words: Vec::new(),
+                    rect: OcrRect { left: 1, top: 2, width: 10, height: 9 },
+                }; count];
+                let recognition = WindowRecognition { ocr, region: None, left: 0, top: 0, evidence: JsonObject::new() };
+                let (lines, metadata) = ocr_read_page(recognition, query.as_object().unwrap());
+                assert_eq!(lines.len(), returned);
+                assert_eq!(metadata["totalLines"], count);
+                assert_eq!(metadata["limitedTo"], 20);
+                assert_eq!(metadata["truncated"], next.is_some());
+                assert_eq!(metadata.get("nextOffset").cloned(), next.map(Value::from));
+                assert_eq!(metadata["textTruncated"], false);
+                assert_eq!(metadata["observationCompleted"], true);
+                assert!(!metadata.contains_key("target"));
+            }
+        }
+
+        #[test]
+        fn ocr_read_invalid_region_uses_flat_path_without_capture() {
+            let query = json!({"windowHandleHash":"fixture", "region":{"left":0,"top":0,"width":1.5,"height":8}});
+            let error = ocr_read_window(query.as_object().unwrap()).unwrap_err();
+            assert_eq!(error.code, "validation_failed");
+            assert_eq!(error.payload["inputPath"], "$.region.width");
+            assert_eq!(error.payload["captureAttempted"], false);
+            assert_eq!(error.payload["ocrRecognitionAttempted"], false);
+            assert_eq!(error.payload["dispatched"], false);
         }
 
         #[test]
@@ -1160,7 +1306,16 @@ mod imp {
 #[cfg(windows)]
 pub use imp::{ocr_find_in_window, recognize_rgba_buffer};
 #[cfg(windows)]
-pub(crate) use imp::ocr_find_with_target;
+pub(crate) use imp::{ocr_find_with_target, ocr_read_window};
+
+#[cfg(not(windows))]
+pub(crate) fn ocr_read_window(
+    _query: &JsonObject,
+) -> Result<(Vec<serde_json::Value>, JsonObject), crate::providers::ProviderError> {
+    Err(crate::providers::ProviderError::unavailable(
+        "WinRT OCR provider is only available on Windows.",
+    ))
+}
 
 #[cfg(not(windows))]
 pub fn ocr_find_in_window(
@@ -1531,6 +1686,20 @@ mod tests {
                 assert!(full.abs_diff(part) < 12, "{space}.{axis}: {full} vs {part}");
             }
         }
+
+        q.remove("text");
+        let (lines, metadata) = ocr_read_window(&q).unwrap();
+        assert!(lines.iter().any(|line| line["text"].as_str().unwrap().to_ascii_uppercase().contains("HELLO")));
+        assert_eq!(metadata["ocrRegion"], q["region"]);
+        assert_eq!(metadata["captureFrameDimensions"], *size);
+        assert_eq!(metadata["minimizedStrategy"], "report_only");
+        assert_eq!(metadata["ocrResultDelivered"], true);
+        assert!(metadata["ocrCleanup"].is_object());
+        for key in ["captureCursorRequested", "minimizedWakeAttempted", "dispatched", "verified"] {
+            assert_eq!(metadata[key], false, "{key}");
+        }
+        assert!(!metadata.contains_key("target"));
+        assert!(!serde_json::to_string(&metadata).unwrap().to_ascii_uppercase().contains("HELLO"));
 
         resources.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         resources.worker.take().unwrap().join().unwrap();

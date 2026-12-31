@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.32.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.35.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -74,7 +74,7 @@ The check recognizes `windows-control-mcp-native.exe` in this project’s `nativ
    Use {"className":"#32770"} for an exact Win32 class name (case and spaces matter). Combine it with processId and either title filter. Only windows matching all filters count toward limit. An unreadable class on a possible match sets classNameFilterComplete=false and observationCompleted=false.
    Use {"processName":"notepad"} to find an app again after its process ID changes. Match the entire processName from a window row (no .exe); only ASCII letters ignore case and spaces are significant. Combine it with processId, className and one title filter. A possible match with an unreadable process name is omitted and sets processNameFilterComplete=false and observationCompleted=false.
    With any of these filters, a complete search with exactly one match returns summary.windowHandleHash even at the default evidence level. A truncated page with one row is not a unique match. Windows can reuse process IDs after exit.
-   For observe.waitFor with window_present or window_absent, query accepts only titleExact, titleContains, processId, className, processName and windowHandleHash. Unknown fields return validation_failed. Without a handle, known title, process ID or class mismatches do not count toward the 200 candidates. An unreadable title prevents confirming absence unless another selector rules out that window.
+   For observe.waitFor with window_present or window_absent, query accepts only titleExact, titleContains, processId, className, processName and windowHandleHash. Unknown fields return validation_failed. Without a handle, known title, process ID, process name or class mismatches do not count toward the 200 candidates. An unreadable title prevents confirming absence unless another selector rules out that window.
 2. Call screenshot.capture with the hash, usually using minimizedStrategy: "report_only" first. Check ok, error and frame reliability before using the result. The default summary keeps the full saved PNG path in summary.path. If inline readback fails after saving, inspect evidence.path and pngReadError.
    By default, window and DOM captures in the same runtime share a one-second cooldown starting at capture completion. On budget_exceeded, wait at least evidence.retryAfterMs milliseconds before retrying just the screenshot. If evidence.degradedReason is screenshot_in_progress, the previous capture is still running and the remaining wait is unknown.
 
@@ -87,6 +87,10 @@ To crop a native window, pass `region` to `screenshot.capture`, e.g. `{"windowHa
 The full-frame capture budget still applies. Only the cropped PNG is saved or sent inline. `captureRegion` reports the relative offsets and size; the result’s `left` and `top` give the crop’s top-left corner in screen coordinates. `pngDimensions` describes the output and `captureFrameDimensions` the full frame. An all-black crop is marked unreliable. Cropping does not guarantee that sensitive information is excluded.
 
 In `automation.step`, set `verify.screenshot=true` and pass the same rectangle as `verify.region` (non-DOM targets only). For `point` and `window-region`, supply `resolve.windowHandleHash` or a window-scoped `resolve.sessionId`. The crop uses physical pixels from the top-left of the actual native window frame captured after the action. A capture failure does not undo the action. Check the action result and retry only the capture. The saved rectangle appears in `savedScreenshot.captureRegion` or, in a workflow, `savedScreenshots[index].captureRegion`.
+
+To read text without a search term, call `ocr.read` directly with `{"windowHandleHash":"<windowHandleHash>","region":{"left":20,"top":40,"width":320,"height":180},"evidenceLevel":"standard"}`. Use a hash from `window.list`. Omit `region` for the whole frame or set `language` to an installed OCR language tag. This does not wake the window, save a screenshot or create a target. The default summary and workflow receipts omit recognized text.
+
+Each entry in `data.lines` has a zero-based `index`, `text` (up to 512 Unicode scalar values), `textTruncated`, full-frame `frameBounds` and screen `bounds`. `totalLines` counts all recognized lines; `count` is the page size. Set `limit` to 1–50 (default 20) and pass `nextOffset` as `offset` when present. Each page captures again, so lines can repeat or be skipped if the view changes. No recognized lines does not prove the window is blank.
 
 To limit OCR to part of a window, set `query.region` in `target.resolve` or `automation.step.resolve` (with `kind` set to `ocr` or `text`), or in `observe.waitFor` for `text_present` or `text_absent`. Example for `target.resolve`: `{"kind":"ocr","query":{"windowHandleHash":"<windowHandleHash>","text":"Save","region":{"left":20,"top":40,"width":320,"height":180}},"evidenceLevel":"standard"}`.
 

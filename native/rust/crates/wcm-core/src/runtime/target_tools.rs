@@ -44,20 +44,58 @@ fn incomplete_uia_target(mut payload: JsonObject) -> ProviderError {
     ProviderError::new("provider_unavailable", "UIA returned no usable target ID.", payload)
 }
 
+fn window_read_validation_failure(tool: &ToolDefinition, started_at: i64, args: &Value) -> Option<JsonObject> {
+    let issue = crate::schema_validation::validate_against_schema(args, &tool.input_schema, "$")?;
+    let mut ev = JsonObject::new();
+    super::populate_pre_dispatch_validation_evidence(tool, args, &issue.path, &mut ev);
+    ev.insert("inputPath".into(), json!(issue.path));
+    ev.insert("validationReason".into(), json!(issue.reason));
+    ev.insert("expected".into(), issue.expected);
+    Some(failure(tool, started_at, "validation_failed",
+        format!("Invalid {} argument at {}.", tool.name, issue.path),
+        "Supply windowHandleHash from window.list and check the indicated field.", ev, false))
+}
+
 impl Runtime {
+    pub(super) fn ocr_read(
+        &self, tool: &ToolDefinition, started_at: i64, args: &Value,
+        read: impl FnOnce(&JsonObject) -> Result<(Vec<Value>, JsonObject), ProviderError>,
+    ) -> JsonObject {
+        if let Some(invalid) = window_read_validation_failure(tool, started_at, args) {
+            return invalid;
+        }
+        let (lines, mut evidence) = match read(args.as_object().expect("validated OCR request")) {
+            Ok(page) => page,
+            Err(mut err) => {
+                err.payload.insert("targetStored".into(), json!(false));
+                let next = match err.code.as_str() {
+                    "target_not_found" => "Refresh window.list and use a current windowHandleHash.",
+                    "validation_failed" => "Check the requested region against the captured window dimensions.",
+                    _ => "Check window visibility, frame reliability and Windows OCR language availability.",
+                };
+                return self.windows_provider_failure(tool, started_at, &err, next);
+            }
+        };
+        let mut data = JsonObject::new();
+        data.insert("windowHandleHash".into(), json!(args["windowHandleHash"].as_str().unwrap().trim()));
+        data.insert("count".into(), json!(lines.len()));
+        for key in ["language", "ocrRegion", "offset", "limitedTo", "totalLines", "truncated", "nextOffset", "textTruncated"] {
+            if let Some(value) = evidence.get(key) {
+                data.insert(key.into(), value.clone());
+            }
+        }
+        // Keep recognized text out of evidence, summaries and workflow receipts.
+        data.insert("lines".into(), Value::Array(lines));
+        evidence.insert("targetStored".into(), json!(false));
+        success(tool, started_at, data, evidence)
+    }
+
     pub(super) fn target_list(
         &self, tool: &ToolDefinition, started_at: i64, args: &Value,
         list: impl FnOnce(&str, Option<&str>, usize, usize, u64) -> Result<(Vec<Value>, JsonObject), ProviderError>,
     ) -> JsonObject {
-        if let Some(issue) = crate::schema_validation::validate_against_schema(args, &tool.input_schema, "$") {
-            let mut ev = JsonObject::new();
-            super::populate_pre_dispatch_validation_evidence(tool, args, &issue.path, &mut ev);
-            ev.insert("inputPath".into(), json!(issue.path));
-            ev.insert("validationReason".into(), json!(issue.reason));
-            ev.insert("expected".into(), issue.expected);
-            return failure(tool, started_at, "validation_failed",
-                format!("Invalid target.list argument at {}.", issue.path),
-                "Supply windowHandleHash from window.list and check the indicated field.", ev, false);
+        if let Some(invalid) = window_read_validation_failure(tool, started_at, args) {
+            return invalid;
         }
         let window = args["windowHandleHash"].as_str().expect("validated window scope").trim();
         let filter = args["controlType"].as_str().map(str::trim);
@@ -2775,6 +2813,58 @@ fn frame_diff_observation(before: &screenshot::InMemoryFrame, after: &screenshot
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ocr_read_returns_text_only_in_detailed_data_and_keeps_page_progress() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("ocr.read").unwrap();
+        let args = json!({"windowHandleHash":" fixture ", "offset":3, "limit":1, "language":"en-US",
+            "region":{"left":1, "top":0, "width":40, "height":10}});
+        let raw = runtime.ocr_read(&tool, crate::result::now_ms(), &args, |query| {
+            assert_eq!(query, args.as_object().unwrap());
+            let lines = vec![json!({"text":"Private label", "index":3, "textTruncated":true})];
+            let ev = json!({"totalLines":5, "truncated":true, "offset":3, "limitedTo":1, "nextOffset":4,
+                "textTruncated":true, "language":"en-US", "ocrRegion":query["region"], "ocrResultDelivered":true});
+            Ok((lines, ev.as_object().unwrap().clone()))
+        });
+        for level in ["standard", "debug", "summary"] {
+            let result = crate::result::apply_evidence_level(raw.clone(), Some(level), None);
+            assert_eq!(result["ok"], true);
+            let summary = &result["summary"];
+            assert_eq!(summary["windowHandleHash"], "fixture");
+            assert_eq!(summary["nextOffset"], 4);
+            assert_eq!(summary["count"], 1);
+            assert_eq!(summary["totalLines"], 5);
+            assert_eq!(summary["textTruncated"], true);
+            assert_eq!(summary["ocrRegion"], args["region"]);
+            assert_eq!(result["evidence"]["targetStored"], false);
+            assert!(!summary.to_string().contains("Private label"));
+            assert!(!result["evidence"].to_string().contains("Private label"));
+            if level == "summary" {
+                assert!(!result.contains_key("data"));
+            } else {
+                assert_eq!(result["data"]["lines"][0]["text"], "Private label");
+            }
+        }
+    }
+
+    #[test]
+    fn ocr_read_rejects_bad_scope_and_distinguishes_failed_recognition_from_empty_pages() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("ocr.read").unwrap();
+        let bad = runtime.ocr_read(&tool, crate::result::now_ms(), &json!({"windowHandleHash":"  "}), |_| panic!());
+        assert_eq!(bad["evidence"]["inputPath"], "$.windowHandleHash");
+        assert_eq!(bad["evidence"]["captureAttempted"], false);
+        assert_eq!(bad["evidence"]["ocrRecognitionAttempted"], false);
+        let failed = runtime.ocr_read(&tool, crate::result::now_ms(), &json!({"windowHandleHash":"sample"}), |_| {
+            let evidence = json!({"captureProduced":true, "ocrResultDelivered":false, "dispatched":false});
+            Err(ProviderError::new("provider_unavailable", "Recognition failed", evidence.as_object().unwrap().clone()))
+        });
+        assert_eq!(failed["error"]["code"], "provider_unavailable");
+        assert_eq!(failed["evidence"]["captureProduced"], true);
+        assert_eq!(failed["evidence"]["ocrResultDelivered"], false);
+        assert!(!failed.contains_key("data"));
+    }
 
     #[test]
     fn target_list_scopes_the_provider_without_caching_or_summarizing_labels() {

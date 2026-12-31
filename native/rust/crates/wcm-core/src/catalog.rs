@@ -30,6 +30,7 @@ pub const DEFAULT_TOOL_NAMES: &[&str] = &[
     "action.scroll",
     "action.interact",
     "screenshot.capture",
+    "ocr.read",
     "window.list",
     "window.active",
     "window.isolation",
@@ -303,6 +304,27 @@ pub(crate) static CAPTURE_REGION_SCHEMA: LazyLock<JsonObject> = LazyLock::new(||
     schema.insert("description".into(), json!("Optional rectangle in physical pixels from the top-left of the actual captured window frame. The entire rectangle must fit; out-of-bounds regions are rejected, not clipped. Capture still uses the full-frame budget. Only the selected pixels appear in the saved and inline PNG. Not supported for DOM targets."));
     schema
 });
+
+fn ocr_read_schema() -> JsonObject {
+    let mut region = CAPTURE_REGION_SCHEMA.clone();
+    region.insert("description".into(), json!("Recognize only this rectangle in physical pixels from the captured frame's top left. The entire frame is captured first. The rectangle must fit inside the frame. Line frameBounds remain relative to the full frame, not this region."));
+    object_schema(json!({
+        "windowHandleHash": {
+            "type": "string", "minLength": 1, "pattern": "\\S",
+            "description": "Required window scope from window.list."
+        },
+        "language": {
+            "type": "string", "minLength": 1, "pattern": "\\S",
+            "description": "Optional Windows OCR language tag, for example en-US."
+        },
+        "region": region,
+        "offset": {
+            "type": "integer", "minimum": 0, "maximum": u32::MAX, "default": 0,
+            "description": "Skip this many recognized lines. Pass nextOffset as offset to continue. Each page captures and recognizes the window again; changed content can skip or repeat lines."
+        },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
+    }), &["windowHandleHash"])
+}
 
 fn window_selector_schema(mut properties: Value) -> JsonObject {
     properties["processName"] = json!({
@@ -898,6 +920,17 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 }),
                 &[],
             ),
+        },
+        ToolDefinition {
+            name: "ocr.read",
+            title: "Read Window Text",
+            description: "Read OCR lines from one capture of an explicit window without waking it, saving a screenshot or creating a target. Use evidenceLevel=standard or debug for data.lines; summary omits line text. Each line includes index, text (up to 512 Unicode scalar values), textTruncated, frameBounds in full-frame pixels and bounds in screen coordinates.",
+            capability: "ocr.read",
+            provider: "windows-rust",
+            risk: ToolRisk::Read,
+            default_visible: true,
+            enable_env: None,
+            input_schema: ocr_read_schema(),
         },
         ToolDefinition {
             name: "window.list",
@@ -1786,10 +1819,10 @@ mod tests {
         let env = RuntimeEnv::new();
         let visible = list_visible_tool_definitions(&env);
         let mcp = list_mcp_tool_definitions(&env);
-        assert_eq!(tool_catalog().len(), 36);
-        assert_eq!(DEFAULT_TOOL_NAMES.len(), 20);
-        assert_eq!(visible.len(), 20);
-        assert_eq!(mcp.len(), 20);
+        assert_eq!(tool_catalog().len(), 37);
+        assert_eq!(DEFAULT_TOOL_NAMES.len(), 21);
+        assert_eq!(visible.len(), 21);
+        assert_eq!(mcp.len(), 21);
         let names: Vec<&str> = mcp.iter().map(|tool| tool.name).collect();
         assert_eq!(names.as_slice(), DEFAULT_TOOL_NAMES);
         for &(name, path) in VISUAL_QUERY_PATHS {

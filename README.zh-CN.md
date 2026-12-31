@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.32.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.35.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -74,7 +74,7 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
    用 {"className":"#32770"} 按 Win32 窗口类名精确筛选，区分大小写，空格也参与匹配。可与 processId 和任一标题条件组合，窗口必须满足所有条件才占用 limit 名额。若可能匹配的窗口类名无法读取，classNameFilterComplete 和 observationCompleted 均为 false。
    应用重启、进程 ID 改变后，可用 {"processName":"notepad"} 查找窗口。填写窗口记录中的完整 processName（不含 .exe），仅 ASCII 字母忽略大小写，空格参与匹配。可与 processId、className 和一种标题条件组合。若可能匹配的进程名无法读取，该窗口不列出，processNameFilterComplete 和 observationCompleted 均为 false。
    使用以上任一筛选条件时，如果搜索完整且只有一个匹配项，默认摘要就会返回 summary.windowHandleHash。截断后只显示一行不算唯一匹配。进程退出后，Windows 可能复用其 ID。
-   用 observe.waitFor 等待 window_present 或 window_absent 时，query 只接受 titleExact、titleContains、processId、className、processName 和 windowHandleHash，未知字段返回 validation_failed。未指定句柄时，标题、进程 ID 或类名明确不匹配的窗口不占用 200 个候选名额。若标题无法读取且其他条件也无法排除该窗口，则不能确认目标不存在。
+   用 observe.waitFor 等待 window_present 或 window_absent 时，query 只接受 titleExact、titleContains、processId、className、processName 和 windowHandleHash，未知字段返回 validation_failed。未指定句柄时，标题、进程 ID、进程名或类名明确不匹配的窗口不占用 200 个候选名额。若标题无法读取且其他条件也无法排除该窗口，则不能确认目标不存在。
 2. 将标识传给 screenshot.capture，通常先使用 minimizedStrategy: "report_only"。使用结果前检查 ok、error 和帧可靠性。默认摘要的 summary.path 保留已保存 PNG 的完整路径。保存后内联读取失败时，检查 evidence.path 和 pngReadError。
    默认情况下，同一服务进程中的窗口和 DOM 截图共用 1 秒冷却期，从捕获完成时起算。若收到 budget_exceeded，至少等待 evidence.retryAfterMs 指示的毫秒数，再单独重试截图。若 evidence.degradedReason 为 screenshot_in_progress，前一次截图仍在进行，暂时无法给出剩余时间。
 
@@ -87,6 +87,10 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 捕获仍按整帧计算预算，保存和内联输出的 PNG 仅含裁剪区域。`captureRegion` 记录相对偏移和尺寸，结果中的 `left` 和 `top` 是裁剪区域左上角的屏幕坐标。`pngDimensions` 表示输出尺寸，`captureFrameDimensions` 表示整帧尺寸。裁剪后全黑的图像会标记为不可靠。裁剪不能保证排除敏感信息。
 
 在 `automation.step` 中，设置 `verify.screenshot=true` 后可用 `verify.region` 指定同样的矩形（仅限非 DOM 目标）。`point` 和 `window-region` 需要提供 `resolve.windowHandleHash` 或已绑定窗口的 `resolve.sessionId`。裁剪以动作后实际捕获的原生窗口帧左上角为原点，单位为物理像素。截图失败不会撤销动作。请先检查动作结果，只重试截图。已保存的裁剪区域见 `savedScreenshot.captureRegion`，工作流中见 `savedScreenshots[index].captureRegion`。
+
+不确定要找的文字时，直接调用 `ocr.read`，传入 `{"windowHandleHash":"<windowHandleHash>","region":{"left":20,"top":40,"width":320,"height":180},"evidenceLevel":"standard"}`。窗口哈希取自 `window.list`。省略 `region` 可识别整帧；可选的 `language` 指定已安装的 OCR 语言标签。读取不唤醒窗口、不保存截图、不创建目标。默认摘要和工作流回执不含识别正文。
+
+`data.lines` 中每行包含从 0 开始的 `index`、`text`（最多 512 个 Unicode 标量值）、`textTruncated`、整帧坐标 `frameBounds` 和屏幕坐标 `bounds`。`totalLines` 表示识别总行数，`count` 表示本页行数。`limit` 可设为 1–50（默认 20），有 `nextOffset` 时将其作为下次的 `offset`。每次翻页都会重新捕获，画面变化可能导致重复或漏行。未识别到文字不能证明窗口为空。
 
 要限定 OCR 识别范围，可在 `target.resolve` 或 `automation.step.resolve`（`kind` 为 `ocr` 或 `text`）中设置 `query.region`。`observe.waitFor` 的 `text_present` 和 `text_absent` 条件也支持该字段。`target.resolve` 示例：`{"kind":"ocr","query":{"windowHandleHash":"<windowHandleHash>","text":"Save","region":{"left":20,"top":40,"width":320,"height":180}},"evidenceLevel":"standard"}`。
 
