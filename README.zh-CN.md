@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.35.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.36.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -251,6 +251,14 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 ```
 
 检查 `summary.failedStep`、`actionDispatched`（null 表示未知）和 `windowEffectPossible`（可能唤醒窗口或改变窗口状态）。记录不含目标和动作参数，也不会恢复内存中的重放缓存。查不到记录或写入失败都不能证明可以安全重试。
+
+用 `audit.query` 查看指定一小时的记录：包含起点 `since`，不含终点 `before`。两个时间参数都可单独使用。
+
+```json
+{"since":"2026-05-30T09:00:00+08:00","before":"2026-05-30T10:00:00+08:00","evidenceLevel":"standard"}
+```
+
+当 `scanTruncated=true` 时，即使当前页为空，也要保留原时间范围并将 `nextCursor` 作为 `cursor` 继续查询。工作流预检会检查时间范围和游标格式，执行查询时才会核对游标与日志是否匹配。
 
 ## 读取剪贴板文本
 

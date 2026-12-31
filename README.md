@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.35.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.36.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -251,6 +251,14 @@ With `WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY=1`, call `audit.query` in the same 
 ```
 
 Check `summary.failedStep`, `actionDispatched` (null means unknown) and `windowEffectPossible` (window wake or state change). The record excludes target and action payloads. It does not restore the in-memory replay cache. A missing record or a failed audit write does not mean it is safe to repeat the action.
+
+To review a specific hour with `audit.query`, include the start (`since`) and exclude the end (`before`). Both bounds are optional.
+
+```json
+{"since":"2026-05-30T09:00:00+08:00","before":"2026-05-30T10:00:00+08:00","evidenceLevel":"standard"}
+```
+
+Keep the same bounds and pass `nextCursor` as `cursor` while `scanTruncated=true`, even on empty pages. Workflow preflight checks the time interval and cursor syntax. The cursor is checked against the log only when the query runs.
 
 ## Read clipboard text
 
