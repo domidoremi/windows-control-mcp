@@ -157,6 +157,14 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
     let mut issues = Vec::new();
     let mut next_actions = Vec::new();
 
+    let missing_manifest = entry_paths.missing_cargo_manifest();
+    if missing_manifest {
+        issues.push(Issue::new(
+            "cargo_workspace_missing",
+            "Cargo launch requires a workspace Cargo.toml file. Check --root or specify the server executable with --entrypoint-path.",
+            Some(json!({ "path": entry_paths.manifest_path })),
+        ));
+    }
     if !entry_paths.binary_mode && !spec.command_resolved_from_path {
         issues.push(Issue::new(
             "cargo_command_unresolved",
@@ -325,7 +333,7 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
         "missing-entry"
     } else if has_invalid_entry {
         "entry-invalid"
-    } else if issues.iter().any(|i| i.code == "server_missing") {
+    } else if missing_manifest || !server_entry.exists {
         "server-missing"
     } else if issues.iter().any(|i| i.code == "server_entry_invalid") {
         "server-entry-invalid"
@@ -339,7 +347,7 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
         "entry-invalid" => Some(("reinstall-client-config", "entry-invalid")),
         _ => None,
     };
-    if let (Some(profile), Some((action, reason))) = (expected_profile, repair) {
+    if !missing_manifest && let (Some(profile), Some((action, reason))) = (expected_profile, repair) {
         next_actions.push(NextAction {
             action: action.to_owned(),
             command: install_hint(profile),
