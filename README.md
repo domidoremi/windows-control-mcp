@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.53.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.54.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -367,6 +367,18 @@ Use `uia_present` to wait for a matching control or `uia_absent` to wait until a
 Use `uia_disabled` for a disabled control, or `uia_toggle_state` with `expectedToggleState` set to `on`, `off` or `indeterminate`. `uia_onscreen` and `uia_offscreen` also work here. All seven UIA conditions require `query.windowHandleHash` and a control selector. These checks poll without a session, input, capture or wake. A missing control does not count as disabled.
 
 The wait uses one of the four steps, after the action and optional preview, before an optional screenshot. A timeout stops the screenshot. Check `evidence.conditionResult` and `actionResult` separately. `conditionVerified: true` confirms what was observed, not which action caused it. Replay returns the historical result. If the action may have run, retry only `observe.waitFor` with the same condition arguments.
+
+### Wait for a selected tab or list item
+
+Use `observe.waitFor` with `condition: "uia_selected"` or `"uia_unselected"` to read a control’s current selection state without selecting it. For example:
+
+```json
+{"condition":"uia_selected","windowHandleHash":"<windowHandleHash>","query":{"automationId":"DetailsTab"},"timeoutMs":3000,"evidenceLevel":"standard"}
+```
+
+Both conditions require a window scope and a control selector. They match a fresh boolean `SelectionItem.IsSelected` value, not a cached target. Unsupported, missing or non-boolean properties fail immediately; they do not count as unselected. A missing control can keep waiting but cannot satisfy either state. `selectedObservation` retains read diagnostics. Matching sets `conditionVerified=true`, not action verification or proof of cause; there is no input, wake or screenshot. An existing native session can use its normal signals and periodic rechecks; no selection event subscription is added.
+
+The same conditions work in `automation.step.verify.expected` with `query.windowHandleHash`, and in workflow waits using existing window/session bindings. Automation replay returns the historical result without rereading.
 
 ## Recover a lost automation.step reply
 

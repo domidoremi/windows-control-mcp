@@ -198,7 +198,7 @@ mod tests {
     #[test]
     fn boolean_wait_schema_accepts_all_control_selectors_and_window_sources() {
         let tool = wcm_core::tool_by_name("observe.waitFor").unwrap();
-        for condition in ["uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen"] {
+        for condition in ["uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected"] {
             for field in ["name", "nameExact", "automationId", "controlType", "className", "runtimeIdHash"] {
                 let args = json!({"condition":condition, "windowHandleHash":"w", "query":{(field):"Save"}});
                 assert!(validate_mcp_tool_arguments(&tool, &args).is_none(), "{args}");
@@ -216,7 +216,7 @@ mod tests {
     #[test]
     fn boolean_wait_schema_rejects_ambiguous_targets_and_unsupported_expectations() {
         let tool = wcm_core::tool_by_name("observe.waitFor").unwrap();
-        for condition in ["uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen"] {
+        for condition in ["uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected"] {
             for (mut args, path, reason) in [
                 (json!({"windowHandleHash":"w"}), "$.query", "required"),
                 (json!({"windowHandleHash":"w", "query":{}}), "$.query", "anyOf"),

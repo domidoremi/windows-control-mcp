@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.53.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.54.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -367,6 +367,18 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 要等待控件禁用，使用 `uia_disabled`；要等待开关状态，使用 `uia_toggle_state`，并指定 `expectedToggleState` 为 `on`、`off` 或 `indeterminate`。也可用 `uia_onscreen` 或 `uia_offscreen` 检查控件是否离屏。七种 UIA 条件都要求 `query.windowHandleHash` 和控件选择器。检查只做轮询，不使用会话、不派发输入、不截图、不唤醒窗口。找不到控件不算禁用。
 
 等待占用四步预算中的一步，在动作和可选预览之后、可选截图之前执行。超时会跳过截图。分别检查 `evidence.conditionResult` 和 `actionResult`。`conditionVerified: true` 只确认观察时的状态，不能证明该状态由本次动作引起。重放返回历史结果。如果动作可能已派发，仅使用相同的条件参数重试 `observe.waitFor`。
+
+### 等待标签页或列表项的选择状态
+
+在 `observe.waitFor` 中指定 `condition: "uia_selected"` 或 `"uia_unselected"`，读取控件当前是否被选中，不执行选择操作。例如：
+
+```json
+{"condition":"uia_selected","windowHandleHash":"<windowHandleHash>","query":{"automationId":"DetailsTab"},"timeoutMs":3000,"evidenceLevel":"standard"}
+```
+
+两种条件都要求窗口范围和控件选择器，匹配本次读取的布尔型 `SelectionItem.IsSelected`，不使用缓存状态。不支持、缺失或非布尔属性立即失败，不能当作未选中。未找到控件时可以继续等待，但不能满足任一状态。`selectedObservation` 保留读取诊断。匹配只设置 `conditionVerified=true`，不验证动作或因果关系；不派发输入、不唤醒、不截图。已有原生会话沿用正常信号和周期复查，不新增选择事件订阅。
+
+也可用于 `automation.step.verify.expected`（提供 `query.windowHandleHash`），以及使用既有窗口/会话绑定的工作流等待。自动化重放只返回历史结果，不重新读取。
 
 ## 找回丢失的 automation.step 回执
 

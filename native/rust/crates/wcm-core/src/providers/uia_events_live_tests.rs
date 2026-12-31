@@ -12,14 +12,14 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     IRawElementProviderSimple, IRawElementProviderSimple_Impl, IToggleProvider, IToggleProvider_Impl,
-    IValueProvider, IValueProvider_Impl,
+    IValueProvider, IValueProvider_Impl, ISelectionItemProvider, ISelectionItemProvider_Impl,
     ProviderOptions, ProviderOptions_ServerSideProvider, ProviderOptions_UseComThreading,
     StructureChangeType_ChildrenInvalidated, ToggleState, ToggleState_Off, ToggleState_On,
     UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
     UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId,
     UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
     UIA_NativeWindowHandlePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_TogglePatternId,
-    UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
+    UIA_SelectionItemPatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
     UiaDisconnectProvider, UiaHostProviderFromHwnd, UiaRaiseAutomationPropertyChangedEvent,
     UiaRaiseStructureChangedEvent, UiaReturnRawElementProvider, UiaRootObjectId,
 };
@@ -51,6 +51,9 @@ struct ProviderState {
     enabled: AtomicBool,
     offscreen: AtomicBool,
     offscreen_reads: AtomicUsize,
+    selected: AtomicI32,
+    selected_reads: AtomicUsize,
+    selection_actions: AtomicUsize,
     value: Mutex<String>,
     value_reads: AtomicUsize,
     value_writes: AtomicUsize,
@@ -61,7 +64,7 @@ struct ProviderState {
     toggle_read_gate: Mutex<Option<ToggleReadGate>>,
 }
 
-#[implement(IRawElementProviderSimple, IValueProvider, IToggleProvider)]
+#[implement(IRawElementProviderSimple, IValueProvider, IToggleProvider, ISelectionItemProvider)]
 struct FixtureProvider {
     state: Arc<ProviderState>,
 }
@@ -77,6 +80,9 @@ impl IRawElementProviderSimple_Impl for FixtureProvider_Impl {
         }
         if pattern == UIA_TogglePatternId {
             return self.to_interface::<IToggleProvider>().cast();
+        }
+        if pattern == UIA_SelectionItemPatternId {
+            return self.to_interface::<ISelectionItemProvider>().cast();
         }
         Err(Error::from_hresult(E_NOTIMPL))
     }
@@ -167,6 +173,38 @@ impl IToggleProvider_Impl for FixtureProvider_Impl {
                 .map_err(|_| Error::from_hresult(E_NOTIMPL))?;
         }
         Ok(current)
+    }
+}
+
+impl ISelectionItemProvider_Impl for FixtureProvider_Impl {
+    fn Select(&self) -> windows::core::Result<()> {
+        self.state.selection_actions.fetch_add(1, Ordering::Release);
+        Err(Error::from_hresult(E_NOTIMPL))
+    }
+
+    fn AddToSelection(&self) -> windows::core::Result<()> {
+        self.state.selection_actions.fetch_add(1, Ordering::Release);
+        Err(Error::from_hresult(E_NOTIMPL))
+    }
+
+    fn RemoveFromSelection(&self) -> windows::core::Result<()> {
+        self.state.selection_actions.fetch_add(1, Ordering::Release);
+        Err(Error::from_hresult(E_NOTIMPL))
+    }
+
+    fn IsSelected(&self) -> windows::core::Result<BOOL> {
+        let selected = self.state.selected.load(Ordering::Acquire);
+        self.state.selected_reads.fetch_add(1, Ordering::Release);
+        // UIA obtains pattern properties through the pattern provider, not GetPropertyValue.
+        match selected {
+            0 | 1 => Ok(BOOL::from(selected == 1)),
+            2 => Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL)),
+            _ => Err(Error::from_hresult(E_NOTIMPL)),
+        }
+    }
+
+    fn SelectionContainer(&self) -> windows::core::Result<IRawElementProviderSimple> {
+        Err(Error::from_hresult(E_NOTIMPL))
     }
 }
 
@@ -406,6 +444,9 @@ impl Fixture {
             enabled: AtomicBool::new(true),
             offscreen: AtomicBool::new(false),
             offscreen_reads: AtomicUsize::new(0),
+            selected: AtomicI32::new(-1),
+            selected_reads: AtomicUsize::new(0),
+            selection_actions: AtomicUsize::new(0),
             value: Mutex::new("initial".to_string()),
             value_reads: AtomicUsize::new(0),
             value_writes: AtomicUsize::new(0),
@@ -1116,6 +1157,75 @@ fn native_toggle_wait_reads_expected_state_without_dispatch_and_rejects_late_mat
 }
 
 #[test]
+fn native_selected_wait_rechecks_state_and_rejects_unknown_without_dispatch() {
+    let (before, input_before) = quiet_session_before_fixture();
+    let mut fixture = Fixture::start();
+    let runtime = Runtime::new(RuntimeEnv::new());
+    let hash = hash_handle_from_hwnd(fixture.hwnd);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut args = json!({"condition":"uia_unselected", "windowHandleHash":hash,
+            "query":{"nameExact":"uia-event-initial"}, "timeoutMs":3000, "intervalMs":50});
+        fixture.state.selected.store(0, Ordering::Release);
+        let unselected = runtime.run_tool("observe.waitFor", &args);
+        assert_eq!(unselected["ok"], true, "{unselected:?}");
+        assert_eq!(unselected["evidence"]["isSelected"], false);
+        args["condition"] = json!("uia_selected");
+        args["timeoutMs"] = json!(200);
+        let mismatch = runtime.run_tool("observe.waitFor", &args);
+        assert_eq!(mismatch["error"]["code"], "timeout", "{mismatch:?}");
+        assert_eq!(mismatch["evidence"]["conditionVerified"], false);
+        assert_eq!(mismatch["evidence"]["lastObservation"]["isSelected"], false);
+        args["timeoutMs"] = json!(3000);
+        let initial_reads = fixture.state.selected_reads.load(Ordering::Acquire);
+        let state = Arc::clone(&fixture.state);
+        let mutation = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while state.selected_reads.load(Ordering::Acquire) == initial_reads {
+                if Instant::now() >= deadline { return false; }
+                thread::sleep(Duration::from_millis(2));
+            }
+            state.selected.store(1, Ordering::Release);
+            true
+        });
+        let selected = runtime.run_tool("observe.waitFor", &args);
+        let mutation_completed = mutation.join().unwrap();
+        assert!(mutation_completed);
+        assert_eq!(selected["ok"], true, "{selected:?}");
+        assert!(selected["data"]["attempts"].as_u64().unwrap() >= 2);
+        for payload in [&selected["data"], &selected["evidence"]] {
+            assert_eq!(payload["isSelected"], true);
+            assert_eq!(payload["selectedObservation"]["readCompleted"], true);
+            assert_eq!(payload["selectedObservation"]["rawState"], true);
+            assert_eq!(payload["uiaStateIdentityMatched"], true);
+            assert_eq!(payload["conditionVerified"], true);
+            for key in ["dispatched", "verified", "captureAttempted", "minimizedWakeAttempted"] {
+                assert_eq!(payload[key], false, "{key}: {payload}");
+            }
+        }
+        for unknown in [-1, 2] {
+            fixture.state.selected.store(unknown, Ordering::Release);
+            for condition in ["uia_selected", "uia_unselected"] {
+                args["condition"] = json!(condition);
+                let unavailable = runtime.run_tool("observe.waitFor", &args);
+                assert_eq!(unavailable["error"]["code"], "provider_unavailable", "{unavailable:?}");
+                assert_eq!(unavailable["evidence"]["attempts"], 1);
+                assert_eq!(unavailable["evidence"]["conditionVerified"], false);
+                assert!(unavailable["evidence"]["isSelected"].is_null());
+            }
+        }
+    }));
+    complete_acceptance_after_cleanup(outcome, || {
+        fixture.finish();
+        assert_eq!(fixture.state.toggle_calls.load(Ordering::Acquire), 0);
+        assert_eq!(fixture.state.value_writes.load(Ordering::Acquire), 0);
+        assert_eq!(fixture.state.value_reads.load(Ordering::Acquire), 0);
+        assert_eq!(fixture.state.selection_actions.load(Ordering::Acquire), 0);
+        assert_eq!(SessionSnapshot::capture(), before);
+        assert_eq!(last_input_tick(), Some(input_before));
+    });
+}
+
+#[test]
 fn native_enabled_wait_polls_disabled_and_rereads_after_enabled_signal() {
     let (before, input_before) = quiet_session_before_fixture();
     let mut fixture = Fixture::start();
@@ -1197,15 +1307,18 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
             fixture.state.name_reads.load(Ordering::Acquire),
             fixture.state.toggle_reads.load(Ordering::Acquire),
             fixture.state.offscreen_reads.load(Ordering::Acquire),
+            fixture.state.selected_reads.load(Ordering::Acquire),
         );
         for condition in [
-            "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_toggle_state", "uia_present", "uia_absent",
+            "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected", "uia_toggle_state", "uia_present", "uia_absent",
         ] {
             let enabled = condition != "uia_disabled";
             fixture.state.enabled.store(enabled, Ordering::Release);
             let offscreen = condition == "uia_offscreen";
             fixture.state.offscreen.store(offscreen, Ordering::Release);
             let offscreen_reads = fixture.state.offscreen_reads.load(Ordering::Acquire);
+            let selected = condition == "uia_selected";
+            fixture.state.selected.store(i32::from(selected), Ordering::Release);
             let mut expected = json!({
                 "condition":condition, "timeoutMs":3000,
                 "query":{"windowHandleHash":hash, "nameExact":"uia-event-initial"},
@@ -1243,6 +1356,12 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
                 assert_eq!(observed["uiaStateIdentityMatched"], true);
                 assert_eq!(evidence["conditionResult"]["data"]["target"]["isOffscreen"], offscreen);
                 fixture.state.offscreen.store(!offscreen, Ordering::Release);
+            } else if matches!(condition, "uia_selected" | "uia_unselected") {
+                assert_eq!(observed["isSelected"], selected);
+                assert_eq!(observed["selectedObservation"]["readCompleted"], true);
+                assert_eq!(observed["selectedObservation"]["rawState"], selected);
+                assert_eq!(observed["uiaStateIdentityMatched"], true);
+                fixture.state.selected.store(i32::from(!selected), Ordering::Release);
             } else if matches!(condition, "uia_present" | "uia_absent") {
                 assert_eq!(observed["uiaStateIdentityPhase"], "after_read");
                 assert_eq!(observed["uiaStateIdentityMatched"], true);

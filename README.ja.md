@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.53.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.54.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -367,6 +367,18 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 無効になるのを待つ場合は `uia_disabled`、トグル状態を待つ場合は `uia_toggle_state` と `expectedToggleState`（`on`、`off`、`indeterminate`）を指定します。`uia_onscreen` と `uia_offscreen` も指定できます。7 つの UIA 条件はいずれも `query.windowHandleHash` とコントロールのセレクターが必要です。セッションを使わずにポーリングし、入力、画面取得、ウィンドウの復帰は行いません。見つからないコントロールを無効とは判定しません。
 
 待機は最大 4 ステップのうち 1 ステップを使い、操作と任意のプレビューの後、任意の画面取得の前に実行されます。タイムアウトすると画面取得は行いません。`evidence.conditionResult` と `actionResult` は別々に確認してください。`conditionVerified: true` は観測時の状態を示し、操作との因果関係は証明しません。再生時は過去の結果を返します。操作が送信された可能性がある場合、同じ条件で `observe.waitFor` のみを再試行します。
+
+### タブやリスト項目の選択状態を待つ
+
+`observe.waitFor` の `condition` に `"uia_selected"` または `"uia_unselected"` を指定すると、選択操作を行わずに現在の選択状態を読み取ります。例：
+
+```json
+{"condition":"uia_selected","windowHandleHash":"<windowHandleHash>","query":{"automationId":"DetailsTab"},"timeoutMs":3000,"evidenceLevel":"standard"}
+```
+
+どちらもウィンドウ範囲とコントロールセレクターが必要です。キャッシュではなく、新しく取得したブール型 `SelectionItem.IsSelected` と照合します。非対応、欠落、非ブール値は直ちに失敗し、未選択とは扱いません。コントロール未検出時は待機を続けられますが、どちらの状態も確認しません。`selectedObservation` に読み取り診断を保持します。一致時の `conditionVerified=true` は操作や因果関係の検証ではありません。入力、復元、画像取得は行いません。既存のネイティブセッションでは通常の通知と定期再確認を使用し、選択イベントの購読は追加しません。
+
+`automation.step.verify.expected`（`query.windowHandleHash` が必要）や、既存のウィンドウ／セッション参照を使うワークフロー待機にも対応します。自動化の再実行は過去の結果を返し、読み取りを繰り返しません。
 
 ## automation.step の応答を受け取れなかった場合
 
