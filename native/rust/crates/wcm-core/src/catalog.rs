@@ -245,6 +245,16 @@ fn process_id_schema(description: &str) -> Value {
     json!({ "type": "integer", "minimum": 1, "maximum": u32::MAX, "description": description })
 }
 
+pub(crate) static CAPTURE_REGION_SCHEMA: LazyLock<JsonObject> = LazyLock::new(|| {
+    let offset = json!({ "type": "integer", "minimum": 0, "maximum": u32::MAX });
+    let size = json!({ "type": "integer", "minimum": 1, "maximum": u32::MAX });
+    let mut schema = object_schema(json!({
+        "left": offset, "top": offset, "width": size, "height": size,
+    }), &["left", "top", "width", "height"]);
+    schema.insert("description".into(), json!("Optional rectangle in physical pixels from the top-left of the actual captured window frame. The entire rectangle must fit; out-of-bounds regions are rejected, not clipped. Capture still uses the full-frame budget. Only the selected pixels appear in the saved and inline PNG. Not supported for DOM targets."));
+    schema
+});
+
 pub(crate) static WINDOW_QUERY_SCHEMA: LazyLock<JsonObject> = LazyLock::new(|| {
     let selector = json!({"type":"string", "minLength":1, "pattern":"\\S"});
     object_schema(json!({
@@ -565,7 +575,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                             "screenshot": {
                                 "type": "boolean",
                                 "default": false,
-                                "description": "Run screenshot.capture(targetId=...) after the action without setting verified=true. savedScreenshot.fileName identifies the PNG under the runtime screenshots directory, including on replay. Replay does not recheck the file or the target."
+                                "description": "Run screenshot.capture after the action without setting verified=true. Required for verify.region. Region bounds are checked against the post-action window frame; a failed capture does not undo the action. savedScreenshot identifies the fileName under the runtime screenshots directory and optional captureRegion. Replay does not recheck the file or the target."
                             },
                             "minimizedStrategy": {
                                 "type": "string",
@@ -573,6 +583,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                                 "default": "report_only",
                                 "description": "Explicit minimized-window policy forwarded when verify.screenshot=true."
                             },
+                            "region": &*CAPTURE_REGION_SCHEMA,
                             "expected": &*EXPECTED_WINDOW_SCHEMA
                         }
                     },
@@ -780,18 +791,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "windowHandleHash": { "type": "string", "description": "When combined with targetId, the target must identify the same window after trimming and ignoring ASCII case. Omit for DOM targets. Conflicts stop before wake or capture." },
                     "targetId": { "type": "string" },
-                    "region": {
-                        "type": "object",
-                        "description": "Optional rectangle in pixels from the top-left of the actual captured window frame. The entire rectangle must fit; out-of-bounds regions are rejected, not clipped. Capture still uses the full-frame budget. Only the selected pixels appear in the saved and inline PNG. Not supported for DOM targets.",
-                        "properties": {
-                            "left": { "type": "integer", "minimum": 0, "maximum": u32::MAX },
-                            "top": { "type": "integer", "minimum": 0, "maximum": u32::MAX },
-                            "width": { "type": "integer", "minimum": 1, "maximum": u32::MAX },
-                            "height": { "type": "integer", "minimum": 1, "maximum": u32::MAX }
-                        },
-                        "required": ["left", "top", "width", "height"],
-                        "additionalProperties": false
-                    },
+                    "region": &*CAPTURE_REGION_SCHEMA,
                     "includePixels": { "type": "boolean", "default": false, "description": "Read the completed PNG into data.pngBase64. Use evidenceLevel=standard or debug for pixels. The summary reports only pngBase64Length for the encoded image. The PNG limit is 16 MiB before Base64 encoding. For window captures, check pngDimensions and skip transparent 1x1 placeholders (pngPlaceholder=true, allBlackFrame=null). Read, size, content or budget failure returns an error with capture evidence and captureOutputDelivered=false. Compare bytes and pngBytesRead for inline_png_size_mismatch. inline_png_content_mismatch means the SHA-256 check could not confirm the saved content. pngInlinePrepared reports local preparation only." },
                     "captureCursor": { "type": "boolean", "default": false, "description": "Request cursor inclusion on WGC only. wgcCursorSettingAcknowledged reports setter success, failure or null when not attempted. Check captureRoute separately. Cursor pixels are not verified." },
                     "minimizedStrategy": {

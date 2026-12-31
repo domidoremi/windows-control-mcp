@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::catalog::{DEFAULT_TOOL_NAMES, EXPECTED_WINDOW_SCHEMA, UIA_QUERY_SCHEMA};
+use crate::catalog::{CAPTURE_REGION_SCHEMA, DEFAULT_TOOL_NAMES, EXPECTED_WINDOW_SCHEMA, UIA_QUERY_SCHEMA};
 use crate::runtime::strip_response_control_args;
 use crate::schema_validation::validate_against_schema;
 use crate::types::JsonObject;
@@ -137,6 +137,7 @@ pub struct AutomationPlan {
     pub action_call_args: JsonObject,
     pub verify_preview: bool,
     pub verify_screenshot: bool,
+    pub verify_region: Option<Value>,
     pub verify_minimized_strategy: String,
     pub expected_window: Option<Value>,
     pub max_steps: usize,
@@ -562,7 +563,7 @@ pub fn build_automation_plan_checked(
             "automation.step resolve.sessionId must be a string.",
         ));
     }
-    resolve_window_hash(resolve_kind, resolve_args).map_err(|err| {
+    let window_hash = resolve_window_hash(resolve_kind, resolve_args).map_err(|err| {
         AutomationPlanError::new(format!("$.resolve.{}", err.field), err.message)
     })?;
     let parsed_bounds = if let Some(bounds_val) = resolve_args.get("bounds") {
@@ -751,7 +752,7 @@ pub fn build_automation_plan_checked(
     let mut action_call_args = action_args.clone();
     action_call_args.remove("type");
 
-    let verify_args = match args.get("verify") {
+    let mut verify_args = match args.get("verify") {
         None => JsonObject::new(),
         Some(Value::Object(obj)) => obj.clone(),
         Some(_) => {
@@ -764,7 +765,7 @@ pub fn build_automation_plan_checked(
     for key in verify_args.keys() {
         if !matches!(
             key.as_str(),
-            "preview" | "screenshot" | "minimizedStrategy" | "expected"
+            "preview" | "screenshot" | "region" | "minimizedStrategy" | "expected"
         ) {
             return Err(AutomationPlanError::new(
                 format!("$.verify.{key}"),
@@ -792,6 +793,33 @@ pub fn build_automation_plan_checked(
             ));
         }
     };
+    if let Some(region) = verify_args.get_mut("region") {
+        if let Some(issue) = validate_against_schema(region, &CAPTURE_REGION_SCHEMA, "$.verify.region") {
+            return Err(AutomationPlanError::new(
+                issue.path,
+                "verify.region requires nonnegative integer offsets and positive integer dimensions in pixels.",
+            ));
+        }
+        if !want_screenshot || resolve_kind == "dom" {
+            return Err(AutomationPlanError::new(
+                "$.verify.region",
+                "verify.region requires verify.screenshot=true and a native window target.",
+            ));
+        }
+        if matches!(resolve_kind, "point" | "window-region") && window_hash.is_none()
+            && !resolve_args.get("sessionId").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(AutomationPlanError::new(
+                "$.verify.region",
+                "For point or window-region verification, supply resolve.windowHandleHash or a window-scoped resolve.sessionId.",
+            ));
+        }
+        // JSON Schema also accepts integral floats. Bind the plan to pixel coordinates.
+        for pixel in region.as_object_mut().unwrap().values_mut() {
+            *pixel = json!(pixel.as_f64().unwrap() as u32);
+        }
+    }
+    let verify_region = verify_args.get("region").cloned();
     let verify_minimized_strategy = match verify_args.get("minimizedStrategy") {
         None => "report_only".to_string(),
         Some(Value::String(raw)) if matches!(raw.as_str(), "report_only" | "background_wake") => {
@@ -908,6 +936,7 @@ pub fn build_automation_plan_checked(
         action_call_args,
         verify_preview,
         verify_screenshot: want_screenshot,
+        verify_region,
         verify_minimized_strategy,
         expected_window,
         max_steps,

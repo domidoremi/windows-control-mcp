@@ -890,8 +890,9 @@ impl Runtime {
             }
         };
         let region = if let Some(value) = args.get("region") {
-            let schema = tool.input_schema["properties"]["region"].as_object().unwrap();
-            if let Some(issue) = crate::schema_validation::validate_against_schema(value, schema, "$.region") {
+            if let Some(issue) = crate::schema_validation::validate_against_schema(
+                value, &crate::catalog::CAPTURE_REGION_SCHEMA, "$.region",
+            ) {
                 return screenshot_validation_failure(
                     self, tool, started_at, &issue.path,
                     "screenshot.capture.region requires nonnegative integer offsets and positive integer dimensions in pixels.",
