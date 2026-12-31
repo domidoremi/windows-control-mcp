@@ -1187,6 +1187,24 @@ fn native_wait_rechecks_expected_state_preserves_events_and_cancels_with_its_ses
     let mut fixture = Fixture::start();
     let hash = hash_handle_from_hwnd(fixture.hwnd);
     let runtime = Arc::new(Runtime::new(RuntimeEnv::new()));
+    let selector = json!({
+        "windowHandleHash": format!(" {} ", hash.to_ascii_uppercase()),
+        "processId": std::process::id(), "limit": 1,
+    });
+    let listed = runtime.run_tool("window.list", &selector);
+    assert_eq!(listed["ok"], true);
+    assert_eq!(listed["data"]["windowHandleHash"], hash);
+    assert_eq!(listed["data"]["windows"][0]["processId"], std::process::id());
+    assert_eq!(listed["evidence"]["route"], "win32-window-query");
+    for (field, value) in [("className", "WcmNativeUiaEvents_NotTheFixture"), ("windowHandleHash", "not-a-window")] {
+        let mut mismatch = selector.clone();
+        mismatch[field] = json!(value);
+        let absent = runtime.run_tool("window.list", &mismatch);
+        assert_eq!(absent["ok"], true);
+        assert_eq!(absent["data"]["count"], 0);
+        assert_eq!(absent["data"]["observationCompleted"], true);
+        assert!(absent["data"].get("windowHandleHash").is_none());
+    }
     let start = runtime.run_tool(
         "observe.start",
         &json!({

@@ -198,7 +198,7 @@ impl Runtime {
 
     fn window_list_with_provider(
         &self, tool: &ToolDefinition, started_at: i64, args: &JsonObject,
-        enumerate: impl FnOnce(usize, bool, Option<window::TitleFilter>, Option<u32>, Option<&str>, Option<&str>) -> Result<JsonObject, ProviderError>,
+        enumerate: impl FnOnce(usize, bool, window::WindowFilters<'_>) -> Result<JsonObject, ProviderError>,
     ) -> JsonObject {
         let invalid = |path: &str, message: &str| {
             let mut failure = self.validation_failure(tool, started_at, message);
@@ -235,7 +235,7 @@ impl Runtime {
         if args.contains_key("titleContains") && args.contains_key("titleExact") {
             return invalid("$.titleExact", "Specify titleContains or titleExact, never both.");
         }
-        for name in ["titleContains", "titleExact", "className", "processName"] {
+        for name in ["titleContains", "titleExact", "className", "processName", "windowHandleHash"] {
             if let Some(value) = args.get(name)
                 && !value.as_str().is_some_and(|text| !text.trim().is_empty())
             {
@@ -254,8 +254,12 @@ impl Runtime {
         };
         let class_name = args.get("className").and_then(Value::as_str);
         let process_name = args.get("processName").and_then(Value::as_str);
-        let filtered = title_filter.is_some() || process_id.is_some() || class_name.is_some() || process_name.is_some();
-        match enumerate(limit, include_untitled, title_filter, process_id, class_name, process_name) {
+        let filters = window::WindowFilters {
+            title: title_filter, process_id, class_name, process_name,
+            handle_hash: args.get("windowHandleHash").and_then(Value::as_str).map(str::trim),
+        };
+        let filtered = filters != window::WindowFilters::default();
+        match enumerate(limit, include_untitled, filters) {
             Ok(mut payload) => {
                 let windows = payload.remove("windows").unwrap_or_else(|| json!([]));
                 let count = payload.remove("count").unwrap_or_else(|| json!(0));
@@ -1116,6 +1120,10 @@ mod tests {
             (filtered.clone(), vec![&row], false, true, true),
             (json!({"titleExact":"Private sample title"}), vec![&row], false, true, true),
             (json!({"titleExact":"Private sample title"}), vec![&row], false, false, false),
+            (json!({"windowHandleHash":"controlled-window"}), vec![&row], false, true, true),
+            (json!({"windowHandleHash":"controlled-window"}), vec![], false, true, false),
+            (json!({"windowHandleHash":"controlled-window"}), vec![], false, false, false),
+            (json!({"windowHandleHash":"controlled-window","processId":7}), vec![], false, true, false),
             (filtered.clone(), vec![], false, true, false),
             (filtered.clone(), vec![&row, &other], false, true, false),
             (json!({ "titleContains": "sample", "limit": 1 }), vec![&row], true, true, false),
@@ -1134,6 +1142,10 @@ mod tests {
             (json!({}), vec![&row], false, true, false),
         ] {
             let mut native = window_list_payload(truncated);
+            if let Some(hash) = args.get("windowHandleHash") {
+                // The provider echoes the request even when the window is no longer present.
+                native.insert("windowHandleHash".into(), hash.clone());
+            }
             native.insert("count".into(), json!(matches.len()));
             native.insert("windows".into(), json!(matches));
             if let Some(pid) = args.get("processId") {
@@ -1151,7 +1163,7 @@ mod tests {
             }
             native.insert("observationCompleted".into(), json!(!truncated && filter_complete));
             let result = runtime.window_list_with_provider(
-                &tool, now_ms(), args.as_object().unwrap(), |_, _, _, _, _, _| Ok(native),
+                &tool, now_ms(), args.as_object().unwrap(), |_, _, _| Ok(native),
             );
             let summary = crate::result::apply_evidence_level(result, None, None);
             assert_eq!(
@@ -1176,13 +1188,10 @@ mod tests {
             (json!({"limit": 200}), 200), (json!({"limit": 200.0}), 200),
         ] {
             let result = runtime.window_list_with_provider(
-                &tool, now_ms(), args.as_object().unwrap(), |limit, include_untitled, title_contains, process_id, class, name| {
-                    assert_eq!(class, None);
-                    assert_eq!(name, None);
+                &tool, now_ms(), args.as_object().unwrap(), |limit, include_untitled, filters| {
+                    assert_eq!(filters, window::WindowFilters::default());
                     assert_eq!(limit, expected, "{args}");
                     assert!(!include_untitled);
-                    assert_eq!(title_contains, None);
-                    assert_eq!(process_id, None);
                     Ok(window_list_payload(false))
                 },
             );
@@ -1203,7 +1212,7 @@ mod tests {
             let attempted = std::cell::Cell::new(false);
             let args = json!({"limit": value, "includeUntitled": true});
             let result = runtime.window_list_with_provider(
-                &tool, now_ms(), args.as_object().unwrap(), |_, _, _, _, _, _| {
+                &tool, now_ms(), args.as_object().unwrap(), |_, _, _| {
                     attempted.set(true);
                     Ok(window_list_payload(false))
                 },
@@ -1231,16 +1240,16 @@ mod tests {
         let tool = crate::catalog::tool_by_name("window.list").unwrap();
         let conflict = json!({"titleContains":"Save", "titleExact":"Save"});
         let result = runtime.window_list_with_provider(
-            &tool, now_ms(), conflict.as_object().unwrap(), |_, _, _, _, _, _| panic!("unexpected enumeration"),
+            &tool, now_ms(), conflict.as_object().unwrap(), |_, _, _| panic!("unexpected enumeration"),
         );
         assert_eq!(result["error"]["code"], "validation_failed");
         assert_eq!(result["evidence"]["inputPath"], "$.titleExact");
         assert_eq!(result["evidence"]["windowEnumerationAttempted"], false);
         for value in [Value::Null, json!(false), json!(1), json!(""), json!(" \t ")] {
-            for field in ["titleContains", "titleExact", "className", "processName"] {
+            for field in ["titleContains", "titleExact", "className", "processName", "windowHandleHash"] {
                 let args = json!({(field): value});
                 let result = runtime.window_list_with_provider(
-                    &tool, now_ms(), args.as_object().unwrap(), |_, _, _, _, _, _| panic!("unexpected enumeration"),
+                    &tool, now_ms(), args.as_object().unwrap(), |_, _, _| panic!("unexpected enumeration"),
                 );
                 assert_eq!(result["error"]["code"], "validation_failed");
                 assert_eq!(result["evidence"]["inputPath"], format!("$.{field}"));
@@ -1266,12 +1275,14 @@ mod tests {
     fn window_list_forwards_all_filters_and_reports_unreadable_owners_in_summary() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let tool = crate::catalog::tool_by_name("window.list").unwrap();
-        let args = json!({"limit": 1, "processId": 42.0, "titleContains": "Report", "className": " Editor ", "processName": " MyApp "});
+        let args = json!({"limit": 1, "processId": 42.0, "titleContains": "Report", "className": " Editor ", "processName": " MyApp ", "windowHandleHash":" ABC "});
         let result = runtime.window_list_with_provider(
-            &tool, now_ms(), args.as_object().unwrap(), |limit, untitled, title, pid, class, name| {
-                assert_eq!(class, Some(" Editor "));
-                assert_eq!(name, Some(" MyApp "));
-                assert_eq!((limit, untitled, title, pid), (1, false, Some(window::TitleFilter::Contains("report".into())), Some(42)));
+            &tool, now_ms(), args.as_object().unwrap(), |limit, untitled, filters| {
+                assert_eq!((limit, untitled), (1, false));
+                assert_eq!(filters, window::WindowFilters {
+                    title: Some(window::TitleFilter::Contains("report".into())), process_id: Some(42),
+                    class_name: Some(" Editor "), process_name: Some(" MyApp "), handle_hash: Some("ABC"),
+                });
                 Ok(json!({
                     "windows": [], "count": 0, "requestedProcessId": 42,
                     "processIdFilterComplete": false, "titleFilterComplete": true, "classNameFilterComplete": true,
@@ -1304,13 +1315,13 @@ mod tests {
         native.insert("enumerationScope".into(), json!("visible_title_matches"));
         let args = json!({"titleContains": " Key ", "includeUntitled": true, "limit": 1});
         let result = runtime.window_list_with_provider(
-            &tool, now_ms(), args.as_object().unwrap(), |limit, include_untitled, title_contains, process_id, class, name| {
-                assert_eq!(class, None);
-                assert_eq!(name, None);
+            &tool, now_ms(), args.as_object().unwrap(), |limit, include_untitled, filters| {
                 assert_eq!(limit, 1);
                 assert!(include_untitled);
-                assert_eq!(title_contains, Some(window::TitleFilter::Contains(" key ".into())));
-                assert_eq!(process_id, None);
+                assert_eq!(filters, window::WindowFilters {
+                    title: Some(window::TitleFilter::Contains(" key ".into())),
+                    ..Default::default()
+                });
                 Ok(native)
             },
         );
@@ -1331,7 +1342,7 @@ mod tests {
         for truncated in [false, true] {
             let native = window_list_payload(truncated);
             let result = runtime.window_list_with_provider(
-                &tool, now_ms(), json!({"limit": 1}).as_object().unwrap(), |_, _, _, _, _, _| Ok(native.clone()),
+                &tool, now_ms(), json!({"limit": 1}).as_object().unwrap(), |_, _, _| Ok(native.clone()),
             );
             assert_eq!(result["evidence"]["windowEnumerationAttempted"], json!(true));
             assert_eq!(result["evidence"]["dispatched"], json!(false));
@@ -2284,7 +2295,7 @@ mod tests {
                 &wl_tool,
                 now_ms(),
                 json!({ "includeUntitled": bad_untitled }).as_object().unwrap(),
-                |_, _, _, _, _, _| {
+                |_, _, _| {
                     called.set(true);
                     Ok(JsonObject::new())
                 },

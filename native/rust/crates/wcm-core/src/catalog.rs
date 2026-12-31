@@ -935,7 +935,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "window.list",
             title: "List Windows",
-            description: "List visible top-level windows through the Rust Win32 provider. Filter by processName, processId, titleContains or titleExact, and className before applying limit. If a possible match needs an unreadable process name, processNameFilterComplete=false and observationCompleted=false. An unreadable or possibly truncated title has titleReadComplete=false. When a possible match needs that title, titleFilterComplete=false and observationCompleted=false independently of the result limit.",
+            description: "List visible top-level windows through the Rust Win32 provider. Filter by windowHandleHash, processName, processId, titleContains or titleExact, and className before applying limit. If a possible match needs an unreadable process name, processNameFilterComplete=false and observationCompleted=false. An unreadable or possibly truncated title has titleReadComplete=false. When a possible match needs that title, titleFilterComplete=false and observationCompleted=false independently of the result limit.",
             capability: "window.read",
             provider: "windows-rust",
             risk: ToolRisk::Read,
@@ -945,6 +945,10 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
                     "includeUntitled": { "type": "boolean", "default": false },
+                    "windowHandleHash": {
+                        "type": "string", "minLength": 1, "pattern": "\\S",
+                        "description": "Recheck a visible window from an earlier result. Outer whitespace and ASCII case are ignored. Combine with processId, processName, className or a title to narrow the match. Handles can be reused. Set includeUntitled=true to include windows without a title."
+                    },
                     "processId": process_id_schema(
                         "Return only windows owned by this process. Combine with a title filter and includeUntitled before applying limit. A complete search with exactly one match returns summary.windowHandleHash. An unreadable process ID on a possible match sets processIdFilterComplete=false and observationCompleted=false. Windows can reuse process IDs after exit."
                     ),
@@ -1265,7 +1269,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                                 "arguments": { "type": "object" },
                                 "windowFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,
-                                    "description": "For observe.start: use an earlier window.list filtered by at least one of processName, processId, titleContains, titleExact or className (zero-based index). Execution stops at that list unless the search is complete with exactly one match. Omit requestKey and window hashes on the start and window hashes on its sessionFromStep consumers. Preview shows windowBindings without selecting a window."
+                                    "description": "For observe.start: use an earlier window.list filtered by at least one of windowHandleHash, processName, processId, titleContains, titleExact or className (zero-based index). Execution stops at that list unless the search is complete with exactly one match. Omit requestKey and window hashes on the start and window hashes on its sessionFromStep consumers. Preview shows windowBindings without selecting a window."
                                 },
                                 "sessionFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,
