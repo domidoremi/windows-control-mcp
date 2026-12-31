@@ -2166,7 +2166,7 @@ impl Runtime {
             let mut visual_target = screenshot::VisualWait::default();
             #[cfg(windows)]
             let mut image = vision::ImageQuery::new(&query);
-            let mut state_reader = uia::StateReader::default();
+            let mut uia_reader = uia::WaitReader::default();
             let state = match condition {
                 "uia_toggle_state" => Some((uia::StateProperty::Toggle, json!(expected_toggle_state))),
                 "uia_enabled" | "uia_disabled" => Some((uia::StateProperty::Enabled, json!(condition == "uia_enabled"))),
@@ -2193,14 +2193,14 @@ impl Runtime {
                     // The pacing interval must not truncate an otherwise complete UIA read.
                     // Keep the per-read budget fixed near the wait deadline; check the overall
                     // deadline after the synchronous read, without claiming a late match.
-                    "uia_present" | "uia_absent" => uia::uia_find(&query, timeout_ms.min(800))
+                    "uia_present" | "uia_absent" => uia_reader.find(&query, timeout_ms.min(800))
                         .and_then(uia_wait_observation),
                     "window_present" | "window_absent" => find_matching_window(&query),
                     _ => {
                         let Some((property, _)) = &state else {
                             return self.validation_failure(tool, started_at, "Unsupported wait condition provider.");
                         };
-                        state_reader.read(*property, &query, timeout_ms.min(800)).and_then(uia_wait_observation)
+                        uia_reader.read(*property, &query, timeout_ms.min(800)).and_then(uia_wait_observation)
                     }
                 };
                 if condition == "uia_toggle_state" {

@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.38.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.42.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -217,6 +217,8 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 ### 在同一窗口中定位目标
 
 三步工作流成功后，将 `summary.targetIds["1"]`（标准模式为 `data.targetIds["1"]`）传给同一服务进程的 `target.preview`，即可预览等待命中的按钮，无需再查找。`uia_absent` 等未返回目标的等待没有对应条目。
+
+`uia_present` 和 `uia_absent` 使用指定窗口或会话窗口时，首次读取会记录窗口句柄、线程和进程，每次搜索前后都会核对。原窗口丢失或身份变化会结束等待，不会确认控件出现或消失。可在标准证据中查看 `uiaStateIdentityMatched` 和 `uiaStateIdentityPhase`。
 
 如需重新定位按钮，在等待和停止之间插入以下步骤。只需定位时，可用它替换等待步骤，并省略启动时的 `includeUiaEvents`。
 
