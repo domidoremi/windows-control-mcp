@@ -1125,7 +1125,7 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
             fixture.state.name_reads.load(Ordering::Acquire),
             fixture.state.toggle_reads.load(Ordering::Acquire),
         );
-        for condition in ["uia_enabled", "uia_disabled", "uia_toggle_state"] {
+        for condition in ["uia_enabled", "uia_disabled", "uia_toggle_state", "uia_present", "uia_absent"] {
             let enabled = condition != "uia_disabled";
             fixture.state.enabled.store(enabled, Ordering::Release);
             let mut expected = json!({
@@ -1156,6 +1156,22 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
                 assert_eq!(observed["toggleState"], "off");
                 assert_eq!(observed["toggleStateObservation"]["readCompleted"], true);
                 fixture.change_toggle(ToggleState_On, false);
+            } else if matches!(condition, "uia_present" | "uia_absent") {
+                let action_id = &result["data"]["targetId"];
+                assert!(action_id.is_string());
+                assert_eq!(action_id, &evidence["resolveResult"]["data"]["targetId"]);
+                let wait = &evidence["conditionResult"]["data"];
+                if condition == "uia_present" {
+                    assert!(wait["targetId"].is_string());
+                    assert_ne!(&wait["targetId"], action_id);
+                    // The next iteration must observe that this exact name is now absent.
+                    fixture.change_name("uia-event-renamed");
+                } else {
+                    assert!(wait.get("targetId").is_none());
+                    assert_eq!(wait["lastObservation"]["observationStatus"], "not_found");
+                    assert_eq!(wait["lastObservation"]["observationCompleted"], true);
+                    fixture.change_name("uia-event-initial");
+                }
             } else {
                 assert_eq!(observed["isEnabled"], enabled);
                 assert_eq!(observed["enabledObservation"]["readCompleted"], true);

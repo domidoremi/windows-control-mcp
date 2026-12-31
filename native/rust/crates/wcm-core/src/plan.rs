@@ -852,7 +852,7 @@ pub fn build_automation_plan_checked(
             if let Some(issue) = validate_against_schema(expected, &EXPECTED_CONDITION_SCHEMA, "$.verify.expected") {
                 return Err(AutomationPlanError::new(
                     issue.path,
-                    "Use a nonempty window query for window_present/window_absent. For uia_enabled, uia_disabled or uia_toggle_state supply query.windowHandleHash and a control selector; supply expectedToggleState only for uia_toggle_state.",
+                    "Use a nonempty window query for window_present/window_absent. For uia_present, uia_absent, uia_enabled, uia_disabled or uia_toggle_state supply query.windowHandleHash and a control selector; supply expectedToggleState only for uia_toggle_state.",
                 ));
             }
             Some(expected.clone())

@@ -255,7 +255,9 @@ To wait for a control, set `verify.expected` as shown below. Replace the hash wi
 }
 ```
 
-Use `uia_disabled` for a disabled control, or `uia_toggle_state` with `expectedToggleState` set to `on`, `off` or `indeterminate`. All three require `query.windowHandleHash` and a control selector. These checks poll without a session, input, capture or wake. A missing control does not count as disabled.
+Use `uia_present` to wait for a matching control or `uia_absent` to wait until a complete search finds no match. Losing the window or failing to read the tree does not confirm absence. For example, use `uia_absent` with the progress indicator's `automationId` to wait for it to disappear.
+
+Use `uia_disabled` for a disabled control, or `uia_toggle_state` with `expectedToggleState` set to `on`, `off` or `indeterminate`. All five UIA conditions require `query.windowHandleHash` and a control selector. These checks poll without a session, input, capture or wake. A missing control does not count as disabled.
 
 The wait uses one of the four steps, after the action and optional preview, before an optional screenshot. A timeout stops the screenshot. Check `evidence.conditionResult` and `actionResult` separately. `conditionVerified: true` confirms what was observed, not which action caused it. Replay returns the historical result. If the action may have run, retry only `observe.waitFor` with the same condition arguments.
 

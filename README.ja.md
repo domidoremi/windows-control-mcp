@@ -255,7 +255,9 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 }
 ```
 
-無効になるのを待つ場合は `uia_disabled`、トグル状態を待つ場合は `uia_toggle_state` と `expectedToggleState`（`on`、`off`、`indeterminate`）を指定します。いずれも `query.windowHandleHash` とコントロールのセレクターが必要です。セッションを使わずにポーリングし、入力、画面取得、ウィンドウの復帰は行いません。見つからないコントロールを無効とは判定しません。
+一致するコントロールの出現を待つには `uia_present`、検索が完了して一致がないことを確認するには `uia_absent` を指定します。例えば、進捗バーの `automationId` と `uia_absent` を組み合わせると、バーが消えるまで待機できます。対象ウィンドウの消失やツリーの読み取り失敗は不在の証明になりません。
+
+無効になるのを待つ場合は `uia_disabled`、トグル状態を待つ場合は `uia_toggle_state` と `expectedToggleState`（`on`、`off`、`indeterminate`）を指定します。5 つの UIA 条件はいずれも `query.windowHandleHash` とコントロールのセレクターが必要です。セッションを使わずにポーリングし、入力、画面取得、ウィンドウの復帰は行いません。見つからないコントロールを無効とは判定しません。
 
 待機は最大 4 ステップのうち 1 ステップを使い、操作と任意のプレビューの後、任意の画面取得の前に実行されます。タイムアウトすると画面取得は行いません。`evidence.conditionResult` と `actionResult` は別々に確認してください。`conditionVerified: true` は観測時の状態を示し、操作との因果関係は証明しません。再生時は過去の結果を返します。操作が送信された可能性がある場合、同じ条件で `observe.waitFor` のみを再試行します。
 
