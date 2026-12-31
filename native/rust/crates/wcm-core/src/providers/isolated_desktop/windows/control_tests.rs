@@ -208,6 +208,27 @@ fn owned_desktop_native_capture_and_semantic_probe() {
             if listed["ok"] != true || listed["data"]["searchComplete"] != true {
                 return Err(ProviderError::new("verification_failed", "Button discovery incomplete.", listed));
             }
+            // Read the same stable UIA tree in one-row pages. System buttons may also be present.
+            let mut offset = 0;
+            for expected in 0..2usize {
+                let page = runtime.run_tool("target.list", &json!({
+                    "windowHandleHash":hash, "controlType":"Button", "timeoutMs":3_000,
+                    "limit":1, "offset":offset, "evidenceLevel":"standard", "maxOutputTokens":2000,
+                }));
+                if page["ok"] != true {
+                    return Err(ProviderError::new("verification_failed", "Button page lookup failed.", page));
+                }
+                let data = &page["data"];
+                if data["count"] != 1 || data["offset"] != expected
+                    || data["controls"][0] != listed["data"]["controls"][expected]
+                {
+                    return Err(ProviderError::new("verification_failed", "Button page differed from discovery.", page));
+                }
+                if expected == 0 {
+                    offset = data["nextOffset"].as_u64()
+                        .ok_or_else(|| ProviderError::unavailable("Missing second button page."))?;
+                }
+            }
             let discovered = listed["data"]["controls"].as_array().and_then(|items| {
                 items.iter().find(|item| item["name"] == "Commit marker")
             }).ok_or_else(|| ProviderError::unavailable("Button missing from discovery."))?;
@@ -445,26 +466,28 @@ fn isolated_control_fixture() {
     }
     .unwrap();
     let button_class = wide("BUTTON");
-    let button_title = wide("Commit marker");
-    let _button = unsafe {
-        CreateWindowExW(
-            WS_EX_NOACTIVATE,
-            PCWSTR(button_class.as_ptr()),
-            PCWSTR(button_title.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            180,
-            16,
-            140,
-            40,
-            Some(hwnd),
-            Some(HMENU(77usize as *mut _)),
-            None,
-            None,
-        )
+    for (id, y, label) in [(77usize, 16, "Commit marker"), (78, 76, "Other control")] {
+        let button_title = wide(label);
+        unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                PCWSTR(button_class.as_ptr()),
+                PCWSTR(button_title.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                180,
+                y,
+                140,
+                40,
+                Some(hwnd),
+                Some(HMENU(id as *mut _)),
+                None,
+                None,
+            )
+        }
+        .unwrap();
     }
-    .unwrap();
     let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
-    // Publish readiness only after the button exists and the owner pumps messages.
+    // Publish readiness only after both buttons exist and the owner pumps messages.
     unsafe { PostMessageW(Some(hwnd), WM_APP, WPARAM(0), LPARAM(0)) }.unwrap();
     let mut message = MSG::default();
     loop {

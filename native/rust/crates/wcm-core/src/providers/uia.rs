@@ -1,5 +1,10 @@
+const MAX_TRAVERSAL_NODES: usize = 2_000;
+// The root counts toward the visit budget but never toward the descendant offset.
+pub(crate) const MAX_LIST_OFFSET: usize = MAX_TRAVERSAL_NODES - 2;
+
 #[cfg(windows)]
 mod imp {
+    use super::MAX_TRAVERSAL_NODES;
     use std::collections::VecDeque;
     use std::time::{Duration, Instant};
 
@@ -46,7 +51,6 @@ mod imp {
     use crate::providers::{ProviderError, bounds_object, hash_text_16};
     use crate::types::JsonObject;
 
-    const MAX_TRAVERSAL_NODES: usize = 2_000;
     const MAX_TRAVERSAL_DEPTH: usize = 24;
     const MAX_TRAVERSAL_QUEUE: usize = 4_000;
 
@@ -1107,55 +1111,72 @@ mod imp {
         }
     }
 
-    fn list_control(
-        el: &IUIAutomationElement, budget: &mut TraversalBudget<impl Fn() -> Instant>,
-        filter: Option<&str>, limit: usize, controls: &mut Vec<Value>,
-    ) -> Result<bool, ProviderError> {
-        let Some(kind) = budget.read("CurrentControlType", || unsafe { el.CurrentControlType() }
-            .map(control_type_name)
-            .map_err(|err| ProviderError::unavailable(format!("UIA ControlType read failed: {err}"))))?
-        else { return Ok(false) };
-        if filter.is_some_and(|expected| !kind.eq_ignore_ascii_case(expected)) {
-            return Ok(false);
+    struct ControlPage<'a> {
+        filter: Option<&'a str>,
+        skip: usize,
+        limit: usize,
+        controls: Vec<Value>,
+    }
+
+    impl ControlPage<'_> {
+        // Only read labels and identities for returned rows. The next matching type alone
+        // proves that another page exists, subject to the traversal deadline.
+        fn visit(&mut self, kind: &str, read: impl FnOnce() -> Result<Option<Value>, ProviderError>)
+            -> Result<bool, ProviderError>
+        {
+            if self.filter.is_some_and(|expected| !kind.eq_ignore_ascii_case(expected)) {
+                return Ok(false);
+            }
+            if self.skip > 0 {
+                self.skip -= 1;
+                return Ok(false);
+            }
+            if self.controls.len() == self.limit {
+                return Ok(true);
+            }
+            if let Some(control) = read()? {
+                self.controls.push(control);
+            }
+            Ok(false)
         }
-        // One more match proves truncation. Do not read its name or identity.
-        if controls.len() == limit {
-            return Ok(true);
-        }
+    }
+
+    fn read_control(
+        el: &IUIAutomationElement, kind: &str, budget: &mut TraversalBudget<impl Fn() -> Instant>,
+    ) -> Result<Option<Value>, ProviderError> {
         let mut row = JsonObject::new();
         row.insert("controlType".into(), json!(kind));
         // Some system controls have no usable runtime ID. Report that locally;
         // never fabricate an identifier or make this a cached action target.
         let Some(identity) = budget.read("GetRuntimeId", || Ok(element_runtime_id_hash(el)))?
-        else { return Ok(false) };
+        else { return Ok(None) };
         match identity {
             Ok(id) => { row.insert("runtimeIdHash".into(), json!(id)); }
             Err(_) => { row.insert("runtimeIdUnavailable".into(), json!(true)); }
         }
         let Some(protection) = budget.read("IsPassword", || Ok(unsafe {
             el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true)
-        }.ok()))? else { return Ok(false) };
+        }.ok()))? else { return Ok(None) };
         if let Err(reason) = require_unprotected(protection) {
             row.insert("labelsOmitted".into(), json!(reason));
         } else {
             for (key, operation) in [("name", "CurrentName"), ("automationId", "CurrentAutomationId")] {
                 let Some(text) = budget.read(operation, || Ok(unsafe {
                     if key == "name" { el.CurrentName() } else { el.CurrentAutomationId() }
-                }))? else { return Ok(false) };
+                }))? else { return Ok(None) };
                 match text {
                     Ok(value) => bounded_control_text(&mut row, key, value),
                     Err(_) => { row.insert(format!("{key}Unavailable"), json!(true)); }
                 }
             }
         }
-        controls.push(Value::Object(row));
-        Ok(false)
+        Ok(Some(Value::Object(row)))
     }
 
     pub(crate) fn uia_list(
-        window: &str, filter: Option<&str>, limit: usize, timeout_ms: u64,
+        window: &str, filter: Option<&str>, offset: usize, limit: usize, timeout_ms: u64,
     ) -> Result<(Vec<Value>, JsonObject), ProviderError> {
-        let mut controls = Vec::new();
+        let mut page = ControlPage { filter, skip: offset, limit, controls: Vec::new() };
         let mut search_attempted = false;
         let payload = observe_search(|| {
             let _com = ComGuard::init()?;
@@ -1163,7 +1184,13 @@ mod imp {
             search_attempted = true;
             let search = search_window(
                 &automation, Some(window), timeout_ms, UiaSearchScope::Descendants, 0,
-                |node, budget| list_control(node, budget, filter, limit, &mut controls),
+                |node, budget| {
+                    let Some(kind) = budget.read("CurrentControlType", || unsafe { node.CurrentControlType() }
+                        .map(control_type_name)
+                        .map_err(|err| ProviderError::unavailable(format!("UIA ControlType read failed: {err}"))))?
+                    else { return Ok(false) };
+                    page.visit(kind, || read_control(node, kind, budget))
+                },
             )?;
             let mut out = JsonObject::new();
             search.outcome.insert_evidence(&mut out);
@@ -1185,7 +1212,7 @@ mod imp {
             error.payload.insert("uiaSearchAttempted".into(), json!(search_attempted));
             error
         })?;
-        Ok((controls, payload))
+        Ok((page.controls, payload))
     }
 
     fn uia_find_dispatch(query: &JsonObject, timeout_ms: u64) -> Result<JsonObject, ProviderError> {
@@ -2983,6 +3010,43 @@ mod imp {
         }
 
         #[test]
+        fn uia_list_pages_after_filtering_and_only_reads_returned_controls() {
+            for (buttons, offset, expected, more) in [
+                (50, 0, 50, false), (51, 0, 50, true), (51, 50, 1, false), (51, 51, 0, false),
+            ] {
+                let now = Instant::now();
+                let budget = TraversalBudget {
+                    deadline: now + Duration::from_millis(50), now: || now, crossed_by: None,
+                };
+                let mut page = ControlPage {
+                    filter: Some("bUtToN"), skip: offset, limit: 50, controls: Vec::new(),
+                };
+                let mut reads = Vec::new();
+                let outcome = walk_breadth_first(
+                    0usize, UiaSearchScope::Descendants, 0, budget,
+                    |node, _| {
+                        let kind = if node % 2 == 0 { "Button" } else { "Text" };
+                        page.visit(kind, || {
+                            reads.push(*node);
+                            Ok(Some(json!({"name":if *node == 102 { "Export" } else { "Open" }})))
+                        })
+                    },
+                    |node, step| Ok(match step {
+                        WalkStep::FirstChild if *node == 0 => Some(1),
+                        WalkStep::NextSibling if *node < buttons * 2 => Some(*node + 1),
+                        _ => None,
+                    }),
+                );
+                assert_eq!(outcome.found.is_some(), more);
+                assert_eq!(page.controls.len(), expected);
+                assert_eq!(reads, (1..=expected).map(|i| (i + offset) * 2).collect::<Vec<_>>());
+                if offset == 50 {
+                    assert_eq!(page.controls[0]["name"], "Export");
+                }
+            }
+        }
+
+        #[test]
         fn uia_walk_preserves_peer_priority_scope_and_match_index() {
             // Root 0 has children 1 and 2. Their children are 3 and 4 respectively.
             for (scope, index, expected) in [
@@ -3208,7 +3272,7 @@ impl ToggleStateReader {
 
 #[cfg(not(windows))]
 pub(crate) fn uia_list(
-    _window: &str, _filter: Option<&str>, _limit: usize, _timeout_ms: u64,
+    _window: &str, _filter: Option<&str>, _offset: usize, _limit: usize, _timeout_ms: u64,
 ) -> Result<(Vec<serde_json::Value>, crate::types::JsonObject), crate::providers::ProviderError> {
     Err(crate::providers::ProviderError::unavailable(
         "COM IUIAutomation provider is only available on Windows.",

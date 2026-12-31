@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.30.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.31.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -115,7 +115,11 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 
 `target.list` はウィンドウの明示指定が必須で、その子孫コントロールだけを列挙します。UIA の `Value` の読み取り、操作、ターゲットのキャッシュ、`targetId` の発行は行いません。省略可能な `controlType` は ASCII の大文字と小文字を区別せずに完全一致で照合します。`limit` は 1–50（既定値 20）、`timeoutMs` は 50–5000（既定値 1000）です。
 
-`data.searchComplete=false` の場合、一覧にないコントロールが存在しないとは判断できません。`data.truncationReason="result_limit"` は上限を超えて少なくとももう 1 件一致したことを示します。保護されたコントロールや保護状態が不明な場合は、`labelsOmitted` に `name` と `automationId` を省略した理由が入ります。128 文字を超えるラベルは `namePreview` または `automationIdPreview` として先頭部分だけを返すため、完全一致のセレクターには使えません。
+`offset`（0–1998、既定値 0）は、`controlType` で絞り込んだ後、一致するコントロールを幅優先順に指定件数だけスキップします。`data.truncationReason="result_limit"` の場合のみ、次の一致が確認され、`data.nextOffset` が返ります。値が 20 なら、同じウィンドウと絞り込み条件で次のページを取得します。例：`{"windowHandleHash":"<windowHandleHash>","controlType":"Button","offset":20,"evidenceLevel":"standard"}`。
+
+呼び出しごとに現在の UIA ツリーを再走査するため、画面が変わるとページ間で重複や抜けが生じることがあります。スキップしたコントロールにも時間と走査件数の制限が適用されます。`data.searchComplete` は今回の走査が完了したかを示し、スキップした項目まで返したことを意味しません。`false` の場合、`nextOffset` がなくても、一覧にないコントロールが存在しないとは判断できません。
+
+保護されたコントロールや保護状態が不明な場合は、`labelsOmitted` に `name` と `automationId` を省略した理由が入ります。128 文字を超えるラベルは `namePreview` または `automationIdPreview` として先頭部分だけを返すため、完全一致のセレクターには使えません。
 
 ## ワークフロー内で観測セッションを使う
 

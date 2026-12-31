@@ -635,7 +635,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "target.list",
             title: "List UIA Controls",
-            description: "List UIA descendants of a specific window without reading Value, caching targets or performing actions. Use evidenceLevel=standard for data.controls. Check searchComplete before inferring absence. Call target.resolve with kind=uia, the same windowHandleHash and the selected control's runtimeIdHash in query.runtimeIdHash.",
+            description: "List UIA descendants of a specific window without reading Value, caching targets or performing actions. Use evidenceLevel=standard for data.controls. Pass nextOffset as offset for the next page. Each call scans the live tree again; positions can change. searchComplete describes the scan, not skipped rows. Call target.resolve with kind=uia, the same windowHandleHash and the selected control's runtimeIdHash in query.runtimeIdHash.",
             capability: "target.list",
             provider: "windows-rust",
             risk: ToolRisk::Read,
@@ -650,6 +650,10 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "controlType": {
                         "type": "string", "minLength": 1, "pattern": "\\S",
                         "description": "Match a UIA control type exactly, ignoring ASCII case as in target.resolve."
+                    },
+                    "offset": {
+                        "type": "integer", "minimum": 0, "maximum": crate::providers::uia::MAX_LIST_OFFSET, "default": 0,
+                        "description": "Skip this many matching controls in breadth-first order after controlType filtering. Skipped nodes still consume time and traversal budgets. A partial search without nextOffset cannot establish absence."
                     },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 },
                     "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 1000 }
