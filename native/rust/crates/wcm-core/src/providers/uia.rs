@@ -2001,6 +2001,170 @@ mod imp {
 
     type ValueSample = Result<BSTR, &'static str>;
 
+    fn attach_read_value(
+        out: &mut JsonObject, include_value: bool, max_chars: usize,
+        sample: impl FnOnce() -> ValueSample,
+    ) {
+        let sampled = if include_value { sample() } else { Err("not_requested") };
+        match sampled {
+            Ok(value) => {
+                // Bound the UTF-8 allocation as well as the returned text. The COM BSTR
+                // already exists, but a large value need not be copied in full again.
+                let mut length = 0;
+                let mut text = String::new();
+                for scalar in char::decode_utf16(value.iter().copied()) {
+                    if length < max_chars { text.push(scalar.unwrap_or(char::REPLACEMENT_CHARACTER)); }
+                    length += 1;
+                }
+                out.insert("valueObservation".into(), json!("observed"));
+                out.insert("valueLength".into(), json!(length));
+                out.insert("valueTruncated".into(), json!(length > max_chars));
+                // Array entries are omitted by default summaries and workflow receipts.
+                out.insert("values".into(), json!([{"text":text}]));
+            }
+            Err(reason) => {
+                out.insert("valueObservation".into(), json!(reason));
+                out.insert("valueLength".into(), Value::Null);
+                out.insert("valueTruncated".into(), Value::Null);
+            }
+        }
+    }
+
+    fn read_with_identity(
+        mut matches: impl FnMut() -> bool, read: impl FnOnce() -> JsonObject,
+    ) -> Result<JsonObject, ProviderError> {
+        let before = matches();
+        let mut out = if before { read() } else { JsonObject::new() };
+        if !before || !matches() {
+            // Discard all sampled content, not only the value, on identity loss.
+            let mut error = uia_error("stale_target", "The original UIA target identity is unavailable or changed.", "read");
+            error.payload.insert("uiaReadIdentityMatched".into(), json!(false));
+            error.payload.insert("valueReadAttempted".into(), out.get("valueReadAttempted").cloned().unwrap_or(json!(false)));
+            error.payload.insert("observationCompleted".into(), json!(false));
+            return Err(error);
+        }
+        out.insert("uiaReadIdentityMatched".into(), json!(true));
+        out.insert("observationCompleted".into(), json!(true));
+        Ok(out)
+    }
+
+    fn target_read_search_failure(error: ProviderError) -> ProviderError {
+        let mut filtered = uia_error(&error.code, "The UIA target could not be revalidated for reading.", "read");
+        let source = &error.payload;
+        // Preserve bounded search diagnostics, never labels, sampled values or free-form errors.
+        for key in ["visitedNodes", "maxDepthReached"] {
+            if let Some(value) = source.get(key).filter(|value| value.as_u64().is_some()) {
+                filtered.payload.insert(key.into(), value.clone());
+            }
+        }
+        for key in ["truncated", "searchComplete"] {
+            if let Some(value) = source.get(key).filter(|value| value.is_boolean()) {
+                filtered.payload.insert(key.into(), value.clone());
+            }
+        }
+        for (key, allowed) in [
+            ("uiaFailureStage", &["root_resolution", "walker_initialization", "traversal", "target_readback"][..]),
+            ("truncationReason", &["timeout", "node_limit", "depth_limit"][..]),
+            ("mismatchedSelector", &["automationId", "controlType", "className", "runtimeIdHash", "name", "nameExact"][..]),
+        ] {
+            if let Some(value) = source.get(key).and_then(Value::as_str).filter(|value| allowed.contains(value)) {
+                filtered.payload.insert(key.into(), json!(value));
+            }
+        }
+        if source.get("targetResolved") == Some(&Value::Bool(false)) {
+            filtered.payload.insert("targetResolved".into(), json!(false));
+        }
+        if let Some(source) = source.get("uiaSearchTiming").and_then(Value::as_object) {
+            let mut timing = JsonObject::new();
+            for key in ["budgetMs", "rootResolutionMs", "walkerInitializationMs", "traversalMs", "elapsedMs"] {
+                if let Some(value) = source.get(key).filter(|value| value.as_u64().is_some()) {
+                    timing.insert(key.into(), value.clone());
+                }
+            }
+            for key in ["windowLookupMs", "elementFromHandleMs"] {
+                if let Some(value) = source.get(key).filter(|value| value.is_null() || value.as_u64().is_some()) {
+                    timing.insert(key.into(), value.clone());
+                }
+            }
+            if let Some(value) = source.get("budgetExpiredBeforeTraversal").filter(|value| value.is_boolean()) {
+                timing.insert("budgetExpiredBeforeTraversal".into(), value.clone());
+            }
+            if let Some(value) = source.get("traversalDeadlineOperation").filter(|value| value.is_null()
+                || value.as_str().is_some_and(|value| ["CurrentName", "GetRuntimeId", "CurrentAutomationId",
+                    "CurrentControlType", "CurrentClassName", "GetNextSiblingElement", "GetFirstChildElement"].contains(&value))) {
+                timing.insert("traversalDeadlineOperation".into(), value.clone());
+            }
+            if let Some(value) = source.get("scope").and_then(Value::as_str)
+                .filter(|value| *value == "root_walker_and_traversal_excludes_com_initialization_and_target_readback") {
+                timing.insert("scope".into(), json!(value));
+            }
+            if !timing.is_empty() { filtered.payload.insert("uiaSearchTiming".into(), json!(timing)); }
+        }
+        // A complete unsuccessful search is not a completed control-state read.
+        filtered.payload.insert("observationCompleted".into(), json!(false));
+        filtered
+    }
+
+    pub fn uia_read(
+        target: &JsonObject, include_value: bool, max_chars: usize, timeout_ms: u64,
+    ) -> Result<JsonObject, ProviderError> {
+        let required = |key: &str| target.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+        let hash = required("windowHandleHash").ok_or_else(|| uia_error(
+            "unsupported_target", "Reading a UIA target requires windowHandleHash.", "read",
+        ))?;
+        let expected_rid = required("runtimeIdHash").ok_or_else(|| uia_error(
+            "unsupported_target", "Reading a UIA target requires runtimeIdHash.", "read",
+        ))?;
+        let original = visual_target_by_hash(hash).ok_or_else(|| uia_error(
+            "stale_target", "The original UIA window is unavailable.", "read",
+        ))?;
+        let _com = ComGuard::init()?;
+        let automation = create_automation()?;
+        let resolved = refind_or_stale(&automation, target, "read", timeout_ms)
+            .map_err(target_read_search_failure)?;
+        let el = &resolved.element;
+        read_with_identity(|| {
+            TargetIdentity::capture(original.0) == Some(original.1)
+                && visual_target_by_hash(hash) == Some(original)
+                && element_runtime_id_hash(el).ok().is_some_and(|id| id.eq_ignore_ascii_case(expected_rid))
+        }, || {
+            let value_pattern = unsafe {
+                el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            }.ok();
+            let selected = unsafe {
+                el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+            }.ok().and_then(|pattern| unsafe { pattern.CurrentIsSelected() }.ok()).map(|flag| flag.as_bool());
+            let toggle = unsafe {
+                el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+            }.ok().and_then(|pattern| unsafe { pattern.CurrentToggleState() }.ok()).and_then(toggle_state_name);
+            let read_only = value_pattern.as_ref()
+                .and_then(|pattern| unsafe { pattern.CurrentIsReadOnly() }.ok()).map(|flag| flag.as_bool());
+            let mut out = JsonObject::new();
+            out.insert("provider".into(), json!("windows-rust"));
+            out.insert("route".into(), json!("uia"));
+            out.insert("isEnabled".into(), json!(control_flag(el, UIA_IsEnabledPropertyId)));
+            out.insert("isOffscreen".into(), json!(control_flag(el, UIA_IsOffscreenPropertyId)));
+            out.insert("isReadOnly".into(), json!(read_only));
+            out.insert("isSelected".into(), json!(selected));
+            out.insert("toggleState".into(), json!(toggle));
+            let mut value_read_attempted = false;
+            attach_read_value(&mut out, include_value, max_chars, || {
+                let protection = unsafe { el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok();
+                if let Some(pattern) = value_pattern.as_ref() {
+                    sample_value(protection, || {
+                        value_read_attempted = true;
+                        unsafe { pattern.CurrentValue() }.ok()
+                    })
+                } else {
+                    require_unprotected(protection)?;
+                    Err("unsupported_pattern")
+                }
+            });
+            out.insert("valueReadAttempted".into(), json!(value_read_attempted));
+            out
+        })
+    }
+
     fn require_unprotected(protection: Option<VARIANT>) -> Result<(), &'static str> {
         // Ignore UIA defaults. Unsupported properties may be a reserved COM object.
         match protection.filter(|v| v.vt() == VT_BOOL).and_then(|v| bool::try_from(&v).ok()) {
@@ -2392,6 +2556,104 @@ mod imp {
             assert_eq!(row["automationIdPreview"], exact);
             assert!(!row.contains_key("namePreview"));
             assert!(!row.contains_key("automationId"));
+        }
+
+        #[test]
+        fn uia_read_search_failures_keep_only_typed_bounded_diagnostics() {
+            let timing = json!({
+                "budgetMs":50, "rootResolutionMs":2, "windowLookupMs":1,
+                "elementFromHandleMs":null, "walkerInitializationMs":3, "traversalMs":45,
+                "traversalDeadlineOperation":"GetRuntimeId", "elapsedMs":50,
+                "budgetExpiredBeforeTraversal":false,
+                "scope":"root_walker_and_traversal_excludes_com_initialization_and_target_readback"
+            });
+            let mut payload = json!({
+                "visitedNodes":12, "maxDepthReached":3, "truncated":true, "searchComplete":false,
+                "truncationReason":"timeout", "uiaFailureStage":"traversal",
+                "targetResolved":false, "mismatchedSelector":"runtimeIdHash",
+                "uiaSearchTiming":timing, "observationCompleted":true, "observationStatus":"not_found",
+                "target":{"name":"synthetic-private-label"},
+                "values":[{"text":"synthetic-private-value"}],
+                "providerReadError":{"message":"synthetic-private-error"},
+                "extra":"synthetic-private-extra"
+            }).as_object().unwrap().clone();
+            payload["uiaSearchTiming"]["extra"] = json!("synthetic-private-timing");
+            let error = target_read_search_failure(ProviderError::new("timeout", "synthetic-private-message", payload));
+            assert_eq!(error.code, "timeout");
+            for (key, expected) in [
+                ("visitedNodes",json!(12)), ("maxDepthReached",json!(3)), ("truncated",json!(true)),
+                ("searchComplete",json!(false)), ("truncationReason",json!("timeout")),
+                ("uiaFailureStage",json!("traversal")), ("targetResolved",json!(false)),
+                ("mismatchedSelector",json!("runtimeIdHash")), ("observationCompleted",json!(false)),
+            ] { assert_eq!(error.payload[key], expected, "{key}"); }
+            assert_eq!(error.payload["uiaSearchTiming"], timing);
+            assert!(!Value::Object(error.payload).to_string().contains("synthetic-private"));
+            assert!(!error.message.contains("synthetic-private"));
+
+            let malformed = json!({"visitedNodes":{"text":"synthetic-private"}, "truncated":"synthetic-private",
+                "uiaFailureStage":"synthetic-private", "uiaSearchTiming":{"budgetMs":"synthetic-private",
+                    "scope":"synthetic-private", "traversalDeadlineOperation":"synthetic-private"}});
+            let error = target_read_search_failure(ProviderError::new("provider_unavailable", "Failure", malformed.as_object().unwrap().clone()));
+            assert!(!error.payload.contains_key("uiaSearchTiming"));
+            assert!(!Value::Object(error.payload).to_string().contains("synthetic-private"));
+        }
+
+        #[test]
+        fn uia_read_values_are_opt_in_bounded_unicode_and_summary_safe() {
+            let mut omitted = JsonObject::new();
+            attach_read_value(&mut omitted, false, 10, || panic!("unrequested value sampled"));
+            assert_eq!(omitted["valueObservation"], "not_requested");
+            assert!(!omitted.contains_key("values"));
+            for (value, max, expected, length, truncated) in [
+                ("", 10, "", 0, false),
+                ("A😀中文", 3, "A😀中", 4, true),
+                ("A😀中文", 4, "A😀中文", 4, false),
+                ("A😀中文", 0, "", 4, true),
+            ] {
+                let mut out = JsonObject::new();
+                attach_read_value(&mut out, true, max, || Ok(allocate_set_value_bstr(value).unwrap()));
+                assert_eq!(out["valueObservation"], "observed");
+                assert_eq!(out["values"], json!([{"text":expected}]));
+                assert_eq!(out["valueLength"], length);
+                assert_eq!(out["valueTruncated"], truncated);
+                let summary = crate::result::summarize_data(Some(&Value::Object(out)));
+                assert_eq!(summary["valuesCount"], 1);
+                assert!(!summary.contains_key("values"));
+            }
+        }
+
+        #[test]
+        fn uia_read_protected_unknown_and_unsupported_values_omit_body() {
+            for (protection, reason) in [
+                (None, "protection_unknown"),
+                (Some(VARIANT::from(0i32)), "protection_unknown"),
+                (Some(VARIANT::from(true)), "protected_control"),
+            ] {
+                let mut out = JsonObject::new();
+                attach_read_value(&mut out, true, 10, || sample_value(protection, || panic!("protected getter called")));
+                assert_eq!(out["valueObservation"], reason);
+                assert!(!out.contains_key("values"));
+            }
+            let mut out = JsonObject::new();
+            attach_read_value(&mut out, true, 10, || Err("unsupported_pattern"));
+            assert_eq!(out["valueObservation"], "unsupported_pattern");
+            assert!(!out.contains_key("values"));
+        }
+
+        #[test]
+        fn uia_read_identity_loss_discards_samples_and_skips_unbound_reads() {
+            let error = read_with_identity(|| false, || panic!("unbound target read")).unwrap_err();
+            assert_eq!(error.code, "stale_target");
+            let mut matches = [true, false].into_iter();
+            let error = read_with_identity(|| matches.next().unwrap(), || {
+                json!({"values":[{"text":"synthetic-secret-value"}], "isSelected":true}).as_object().unwrap().clone()
+            }).unwrap_err();
+            assert_eq!(error.code, "stale_target");
+            assert_eq!(error.payload["uiaReadIdentityMatched"], false);
+            assert!(!Value::Object(error.payload).to_string().contains("synthetic-secret-value"));
+            let read = read_with_identity(|| true, || json!({"isSelected":null}).as_object().unwrap().clone()).unwrap();
+            assert_eq!(read["isSelected"], Value::Null);
+            assert_eq!(read["uiaReadIdentityMatched"], true);
         }
 
         #[test]
@@ -3853,7 +4115,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{uia_find, uia_invoke, uia_scroll, uia_select, uia_set_value};
+pub use imp::{uia_find, uia_invoke, uia_read, uia_scroll, uia_select, uia_set_value};
 
 #[cfg(windows)]
 pub(crate) use imp::{ComGuard, WaitReader, create_automation, uia_list};
@@ -3967,6 +4229,15 @@ pub(crate) fn uia_list(
 pub fn uia_find(
     _query: &crate::types::JsonObject,
     _timeout_ms: u64,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    Err(crate::providers::ProviderError::unavailable(
+        "COM IUIAutomation provider is only available on Windows.",
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn uia_read(
+    _target: &crate::types::JsonObject, _include_value: bool, _max_chars: usize, _timeout_ms: u64,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     Err(crate::providers::ProviderError::unavailable(
         "COM IUIAutomation provider is only available on Windows.",

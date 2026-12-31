@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.51.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.52.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -160,6 +160,14 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 每次调用都会重新扫描实时 UIA 树，界面变化可能导致跨页重复或遗漏。跳过的控件仍计入时间和遍历预算。`data.searchComplete` 只说明本次扫描是否完成，不表示已返回跳过的控件。若为 `false`，即使没有 `nextOffset`，也不能据此断定未列出的控件不存在。
 
 控件受保护或保护状态未知时，`labelsOmitted` 说明省略 `name` 和 `automationId` 的原因。超过 128 个字符的标签只返回 `namePreview` 或 `automationIdPreview`，不能将预览前缀用作精确选择器。
+
+## 修改控件前读取当前状态
+
+`target.resolve` 返回窗口范围的 UIA `targetId` 后，调用 `target.read`，参数为 `{"targetId":"<targetId>"}`，可读取 `isEnabled`、`isOffscreen`、`isReadOnly`、`isSelected` 和 `toggleState`。不支持或不可读的属性返回 `null`，不伪造为 `false`。这是实时读取；`target.preview` 仍只读取缓存元数据。`target.read` 不支持点、图像、OCR、DOM 或整个桌面范围的目标。
+
+读取输入值必须显式传入 `{"targetId":"<targetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}`。仅明确为非密码控件时才读取 ValuePattern 正文，并在 `data.values[0].text` 返回。检查 `valueObservation`、`valueLength`（Unicode 标量数）和 `valueTruncated`；成功读取空字符串与值不可用不同。默认摘要和工作流回执不包含正文。`maxChars` 范围为 1–16384，默认 4096。
+
+读取会重新定位控件，在采样前后检查窗口和运行时身份；身份丢失时丢弃样本。不更新缓存目标，不点击、不聚焦、不写入、不唤醒、不截图，也不回退到 OCR 或剪贴板。`timeoutMs`（50–5000，默认 1000）限制目标搜索，不构成 COM 调用的硬截止时间。读取结果仅表示采样时状态，不保证后续操作前保持不变。
 
 ## 找回观察会话 ID
 

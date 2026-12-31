@@ -19,6 +19,13 @@ pub(super) fn mark_cached_preview(fields: &mut JsonObject) {
     }
 }
 
+pub(super) fn mark_target_read_not_attempted(fields: &mut JsonObject) {
+    for key in ["liveReadAttempted", "valueReadAttempted", "captureAttempted", "captureProduced",
+        "minimizedWakeAttempted", "targetStored", "dispatched", "verified", "observationCompleted"] {
+        fields.insert(key.into(), json!(false));
+    }
+}
+
 enum IntrusiveAction<'a> {
     Click(i32, i32, Option<&'a str>),
     Keyboard(input::KeyboardAction<'a>, Option<&'a str>),
@@ -698,6 +705,52 @@ impl Runtime {
             evidence.insert("visualChangeObserved".to_string(), Value::Null);
         }
         rejected
+    }
+
+    pub(super) fn target_read(
+        &self, tool: &ToolDefinition, started_at: i64, args: &Value,
+        read: impl FnOnce(&JsonObject, bool, usize, u64) -> Result<JsonObject, ProviderError>,
+    ) -> JsonObject {
+        let mut evidence = JsonObject::new();
+        mark_target_read_not_attempted(&mut evidence);
+        if let Some(issue) = crate::schema_validation::validate_against_schema(args, &tool.input_schema, "$") {
+            evidence.insert("inputPath".into(), json!(issue.path));
+            return failure(tool, started_at, "validation_failed", "Invalid target.read arguments.",
+                "Supply a targetId from target.resolve and check the indicated field.", evidence, false);
+        }
+        let id = args["targetId"].as_str().unwrap().trim();
+        let Some(target) = self.get_target(id) else {
+            return failure(tool, started_at, "target_not_found", "Target was not found in this runtime.",
+                "Call target.resolve to obtain a current targetId.", evidence, true);
+        };
+        if target.get("kind").and_then(Value::as_str) != Some("uia")
+            || ["windowHandleHash", "runtimeIdHash"].iter().any(|key|
+                target.get(*key).and_then(Value::as_str).is_none_or(|value| value.trim().is_empty())) {
+            return failure(tool, started_at, "validation_failed", "target.read requires a window-scoped UIA target with runtime identity.",
+                "Resolve a UIA control with an explicit windowHandleHash first.", evidence, false);
+        }
+        let include_value = args["includeValue"].as_bool().unwrap_or(false);
+        let max_chars = args["maxChars"].as_f64().unwrap_or(4096.0) as usize;
+        let timeout = args["timeoutMs"].as_f64().unwrap_or(1000.0) as u64;
+        evidence.insert("liveReadAttempted".into(), json!(true));
+        let mut data = match read(&target, include_value, max_chars, timeout) {
+            Ok(data) => data,
+            Err(mut err) => {
+                evidence.extend(err.payload);
+                err.payload = evidence;
+                return self.windows_provider_failure(tool, started_at, &err,
+                    "Refresh target.resolve after an identity or target failure; inspect the read diagnostics before retrying.");
+            }
+        };
+        data.insert("targetId".into(), json!(id));
+        data.insert("includeValue".into(), json!(include_value));
+        data.insert("maxChars".into(), json!(max_chars));
+        // The one-item object array keeps value text out of recursive summaries and workflow receipts.
+        for (key, value) in &data {
+            if key != "values" { evidence.insert(key.clone(), value.clone()); }
+        }
+        evidence.insert("observationCompleted".into(), json!(true));
+        success(tool, started_at, data, evidence)
     }
 
     pub(super) fn target_preview(
@@ -5510,6 +5563,61 @@ mod tests {
             assert!(evidence.get("cursorPreserved").is_some());
             assert!(!result.contains_key("data"));
         }
+    }
+
+    #[test]
+    fn target_read_validates_before_provider_and_requires_scoped_uia_identity() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("target.read").unwrap();
+        for args in [json!({}), json!({"targetId":" "}), json!({"targetId":"id","includeValue":1}),
+            json!({"targetId":"id","maxChars":0}), json!({"targetId":"id","maxChars":16385}),
+            json!({"targetId":"id","timeoutMs":49}), json!({"targetId":"id","unknown":true})] {
+            let result = runtime.target_read(&tool, 0, &args, |_,_,_,_| panic!("invalid read called provider"));
+            assert_eq!(result["error"]["code"], "validation_failed", "{args}");
+            assert_eq!(result["evidence"]["liveReadAttempted"], false);
+            assert_eq!(result["evidence"]["valueReadAttempted"], false);
+        }
+        let missing = runtime.target_read(&tool, 0, &json!({"targetId":"id"}), |_,_,_,_| panic!("missing target"));
+        assert_eq!(missing["error"]["code"], "target_not_found");
+        for target in [json!({"kind":"point"}), json!({"kind":"uia","runtimeIdHash":"rid"}),
+            json!({"kind":"uia","windowHandleHash":"window"})] {
+            runtime.set_target("id", target.as_object().unwrap().clone());
+            let result = runtime.target_read(&tool, 0, &json!({"targetId":"id"}), |_,_,_,_| panic!("unsupported scope"));
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["evidence"]["liveReadAttempted"], false);
+        }
+    }
+
+    #[test]
+    fn target_read_keeps_value_only_in_data_without_refreshing_cached_target() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("target.read").unwrap();
+        let target = json!({"kind":"uia","windowHandleHash":"window","runtimeIdHash":"rid","name":"cached"});
+        runtime.set_target("id", target.as_object().unwrap().clone());
+        let stored_at = runtime.cached_target("id").unwrap().stored_at;
+        for include in [false, true] {
+            let result = runtime.target_read(&tool, 0, &json!({"targetId":" id ","includeValue":include,"maxChars":4.0,"timeoutMs":50.0}),
+                |actual, requested, limit, timeout| {
+                    assert_eq!(actual, target.as_object().unwrap());
+                    assert_eq!((requested,limit,timeout), (include,4,50));
+                    Ok(json!({"isEnabled":true,"isSelected":null,"valueObservation":if include {"observed"} else {"not_requested"},
+                        "valueReadAttempted":include,"values":if include {json!([{"text":"synthetic-text"}])} else {json!([])}
+                    }).as_object().unwrap().clone())
+                });
+            assert_eq!(result["ok"], true);
+            assert_eq!(result["evidence"]["dispatched"], false);
+            assert!(!serde_json::to_string(&result["evidence"]).unwrap().contains("synthetic-text"));
+            let summary = crate::result::apply_evidence_level(result, None, None);
+            assert!(!serde_json::to_string(&summary).unwrap().contains("synthetic-text"));
+            assert_eq!(summary["summary"]["valuesCount"], usize::from(include));
+        }
+        assert_eq!(runtime.cached_target("id").unwrap().stored_at, stored_at);
+        assert_eq!(runtime.get_target("id").unwrap(), target.as_object().unwrap().clone());
+        let failed = runtime.target_read(&tool, 0, &json!({"targetId":"id"}), |_,_,_,_|
+            Err(ProviderError::new("stale_target","Synthetic identity mismatch",JsonObject::new())));
+        assert_eq!(failed["error"]["code"], "stale_target");
+        assert_eq!(failed["evidence"]["liveReadAttempted"], true);
+        assert_eq!(failed["evidence"]["dispatched"], false);
     }
 
     #[test]

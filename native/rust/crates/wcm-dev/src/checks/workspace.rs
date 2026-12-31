@@ -62,13 +62,13 @@ pub fn check_workspace(root: Option<&Path>) -> WorkspaceCheckResult {
 
     let catalog_tools = tool_catalog();
     let catalog = CatalogSummary {
-        expected_tool_count: 38,
+        expected_tool_count: 39,
         actual_tool_count: catalog_tools.len(),
     };
     if catalog.actual_tool_count != catalog.expected_tool_count {
         issues.push(Issue::new(
             "catalog_count_mismatch",
-            "Tool catalog must expose exactly 38 native Rust tools.",
+            "Tool catalog must expose exactly 39 native Rust tools.",
             Some(json!({
                 "expected": catalog.expected_tool_count,
                 "actual": catalog.actual_tool_count,

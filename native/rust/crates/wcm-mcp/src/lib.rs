@@ -126,10 +126,11 @@ mod tests {
     fn mcp_default_annotations_cover_background_wake_and_session_mutations() {
         let definitions = wcm_core::list_mcp_tool_definitions(&RuntimeEnv::new());
         let tools: Vec<Value> = definitions.iter().map(to_mcp_tool).collect();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 23);
         for (name, risk, read_only, destructive) in [
             ("health", "read", true, false),
             ("capabilities.list", "read", true, false),
+            ("target.read", "read", true, false),
             ("provider.health", "read", true, false),
             ("observe.list", "read", true, false),
             ("observe.start", "observe", false, true),
@@ -256,9 +257,9 @@ mod tests {
             json!(wcm_core::SERVER_VERSION)
         );
 
-        // tools/list uses injected RuntimeEnv (desktop-auto => 28 tools)
+        // tools/list uses injected RuntimeEnv (desktop-auto => 29 tools)
         let tools = lines[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 28);
+        assert_eq!(tools.len(), 29);
         assert!(tools[0].get("outputSchema").is_some());
         assert!(tools[0].get("annotations").is_some());
         let isolation = tools.iter().find(|tool| tool["name"] == "window.isolation").unwrap();
@@ -470,7 +471,7 @@ mod tests {
         let responses: Vec<Value> = String::from_utf8(output).unwrap().lines()
             .map(|line| serde_json::from_str(line).unwrap()).collect();
         let tools = responses[0]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 23);
+        assert_eq!(tools.len(), 24);
         let tool = tools.iter().find(|tool| tool["name"] == "isolation.session").unwrap();
         assert_eq!(tool["_meta"]["windows-control-mcp/risk"], json!("exec"));
         assert_eq!(tool["annotations"]["readOnlyHint"], json!(false));
@@ -677,6 +678,42 @@ mod tests {
                 assert_eq!(failure["evidence"].get("visualChangeObserved"), Some(&Value::Null));
             }
         }
+    }
+
+    #[test]
+    fn target_read_stdio_validates_before_live_reads_and_previews_in_workflows() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        for (args, code) in [(json!({}), "validation_failed"),
+            (json!({"targetId":" "}), "validation_failed"),
+            (json!({"targetId":"missing","includeValue":null}), "validation_failed"),
+            (json!({"targetId":"missing","maxChars":0}), "validation_failed"),
+            (json!({"targetId":"missing","timeoutMs":5001}), "validation_failed"),
+            (json!({"targetId":"missing"}), "target_not_found")] {
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"target.read","arguments":args}});
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["error"]["code"], code, "{result}");
+            for key in ["liveReadAttempted","valueReadAttempted","captureAttempted","dispatched","verified"] {
+                assert_eq!(result["evidence"][key], false, "{result}");
+            }
+        }
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        for (max, valid) in [(json!(16384.0),true), (json!(16385),false)] {
+            let response = server.handle(json!(2), "tools/call", &json!({"name":"workflow.run",
+                "arguments":{"dryRun":true,"steps":[{"tool":"target.read",
+                    "arguments":{"targetId":"fixture","maxChars":max,"includeValue":true}}]}}));
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["ok"], valid, "{result}");
+            assert_eq!(result["evidence"]["stepsRun"], 0);
+            assert_eq!(result["evidence"]["dispatched"], false);
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
     }
 
     #[test]
