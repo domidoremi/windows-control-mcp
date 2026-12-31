@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.37.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.37.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -139,6 +139,8 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 控件受保护或保护状态未知时，`labelsOmitted` 说明省略 `name` 和 `automationId` 的原因。超过 128 个字符的标签只返回 `namePreview` 或 `automationIdPreview`，不能将预览前缀用作精确选择器。
 
 ## 在工作流内使用观察会话
+
+`workflow.run` 在执行任何步骤前，先检查应用补丁后的 `target.resolve`、`automation.step.resolve` 和 `observe.waitFor` 图像查询。提供非空的 `templateBase64`（存在时优先）或 `templatePath`。`region` 的 `left`、`top`、`width`、`height` 使用 32 位无符号整数，宽高必须大于零。预览通过不代表文件可读、PNG 有效或捕获画面能容纳模板。
 
 启用 `workflow.run`（默认关闭）后，将 `sessionFromStep` 设为前面 `observe.start` 的步骤序号（从 0 开始）。下例读取新会话的缓存，不刷新窗口，随后释放会话。重试使用工作流的 `idempotencyKey`；被引用的启动步骤不传 `requestKey`，引用它的步骤不传 `arguments.sessionId`。
 

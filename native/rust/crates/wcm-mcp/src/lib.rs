@@ -2349,6 +2349,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stdio_workflow_image_preflight_uses_patched_region_before_dispatch() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        for (level, preview) in [("summary", false), ("standard", true)] {
+            let request = json!({
+                "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":"workflow.run", "arguments":{
+                    "evidenceLevel":level, "dryRun":preview,
+                    "steps":[
+                        {"tool":"health"},
+                        {"tool":"target.resolve", "arguments":{"kind":"image", "windowHandleHash":"w",
+                            "query":{"templatePath":"missing.png"}}}
+                    ],
+                    "recoveryPatches":[{"stepIndex":1, "arguments":{"query":{
+                        "region":null, "templateBase64":"invalid"
+                    }}}]
+                }}
+            });
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(response["result"]["isError"], true);
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["evidenceLevel"], level);
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert!(result["error"]["message"].as_str().unwrap().contains(
+                "query.region must be an object with left, top, width and height."
+            ));
+            let ev = &result["evidence"];
+            assert_eq!(ev["failedStepIndex"], 1);
+            assert_eq!(ev["failedStep"], "target.resolve");
+            assert_eq!(ev["inputPath"], "$.steps[1].arguments.query.region");
+            assert_eq!(ev["stepsRun"], 0);
+            assert_eq!(ev["dispatched"], false);
+            assert!(ev.get("stepReceipts").is_none());
+            assert!(!audit_dir.path.join("audit.jsonl").exists());
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn stdio_workflow_failure_preserves_step_receipts_in_standard_and_summary() {
@@ -2374,7 +2415,8 @@ mod tests {
                         "kind": "image",
                         "query": {
                             "windowHandleHash": "not-a-window",
-                            "region": null, "templateBase64": "invalid"
+                            "region": {"left":0,"top":0,"width":1,"height":1},
+                            "templateBase64": "bm90IGEgcG5n"
                         }
                     }
                 },
@@ -2456,17 +2498,14 @@ mod tests {
             assert_eq!(receipts["0"]["result"]["evidence"]["route"], json!("point"));
             let failed = &receipts["1"]["result"];
             assert_eq!(failed["error"]["code"], json!("validation_failed"));
-            assert_eq!(
-                failed["error"]["message"],
-                json!("query.region must be an object with left, top, width and height."),
-            );
-            assert_eq!(failed["evidence"]["degradedReason"], json!("image_region_invalid"));
+            assert!(failed["error"]["message"].as_str().unwrap().starts_with("Invalid PNG template header:"));
+            assert_eq!(failed["evidence"]["degradedReason"], "template_png_validation_failed");
             assert_eq!(failed["evidence"]["dispatched"], json!(false));
             assert_eq!(failed["evidence"]["captureAttempted"], json!(false));
             assert_eq!(failed["evidence"]["captureProduced"], json!(false));
             assert_eq!(failed["evidence"]["minimizedWakeAttempted"], json!(false));
             assert_eq!(failed["evidence"]["verified"], json!(false));
-            assert!(failed["evidence"].get("templatePngStage").is_none());
+            assert_eq!(failed["evidence"]["templatePngStage"], "png_validation");
         }
     }
 

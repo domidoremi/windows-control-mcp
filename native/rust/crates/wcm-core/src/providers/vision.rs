@@ -346,10 +346,12 @@ pub fn decode_template_from_query(query: &JsonObject) -> Result<DecodedRgba, Pro
     decode_template_from_query_with_png_budget(query, MAX_TEMPLATE_FILE_BYTES as usize)
 }
 
-fn decode_template_from_query_with_png_budget(
-    query: &JsonObject,
-    byte_budget: usize,
-) -> Result<DecodedRgba, ProviderError> {
+enum TemplateSource<'a> {
+    Base64(&'a str),
+    File(&'a Path),
+}
+
+fn template_source(query: &JsonObject) -> Result<TemplateSource<'_>, ProviderError> {
     if let Some(b64_value) = query.get("templateBase64") {
         let Some(b64_raw) = b64_value.as_str() else {
             return Err(image_input_validation_error(
@@ -366,11 +368,7 @@ fn decode_template_from_query_with_png_budget(
                 "query.templateBase64 must not be empty.",
             ));
         }
-        let payload = trimmed
-            .strip_prefix("data:image/png;base64,")
-            .unwrap_or(trimmed);
-        let bytes = decode_template_png_base64(payload, byte_budget)?;
-        return validate_template_png(&bytes, "base64", byte_budget);
+        return Ok(TemplateSource::Base64(trimmed));
     }
 
     if let Some(path_value) = query.get("templatePath") {
@@ -389,52 +387,7 @@ fn decode_template_from_query_with_png_budget(
                 "query.templatePath must not be empty.",
             ));
         }
-        let path = Path::new(trimmed);
-        let file = File::open(path).map_err(|err| {
-            template_png_input_error(
-                "validation_failed",
-                format!("Unable to read templatePath: {err}"),
-                "file",
-                "file_open",
-                byte_budget,
-                json!({
-                    "templatePngReadAttempted": false,
-                    "templatePngReadCompleted": false,
-                    "templatePngBytesRead": 0,
-                }).as_object().cloned().unwrap_or_default(),
-            )
-        })?;
-        let meta = file.metadata().map_err(|err| {
-            template_png_input_error(
-                "validation_failed",
-                format!("Unable to read templatePath metadata: {err}"),
-                "file",
-                "file_metadata",
-                byte_budget,
-                json!({
-                    "templatePngReadAttempted": false,
-                    "templatePngReadCompleted": false,
-                    "templatePngBytesRead": 0,
-                }).as_object().cloned().unwrap_or_default(),
-            )
-        })?;
-        if meta.len() > byte_budget as u64 {
-            return Err(template_png_input_error(
-                "budget_exceeded",
-                format!("Template file exceeds maximum size ({byte_budget} bytes)."),
-                "file",
-                "file_metadata",
-                byte_budget,
-                json!({
-                    "templatePngFileBytesReported": meta.len(),
-                    "templatePngReadAttempted": false,
-                    "templatePngReadCompleted": false,
-                    "templatePngBytesRead": 0,
-                }).as_object().cloned().unwrap_or_default(),
-            ));
-        }
-        let bytes = read_template_png(file, byte_budget)?;
-        return validate_template_png(&bytes, "file", byte_budget);
+        return Ok(TemplateSource::File(Path::new(trimmed)));
     }
 
     Err(image_input_validation_error(
@@ -442,6 +395,73 @@ fn decode_template_from_query_with_png_budget(
         "template_png_input_missing",
         "Image query requires either query.templateBase64 or query.templatePath.",
     ))
+}
+
+/// Validate workflow arguments without reading files, decoding a template or capturing a frame.
+pub(crate) fn check_image_query(query: &JsonObject) -> Result<(), ProviderError> {
+    parse_region(query)?;
+    template_source(query)?;
+    Ok(())
+}
+
+fn decode_template_from_query_with_png_budget(
+    query: &JsonObject,
+    byte_budget: usize,
+) -> Result<DecodedRgba, ProviderError> {
+    match template_source(query)? {
+        TemplateSource::Base64(trimmed) => {
+            let payload = trimmed.strip_prefix("data:image/png;base64,").unwrap_or(trimmed);
+            let bytes = decode_template_png_base64(payload, byte_budget)?;
+            validate_template_png(&bytes, "base64", byte_budget)
+        }
+        TemplateSource::File(path) => {
+            let file = File::open(path).map_err(|err| {
+                template_png_input_error(
+                    "validation_failed",
+                    format!("Unable to read templatePath: {err}"),
+                    "file",
+                    "file_open",
+                    byte_budget,
+                    json!({
+                        "templatePngReadAttempted": false,
+                        "templatePngReadCompleted": false,
+                        "templatePngBytesRead": 0,
+                    }).as_object().cloned().unwrap_or_default(),
+                )
+            })?;
+            let meta = file.metadata().map_err(|err| {
+                template_png_input_error(
+                    "validation_failed",
+                    format!("Unable to read templatePath metadata: {err}"),
+                    "file",
+                    "file_metadata",
+                    byte_budget,
+                    json!({
+                        "templatePngReadAttempted": false,
+                        "templatePngReadCompleted": false,
+                        "templatePngBytesRead": 0,
+                    }).as_object().cloned().unwrap_or_default(),
+                )
+            })?;
+            if meta.len() > byte_budget as u64 {
+                return Err(template_png_input_error(
+                    "budget_exceeded",
+                    format!("Template file exceeds maximum size ({byte_budget} bytes)."),
+                    "file",
+                    "file_metadata",
+                    byte_budget,
+                    json!({
+                        "templatePngFileBytesReported": meta.len(),
+                        "templatePngReadAttempted": false,
+                        "templatePngReadCompleted": false,
+                        "templatePngBytesRead": 0,
+                    }).as_object().cloned().unwrap_or_default(),
+                ));
+            }
+            let bytes = read_template_png(file, byte_budget)?;
+            validate_template_png(&bytes, "file", byte_budget)
+        }
+    }
 }
 
 fn read_template_png<R: Read>(
