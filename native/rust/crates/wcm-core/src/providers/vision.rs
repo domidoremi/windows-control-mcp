@@ -21,6 +21,8 @@ use crate::types::JsonObject;
 const MAX_TEMPLATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_PNG_DECODED_PLANE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_TEMPLATE_SAMPLE_COMPARISONS: u64 = 50_000_000;
+pub(crate) const IMAGE_TEMPLATE_FIT_NEXT_ACTION: &str =
+    "Check the window size and query.region. Expand the search area or use a smaller template; no comparison was possible, so image absence is unconfirmed.";
 pub(crate) const IMAGE_MATCH_BUDGET_NEXT_ACTION: &str =
     "Narrow query.region, use a more distinctive template or raise minScore where suitable; the incomplete search does not establish image absence.";
 pub(crate) const IMAGE_MINIMIZED_NO_FRAME_NEXT_ACTION: &str =
@@ -124,11 +126,11 @@ fn template_search_evidence(
     best_candidate_score: Option<f64>, completed: bool,
 ) -> Value {
     json!({
-        "attempted": true,
+        "attempted": phase != TemplateSearchPhase::NotStarted,
         "completed": completed,
         "sampleComparisons": comparisons,
         "sampleComparisonBudget": budget,
-        "budgetExceeded": !completed,
+        "budgetExceeded": !completed && phase != TemplateSearchPhase::NotStarted,
         "phase": phase.as_str(),
         "bestCandidateScore": best_candidate_score,
         "budgetScope": "alpha_gte_128_pixel_rgb_comparisons_only",
@@ -607,6 +609,45 @@ fn validate_template_png(
     })
 }
 
+fn image_search_area(
+    frame_w: u32, frame_h: u32, region: Option<(u32, u32, u32, u32)>,
+) -> (u32, u32, u32, u32) {
+    let (x, y, w, h) = region.unwrap_or((0, 0, frame_w, frame_h));
+    let left = x.min(frame_w);
+    let top = y.min(frame_h);
+    (left, top, w.min(frame_w - left), h.min(frame_h - top))
+}
+
+/// A search with no possible template origin must not satisfy image_absent.
+#[cfg(windows)]
+fn validate_template_fit(
+    template: &DecodedRgba, region: Option<(u32, u32, u32, u32)>, frame: Option<(u32, u32)>,
+) -> Result<(), ProviderError> {
+    let (_, _, width, height) = match frame {
+        Some((w, h)) => image_search_area(w, h, region),
+        None => match region {
+            Some(area) => area,
+            None => return Ok(()),
+        },
+    };
+    if template.width <= width && template.height <= height {
+        return Ok(());
+    }
+    let mut error = validation_error("The search area cannot contain the entire image template.");
+    let payload = &mut error.payload;
+    if frame.is_none() {
+        mark_image_preflight_failure(payload);
+    }
+    payload.insert("degradedReason".into(), json!("image_template_does_not_fit"));
+    payload.insert("inputPath".into(), json!(if region.is_some() { "$.query.region" } else { "$.query" }));
+    payload.insert("templateDimensions".into(), json!({"width":template.width,"height":template.height}));
+    payload.insert("searchDimensions".into(), json!({"width":width,"height":height}));
+    payload.insert("imageMatch".into(), template_search_evidence(
+        0, MAX_TEMPLATE_SAMPLE_COMPARISONS, TemplateSearchPhase::NotStarted, None, false,
+    ));
+    Err(error)
+}
+
 /// Coarse-to-fine normalized absolute-difference template matching over RGBA8 buffers.
 ///
 /// Template pixels with `alpha < 128` are treated as transparent mask pixels and skipped.
@@ -656,16 +697,7 @@ fn find_template_in_frame_with_budget(
         return Ok(work.finish(None, tpl_w, tpl_h));
     }
 
-    let (rx, ry, rw, rh) = match region {
-        Some((x, y, w, h)) => {
-            let x0 = x.min(frame_w);
-            let y0 = y.min(frame_h);
-            let x1 = x0.saturating_add(w).min(frame_w);
-            let y1 = y0.saturating_add(h).min(frame_h);
-            (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
-        }
-        None => (0, 0, frame_w, frame_h),
-    };
+    let (rx, ry, rw, rh) = image_search_area(frame_w, frame_h, region);
 
     if rw < tpl_w || rh < tpl_h {
         return Ok(work.finish(None, tpl_w, tpl_h));
@@ -1109,8 +1141,20 @@ fn image_find_in_window_dispatch(
     let min_score = parse_min_score(query)?;
     let region = parse_region(query)?;
     let template = image.template()?;
+    // Check explicit dimensions before any capture or optional wake. Recheck the
+    // intersection on every wait sample: the window can shrink between frames.
+    validate_template_fit(template, region, None)?;
 
     let frame = target.capture(window_handle_hash, capture_options)?;
+    validate_template_fit(template, region, Some((frame.width, frame.height))).map_err(|mut error| {
+        let mut capture = JsonObject::new();
+        frame.attach_capture_evidence(&mut capture);
+        if let Some(reason) = capture.remove("degradedReason") {
+            capture.insert("captureDegradedReason".into(), reason);
+        }
+        error.payload.extend(capture);
+        error
+    })?;
     let search = find_template_in_frame(
         &frame.rgba,
         frame.width,
@@ -1208,6 +1252,64 @@ pub fn image_find_in_window(_query: &JsonObject) -> Result<JsonObject, ProviderE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn image_template_fit_checks_the_intersection_on_each_frame() {
+        let template = DecodedRgba { width: 2, height: 3, rgba: vec![255; 24] };
+        let region = Some((3, 4, u32::MAX, u32::MAX));
+        for area in [None, region] {
+            validate_template_fit(&template, area, None).unwrap();
+            validate_template_fit(&template, area, Some((5, 7))).unwrap();
+        }
+        for (area, frame, width, height) in [
+            (region, (4, 7), 1, 3), (region, (5, 6), 2, 2), (region, (2, 2), 0, 0),
+            (None, (1, 3), 1, 3), (None, (2, 2), 2, 2),
+        ] {
+            let err = validate_template_fit(&template, area, Some(frame)).unwrap_err();
+            assert_eq!(err.code, "validation_failed");
+            assert_eq!(err.payload["searchDimensions"], json!({"width":width, "height":height}));
+            assert_eq!(err.payload["inputPath"], if area.is_some() { "$.query.region" } else { "$.query" });
+            assert!(!err.payload.contains_key("captureAttempted"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn image_template_fit_rejects_impossible_regions_before_capture_or_wake() {
+        let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
+        let png = encode_rgba_png(2, 1, &[10, 20, 30, 255, 40, 50, 60, 0]);
+        let query = json!({
+            "windowHandleHash":"not-a-window", "minimizedStrategy":"background_wake",
+            "templateBase64":base64::engine::general_purpose::STANDARD.encode(png),
+            "region":{"left":0,"top":0,"width":1,"height":1},
+        });
+        for (tool, args) in [
+            ("target.resolve", json!({"kind":"image", "query":query})),
+            ("observe.waitFor", json!({"condition":"image_present", "query":query,"evidenceLevel":"standard"})),
+            ("observe.waitFor", json!({"condition":"image_absent", "query":query,"evidenceLevel":"debug"})),
+        ] {
+            let result = runtime.run_tool(tool, &args);
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["error"]["nextAction"], IMAGE_TEMPLATE_FIT_NEXT_ACTION);
+            let ev = &result["evidence"];
+            assert_eq!(ev["degradedReason"], "image_template_does_not_fit");
+            assert_eq!(ev["templateDimensions"], json!({"width":2,"height":1}));
+            assert_eq!(ev["searchDimensions"], json!({"width":1,"height":1}));
+            for key in ["captureAttempted", "minimizedWakeAttempted", "observationCompleted", "dispatched", "verified"] {
+                assert_eq!(ev[key], false, "{key}");
+            }
+            for key in ["attempted", "completed", "budgetExceeded"] {
+                assert_eq!(ev["imageMatch"][key], false, "{key}");
+            }
+            assert_eq!(ev["imageMatch"]["sampleComparisons"], 0);
+            if tool == "observe.waitFor" {
+                assert_eq!(ev["matched"], false);
+                assert_eq!(ev["conditionVerified"], false);
+            }
+        }
+    }
 
     #[cfg(windows)]
     #[test]

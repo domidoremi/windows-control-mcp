@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.35.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.35.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -95,6 +95,8 @@ Each entry in `data.lines` has a zero-based `index`, `text` (up to 512 Unicode s
 To limit OCR to part of a window, set `query.region` in `target.resolve` or `automation.step.resolve` (with `kind` set to `ocr` or `text`), or in `observe.waitFor` for `text_present` or `text_absent`. Example for `target.resolve`: `{"kind":"ocr","query":{"windowHandleHash":"<windowHandleHash>","text":"Save","region":{"left":20,"top":40,"width":320,"height":180}},"evidenceLevel":"standard"}`.
 
 Use physical pixels from the top-left of the actual captured window frame. Offsets must be nonnegative integers and dimensions must be positive integers. The full-frame capture budget applies. The frame is cropped before OCR, so only the selected region is recognized. An out-of-bounds rectangle is rejected and an all-black region is unusable. Neither proves absence. `occurrence` starts at 0 within the region, and `matchCount` counts only matches there. `frameBounds` remains relative to the full frame; `bounds` uses screen coordinates. Standard evidence shows the selected `ocrRegion`.
+
+For image matching, `query.region` is intersected with the captured frame. The whole PNG template must fit, including transparent borders. A 24 × 24 template cannot be tested in a 23 × 24 area. On `image_template_does_not_fit`, compare `evidence.templateDimensions` with `evidence.searchDimensions`. Enlarge the area or use a smaller template. `image_absent` cannot confirm absence without a comparison.
 
 To wait for a progress bar to change, pass `query.region` to `observe.waitFor`: `{"condition":"frame_changed","windowHandleHash":"<windowHandleHash>","query":{"region":{"left":20,"top":200,"width":100,"height":20}},"minChangeRatio":0.05,"evidenceLevel":"standard"}`.
 

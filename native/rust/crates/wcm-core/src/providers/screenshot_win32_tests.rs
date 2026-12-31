@@ -380,6 +380,12 @@ fn live_image_template_exact_search_preserves_resolution_and_presence_waits() {
             "region": { "left": local_left, "top": local_top, "width": 32, "height": 24 },
         },
     }));
+    // The requested area fits the template, but only its first column lies in the frame.
+    let mut clipped_query = query.clone();
+    clipped_query["region"] = json!({"left":baseline.width - 1, "top":0, "width":24, "height":24});
+    let clipped = runtime.run_tool("observe.waitFor", &json!({
+        "condition":"image_absent", "query":clipped_query, "timeoutMs":3000, "evidenceLevel":"standard",
+    }));
     let after = SessionSnapshot::capture();
     let input_after = input_tick();
     let external = after.observation_since(before);
@@ -421,6 +427,13 @@ fn live_image_template_exact_search_preserves_resolution_and_presence_waits() {
         "width": 24, "height": 16,
     }));
     assert_eq!(aligned["evidence"]["imageMatch"]["sampleComparisons"], 24 * 16);
+    assert_eq!(clipped["error"]["code"], "validation_failed", "{clipped:?}");
+    assert_eq!(clipped["evidence"]["degradedReason"], "image_template_does_not_fit");
+    assert_eq!(clipped["evidence"]["captureProduced"], true);
+    assert_eq!(clipped["evidence"]["searchDimensions"]["width"], 1);
+    assert_eq!(clipped["evidence"]["conditionVerified"], false);
+    assert_eq!(clipped["evidence"]["observationCompleted"], false);
+    assert_eq!(clipped["evidence"]["imageMatch"]["attempted"], false);
     assert_eq!(present["ok"], json!(true));
     assert_eq!(present["data"]["matched"], json!(true));
     assert_eq!(present["data"]["conditionVerified"], json!(true));
