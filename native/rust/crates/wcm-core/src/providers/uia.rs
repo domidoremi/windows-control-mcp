@@ -52,7 +52,7 @@ mod imp {
         UIA_ListControlTypeId, UIA_ListItemControlTypeId,
         UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
         UIA_PROPERTY_ID, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
-        UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
+        UIA_ScrollPatternId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
         UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
         UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
         UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
@@ -1475,6 +1475,7 @@ mod imp {
             match self {
                 Self::Enabled => Some((UIA_IsEnabledPropertyId, "IsEnabled")),
                 Self::Offscreen => Some((UIA_IsOffscreenPropertyId, "IsOffscreen")),
+                Self::Selected => Some((UIA_SelectionItemIsSelectedPropertyId, "SelectionItem.IsSelected")),
                 Self::Toggle => None,
             }
         }
@@ -1679,7 +1680,7 @@ mod imp {
                 json!(observation.raw_state.and_then(|raw| toggle_state_name(ToggleState(raw)))),
                 json!(observation.raw_state),
             ),
-            StateProperty::Enabled | StateProperty::Offscreen => {
+            StateProperty::Enabled | StateProperty::Offscreen | StateProperty::Selected => {
                 // Replace the best-effort target summary with this sample, including null on failure.
                 let flag = json!(observation.flag);
                 if let Some(target) = payload.get_mut("target").and_then(Value::as_object_mut) {
@@ -2887,6 +2888,12 @@ mod imp {
             assert_flag_reader(StateProperty::Offscreen, "isOffscreen", "offscreenObservation", "read_offscreen");
         }
 
+        #[test]
+        fn selected_reader_requires_a_real_boolean_and_revokes_stale_samples() {
+            assert_eq!(StateProperty::Selected.control_flag(), Some((UIA_SelectionItemIsSelectedPropertyId, "SelectionItem.IsSelected")));
+            assert_flag_reader(StateProperty::Selected, "isSelected", "selectedObservation", "read_selected");
+        }
+
         fn assert_flag_reader(property: StateProperty, field: &str, key: &str, action: &str) {
             let (_, name) = property.control_flag().unwrap();
             for flag in [false, true] {
@@ -2921,6 +2928,11 @@ mod imp {
         #[test]
         fn offscreen_reader_rejects_missing_non_boolean_and_failed_readbacks() {
             assert_flag_read_failures(StateProperty::Offscreen, "isOffscreen", "offscreenObservation");
+        }
+
+        #[test]
+        fn selected_reader_rejects_missing_non_boolean_and_failed_readbacks() {
+            assert_flag_read_failures(StateProperty::Selected, "isSelected", "selectedObservation");
         }
 
         fn assert_flag_read_failures(property: StateProperty, field: &str, key: &str) {
@@ -4126,6 +4138,7 @@ pub(crate) enum StateProperty {
     Toggle,
     Enabled,
     Offscreen,
+    Selected,
 }
 
 impl StateProperty {
@@ -4134,6 +4147,7 @@ impl StateProperty {
             Self::Toggle => "read_toggle_state",
             Self::Enabled => "read_enabled",
             Self::Offscreen => "read_offscreen",
+            Self::Selected => "read_selected",
         }
     }
 
@@ -4142,6 +4156,7 @@ impl StateProperty {
             Self::Toggle => "IUIAutomationTogglePattern.CurrentToggleState",
             Self::Enabled => "IUIAutomationElement.GetCurrentPropertyValueEx(IsEnabled, true)",
             Self::Offscreen => "IUIAutomationElement.GetCurrentPropertyValueEx(IsOffscreen, true)",
+            Self::Selected => "IUIAutomationElement.GetCurrentPropertyValueEx(SelectionItem.IsSelected, true)",
         }
     }
 
@@ -4150,6 +4165,7 @@ impl StateProperty {
             Self::Toggle => "toggleState",
             Self::Enabled => "isEnabled",
             Self::Offscreen => "isOffscreen",
+            Self::Selected => "isSelected",
         }
     }
 
@@ -4158,6 +4174,7 @@ impl StateProperty {
             Self::Toggle => "toggleStateObservation",
             Self::Enabled => "enabledObservation",
             Self::Offscreen => "offscreenObservation",
+            Self::Selected => "selectedObservation",
         }
     }
 }

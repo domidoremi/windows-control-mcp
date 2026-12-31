@@ -287,6 +287,7 @@ fn boolean_wait_state(condition: &str) -> Option<(uia::StateProperty, bool)> {
     match condition {
         "uia_enabled" | "uia_disabled" => Some((uia::StateProperty::Enabled, condition == "uia_enabled")),
         "uia_onscreen" | "uia_offscreen" => Some((uia::StateProperty::Offscreen, condition == "uia_offscreen")),
+        "uia_selected" | "uia_unselected" => Some((uia::StateProperty::Selected, condition == "uia_selected")),
         _ => None,
     }
 }
@@ -2084,7 +2085,7 @@ impl Runtime {
                 started_at,
                 "$.sessionId",
                 "wait_session_condition_unsupported",
-                "sessionId supports uia_present, uia_absent, uia_toggle_state, uia_enabled, uia_disabled, uia_onscreen and uia_offscreen only.",
+                "sessionId supports uia_present, uia_absent, uia_toggle_state, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected and uia_unselected only.",
             ));
         }
         if fallback_ms < interval_ms {
@@ -3367,7 +3368,7 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
         "baselineReset", "baselineResetReason", "previousCaptureRoute", "baselineUnchanged", "discardedReason",
         "visualTargetIdentityScope", "visualTargetIdentityPhase", "visualTargetIdentityMatched",
         "expectedToggleState", "toggleState", "toggleStateObservation",
-        "isEnabled", "enabledObservation", "isOffscreen", "offscreenObservation",
+        "isEnabled", "enabledObservation", "isOffscreen", "offscreenObservation", "isSelected", "selectedObservation",
         "uiaStateIdentityScope", "uiaStateIdentityPhase", "uiaStateIdentityMatched",
         "captureError", "captureDegradedReason",
         "comparisonSkippedReason", "routeMismatchCount", "olderCompositionCount",
@@ -3806,7 +3807,7 @@ mod tests {
     #[test]
     fn uia_wait_rejects_unknown_selectors_before_session_lookup() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
-        for condition in ["uia_present", "uia_absent", "uia_toggle_state", "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen"] {
+        for condition in ["uia_present", "uia_absent", "uia_toggle_state", "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected"] {
             let mut args = json!({"condition":condition, "sessionId":"missing",
                 "query":{"nameContains":"Save", "windowHandleHash":"fixture"}});
             if condition == "uia_toggle_state" {
@@ -3867,7 +3868,7 @@ mod tests {
                 assert_eq!(result["evidence"][key], false, "{key}");
             }
         }
-        for condition in ["uia_present", "uia_absent", "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "window_present", "frame_changed"] {
+        for condition in ["uia_present", "uia_absent", "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected", "window_present", "frame_changed"] {
             let result = runtime.run_tool("observe.waitFor", &json!({
                 "condition":condition,"expectedToggleState":"on","sessionId":"must-not-be-read",
             }));
@@ -3914,7 +3915,7 @@ mod tests {
     #[test]
     fn boolean_wait_requires_scope_and_a_control_selector_before_reading() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
-        for condition in ["uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen"] {
+        for condition in ["uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected"] {
             for (mut args, path) in [
                 (json!({"query":{"name":"Save"}}), "$.windowHandleHash"),
                 (json!({"windowHandleHash":"fixture"}), "$.query"),
@@ -3940,6 +3941,8 @@ mod tests {
             ("uia_disabled", "isEnabled", "enabledObservation", false),
             ("uia_onscreen", "isOffscreen", "offscreenObservation", false),
             ("uia_offscreen", "isOffscreen", "offscreenObservation", true),
+            ("uia_selected", "isSelected", "selectedObservation", true),
+            ("uia_unselected", "isSelected", "selectedObservation", false),
         ] {
             let (property, value) = boolean_wait_state(condition).unwrap();
             assert_eq!(value, expected);
