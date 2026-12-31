@@ -412,7 +412,7 @@ mod imp {
         if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             return None;
         }
-        Some(describe_window(hwnd, observed_window_title(hwnd), window_process_id(hwnd), window_class_name(hwnd)))
+        Some(describe_window(hwnd, observed_window_title(hwnd), window_process_id(hwnd), window_class_name(hwnd), None))
     }
 
     fn window_process_id(hwnd: HWND) -> u32 {
@@ -421,7 +421,9 @@ mod imp {
         if thread_id == 0 { 0 } else { process_id }
     }
 
-    fn describe_window(hwnd: HWND, title: Option<String>, process_id: u32, class_name: String) -> JsonObject {
+    fn describe_window(
+        hwnd: HWND, title: Option<String>, process_id: u32, class_name: String, sampled_name: Option<String>,
+    ) -> JsonObject {
         let rect = window_rect(hwnd);
         let dwm_rect = dpi::dwm_extended_frame_bounds(hwnd)
             .or_else(|| rect.map(|rect| {
@@ -434,7 +436,7 @@ mod imp {
         let state = if minimized { "minimized" } else { "visible" };
 
         let mut obj = JsonObject::new();
-        let proc_name = process_name(process_id);
+        let proc_name = sampled_name.unwrap_or_else(|| process_name(process_id));
         let framework = isolation::classify_ui_framework(&class_name, &proc_name);
         let handle_hash = hash_handle(hwnd_raw(hwnd));
         obj.insert("processId".to_string(), json!(process_id));
@@ -759,14 +761,16 @@ mod imp {
     }
 
     pub fn window_list(limit: usize, include_untitled: bool) -> Result<JsonObject, ProviderError> {
-        window_list_filtered(limit, include_untitled, None, None, None)
+        window_list_filtered(limit, include_untitled, None, None, None, None)
     }
 
     pub(crate) fn window_list_filtered(
         limit: usize, include_untitled: bool, title_filter: Option<TitleFilter>, process_id: Option<u32>,
-        class_name: Option<&str>,
+        class_name: Option<&str>, process_name_filter: Option<&str>,
     ) -> Result<JsonObject, ProviderError> {
-        window_list_selected(WindowListPage::new(limit, include_untitled, title_filter, process_id, class_name), None)
+        let page = WindowListPage::new(limit, include_untitled, title_filter, process_id, class_name)
+            .with_process_name_filter(process_name_filter);
+        window_list_selected(page, None)
     }
 
     pub fn window_list_by_hash(window_handle_hash: &str) -> Result<JsonObject, ProviderError> {
@@ -775,8 +779,11 @@ mod imp {
 
     pub(crate) fn window_wait_candidates(
         title_filter: Option<TitleFilter>, process_id: Option<u32>, class_name: Option<&str>,
+        process_name_filter: Option<&str>,
     ) -> Result<JsonObject, ProviderError> {
-        window_list_selected(WindowListPage::for_wait(title_filter, process_id, class_name), None)
+        let page = WindowListPage::for_wait(title_filter, process_id, class_name)
+            .with_process_name_filter(process_name_filter);
+        window_list_selected(page, None)
     }
 
     struct WindowListPage {
@@ -785,12 +792,14 @@ mod imp {
         title_filter: Option<TitleFilter>,
         process_id: Option<u32>,
         class_name: Option<String>,
+        process_name_filter: Option<String>,
         wait_candidates: bool,
         windows: Vec<Value>,
         truncated: bool,
         title_filter_complete: bool,
         process_id_filter_complete: bool,
         class_name_filter_complete: bool,
+        process_name_filter_complete: bool,
     }
 
     impl WindowListPage {
@@ -808,24 +817,33 @@ mod imp {
                 title_filter,
                 process_id,
                 class_name: class_name.map(str::to_owned),
+                process_name_filter: None,
                 wait_candidates: false,
                 windows: Vec::new(),
                 truncated: false,
                 title_filter_complete: true,
                 process_id_filter_complete: true,
                 class_name_filter_complete: true,
+                process_name_filter_complete: true,
             }
         }
 
-        fn observation_completed(&self) -> bool {
-            !self.truncated && self.title_filter_complete && self.process_id_filter_complete && self.class_name_filter_complete
+        fn with_process_name_filter(mut self, filter: Option<&str>) -> Self {
+            self.process_name_filter = filter.map(str::to_owned);
+            self
         }
 
-        fn visit_visible(
+        fn observation_completed(&self) -> bool {
+            !self.truncated && self.title_filter_complete && self.process_id_filter_complete
+                && self.class_name_filter_complete && self.process_name_filter_complete
+        }
+
+        fn visit_window(
             &mut self, read_pid: impl Fn() -> u32, read_title: impl FnOnce() -> Option<String>,
-            read_class: impl Fn() -> String, describe: impl FnOnce(Option<String>, u32, String) -> JsonObject,
+            read_class: impl Fn() -> String, read_process_name: impl FnOnce(u32) -> String,
+            describe: impl FnOnce(Option<String>, u32, String, Option<String>) -> JsonObject,
         ) -> bool {
-            let sampled_pid = if let Some(expected) = self.process_id {
+            let mut sampled_pid = if let Some(expected) = self.process_id {
                 let pid = read_pid();
                 if pid != 0 && pid != expected {
                     return true;
@@ -853,15 +871,29 @@ mod imp {
             } else {
                 None
             };
+            // Open the process only after the cheaper selectors have passed. Some("")
+            // is an unreadable sample, distinct from a name not yet requested.
+            let sampled_name = if let Some(expected) = &self.process_name_filter {
+                let pid = *sampled_pid.get_or_insert_with(&read_pid);
+                let name = read_process_name(pid);
+                if !name.is_empty() && !name.eq_ignore_ascii_case(expected) {
+                    return true;
+                }
+                Some(name)
+            } else {
+                None
+            };
             // A known mismatch rules the window out even if another selector was
             // unreadable. Waits retain uncertain candidates for the remaining selectors.
             if !self.wait_candidates {
-                let pid_unknown = sampled_pid == Some(0);
+                let pid_unknown = self.process_id.is_some() && sampled_pid == Some(0);
                 let class_unknown = sampled_class.as_deref() == Some("");
-                if pid_unknown || class_unknown || title_matches.is_none() {
+                let name_unknown = sampled_name.as_deref() == Some("");
+                if pid_unknown || class_unknown || name_unknown || title_matches.is_none() {
                     self.process_id_filter_complete &= !pid_unknown;
                     self.title_filter_complete &= title_matches.is_some();
                     self.class_name_filter_complete &= !class_unknown;
+                    self.process_name_filter_complete &= !name_unknown;
                     return true;
                 }
             }
@@ -871,7 +903,7 @@ mod imp {
                 return false;
             }
             self.windows.push(Value::Object(describe(
-                title, sampled_pid.unwrap_or_else(read_pid), sampled_class.unwrap_or_else(read_class),
+                title, sampled_pid.unwrap_or_else(read_pid), sampled_class.unwrap_or_else(read_class), sampled_name,
             )));
             true
         }
@@ -885,6 +917,8 @@ mod imp {
         let enumeration_scope = match (page.process_id, &page.class_name, &page.title_filter) {
             (Some(_), _, _) if page.wait_candidates => "visible_process_candidates",
             (Some(_), _, _) => "visible_process_matches",
+            _ if page.process_name_filter.is_some() && page.wait_candidates => "visible_process_name_candidates",
+            _ if page.process_name_filter.is_some() => "visible_process_name_matches",
             (_, Some(_), _) if page.wait_candidates => "visible_class_candidates",
             (_, Some(_), _) => "visible_class_matches",
             (_, _, Some(_)) if page.wait_candidates => "visible_title_candidates",
@@ -898,15 +932,19 @@ mod imp {
             {
                 return true;
             }
-            page.visit_visible(
+            page.visit_window(
                 || window_process_id(hwnd), || observed_window_title(hwnd),
-                || window_class_name(hwnd), |title, pid, class| describe_window(hwnd, title, pid, class),
+                || window_class_name(hwnd), process_name,
+                |title, pid, class, name| describe_window(hwnd, title, pid, class, name),
             )
         }).map_err(|mut error| {
             error.payload.insert("route".to_string(), json!(route));
             error.payload.insert("observationCompleted".to_string(), json!(false));
             error.payload.insert("observationStatus".to_string(), json!("unavailable"));
             error.payload.insert("enumerationScope".to_string(), json!(enumeration_scope));
+            if !page.wait_candidates && page.process_name_filter.is_some() {
+                error.payload.insert("processNameFilterComplete".into(), json!(false));
+            }
             if !page.wait_candidates && page.class_name.is_some() {
                 error.payload.insert("classNameFilterComplete".into(), json!(false));
             }
@@ -931,6 +969,9 @@ mod imp {
         out.insert("count".to_string(), json!(count));
         out.insert("truncated".to_string(), json!(truncated));
         out.insert("titleFilterComplete".to_string(), json!(title_filter_complete));
+        if !page.wait_candidates && page.process_name_filter.is_some() {
+            out.insert("processNameFilterComplete".into(), json!(page.process_name_filter_complete));
+        }
         if !page.wait_candidates && page.class_name.is_some() {
             out.insert("classNameFilterComplete".into(), json!(page.class_name_filter_complete));
         }
@@ -1405,9 +1446,79 @@ mod imp {
         use super::*;
 
         impl WindowListPage {
+            fn visit_visible(
+                &mut self, read_pid: impl Fn() -> u32, read_title: impl FnOnce() -> Option<String>,
+                read_class: impl Fn() -> String, describe: impl FnOnce(Option<String>, u32, String) -> JsonObject,
+            ) -> bool {
+                self.visit_window(read_pid, read_title, read_class, |_| panic!("unused process name"),
+                    |title, pid, class, _| describe(title, pid, class))
+            }
+
             fn visit(&mut self, title: Option<String>, describe: impl FnOnce(Option<String>) -> JsonObject) -> bool {
                 self.visit_visible(|| 1, || title, String::new, |title, _, _| describe(title))
             }
+        }
+
+        #[test]
+        fn window_list_process_name_matches_ascii_case_only_and_reuses_the_owner_sample() {
+            let mut page = WindowListPage::new(1, true, None, Some(42), None)
+                .with_process_name_filter(Some(" Éditor "));
+            for name in ["Éditor ", " Éditor", " Éditor.exe ", " éditor ", " Éditor2 "] {
+                assert!(page.visit_window(|| 42, || None, || panic!(), |_| name.into(), |_, _, _, _| panic!()));
+            }
+            let pid_reads = std::cell::Cell::new(0);
+            assert!(page.visit_window(
+                || { pid_reads.set(pid_reads.get() + 1); 42 }, || None, String::new,
+                |pid| { assert_eq!(pid, 42); " ÉDITOR ".into() },
+                |_, pid, _, name| JsonObject::from_iter([("processId".into(), json!(pid)), ("processName".into(), json!(name))]),
+            ));
+            assert_eq!(pid_reads.get(), 1);
+            assert_eq!(page.windows, [json!({"processId":42, "processName":" ÉDITOR "})]);
+            assert!(page.observation_completed());
+            assert!(!page.visit_window(|| 42, || None, || panic!(), |_| " Éditor ".into(), |_, _, _, _| panic!()));
+            assert!(page.truncated);
+        }
+
+        #[test]
+        fn window_list_process_name_unknown_only_affects_possible_matches() {
+            let mut page = WindowListPage::new(1, false, Some(TitleFilter::contains("Report")), None, Some("Editor"))
+                .with_process_name_filter(Some("editor"));
+            // Reject cheap mismatches before opening a process, even when another field is missing.
+            assert!(page.visit_visible(|| panic!(), || Some("Other".into()), || panic!(), |_, _, _| panic!()));
+            assert!(page.visit_visible(|| panic!(), || None, || "Other".into(), |_, _, _| panic!()));
+            assert!(page.visit_window(|| 42, || None, String::new, |_| "other".into(), |_, _, _, _| panic!()));
+            assert!(page.observation_completed());
+            for pid in [0, 42] {
+                assert!(page.visit_window(|| pid, || Some("Report".into()), || "Editor".into(),
+                    |_| String::new(), |_, _, _, _| panic!()));
+            }
+            assert!(page.windows.is_empty());
+            assert!(page.title_filter_complete && page.process_id_filter_complete && page.class_name_filter_complete);
+            assert!(!page.process_name_filter_complete);
+            assert!(page.visit_window(|| 42, || Some("Report".into()), || "Editor".into(),
+                |_| "editor".into(), |_, _, _, _| JsonObject::new()));
+            assert_eq!(page.windows.len(), 1);
+            assert!(!page.truncated);
+            assert!(!page.observation_completed());
+        }
+
+        #[test]
+        fn window_wait_process_name_filters_before_limit_but_keeps_unknown_samples() {
+            let mut page = WindowListPage::for_wait(None, None, None).with_process_name_filter(Some("editor"));
+            for _ in 0..201 {
+                assert!(page.visit_window(|| 7, || None, || panic!(), |_| "editor-old".into(), |_, _, _, _| panic!()));
+            }
+            for name in ["", "Editor"] {
+                let reads = std::cell::Cell::new(0);
+                assert!(page.visit_window(
+                    || { reads.set(reads.get() + 1); 42 }, || None, String::new,
+                    |pid| { assert_eq!(pid, 42); name.into() },
+                    |_, _, _, sample| JsonObject::from_iter([("processName".into(), json!(sample))]),
+                ));
+                assert_eq!(reads.get(), 1);
+            }
+            assert_eq!(page.windows, [json!({"processName":""}), json!({"processName":"Editor"})]);
+            assert!(page.observation_completed());
         }
 
         #[test]
@@ -1702,7 +1813,7 @@ pub fn window_list(
 #[cfg(not(windows))]
 pub(crate) fn window_list_filtered(
     limit: usize, include_untitled: bool, _title_filter: Option<TitleFilter>, _process_id: Option<u32>,
-    _class_name: Option<&str>,
+    _class_name: Option<&str>, _process_name_filter: Option<&str>,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     window_list(limit, include_untitled)
 }
@@ -1710,7 +1821,7 @@ pub(crate) fn window_list_filtered(
 #[cfg(not(windows))]
 pub(crate) fn window_wait_candidates(
     _title_filter: Option<TitleFilter>, _process_id: Option<u32>,
-    _class_name: Option<&str>,
+    _class_name: Option<&str>, _process_name_filter: Option<&str>,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     window_list(200, true)
 }

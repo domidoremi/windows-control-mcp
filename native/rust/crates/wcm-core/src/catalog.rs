@@ -305,6 +305,10 @@ pub(crate) static CAPTURE_REGION_SCHEMA: LazyLock<JsonObject> = LazyLock::new(||
 });
 
 fn window_selector_schema(mut properties: Value) -> JsonObject {
+    properties["processName"] = json!({
+        "type": "string", "minLength": 1, "pattern": "\\S",
+        "description": "Match the full processName from a window.list row (executable filename without .exe). Only ASCII letters ignore case. Spaces are significant."
+    });
     properties["titleExact"] = json!({
         "type": "string", "minLength": 1, "pattern": "\\S",
         "description": "Match the complete, readable window title. Case and surrounding spaces are significant. Cannot be combined with titleContains."
@@ -321,7 +325,6 @@ pub(crate) static WINDOW_QUERY_SCHEMA: LazyLock<JsonObject> = LazyLock::new(|| {
         "windowHandleHash": selector,
         "titleContains": selector,
         "className": selector,
-        "processName": selector,
         "processId": process_id_schema("Windows can reuse process IDs after exit.")
     }))
 });
@@ -899,7 +902,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "window.list",
             title: "List Windows",
-            description: "List visible top-level windows through the Rust Win32 provider. Combine processId, titleContains or titleExact, and className before applying limit. An unreadable or possibly truncated title has titleReadComplete=false. When a possible match needs that title, titleFilterComplete=false and observationCompleted=false independently of the result limit.",
+            description: "List visible top-level windows through the Rust Win32 provider. Filter by processName, processId, titleContains or titleExact, and className before applying limit. If a possible match needs an unreadable process name, processNameFilterComplete=false and observationCompleted=false. An unreadable or possibly truncated title has titleReadComplete=false. When a possible match needs that title, titleFilterComplete=false and observationCompleted=false independently of the result limit.",
             capability: "window.read",
             provider: "windows-rust",
             risk: ToolRisk::Read,
@@ -1229,7 +1232,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                                 "arguments": { "type": "object" },
                                 "windowFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,
-                                    "description": "For observe.start: use an earlier window.list filtered by processId, titleContains, titleExact or className (zero-based index). Execution stops at that list unless the search is complete with exactly one match. Omit requestKey and window hashes on the start and window hashes on its sessionFromStep consumers. Preview shows windowBindings without selecting a window."
+                                    "description": "For observe.start: use an earlier window.list filtered by at least one of processName, processId, titleContains, titleExact or className (zero-based index). Execution stops at that list unless the search is complete with exactly one match. Omit requestKey and window hashes on the start and window hashes on its sessionFromStep consumers. Preview shows windowBindings without selecting a window."
                                 },
                                 "sessionFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,

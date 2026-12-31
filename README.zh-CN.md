@@ -72,6 +72,7 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 1. 调用 window.list，传入 {"evidenceLevel":"standard"}，保留目标的 windowHandleHash；应用重建窗口后须重新定位。
    在 window.list 中，用 {"titleContains":"报告"} 匹配子串（仅 ASCII 字母忽略大小写），或用 {"titleExact":"报告"} 匹配完整标题（区分大小写，保留首尾空格）。两者互斥，均不接受空串或全空白字符串。先筛选，再应用 limit。titleFilterComplete=false 表示有标题无法完整确认，不能视为不匹配，空列表也不能证明目标不存在。
    用 {"className":"#32770"} 按 Win32 窗口类名精确筛选，区分大小写，空格也参与匹配。可与 processId 和任一标题条件组合，窗口必须满足所有条件才占用 limit 名额。若可能匹配的窗口类名无法读取，classNameFilterComplete 和 observationCompleted 均为 false。
+   应用重启、进程 ID 改变后，可用 {"processName":"notepad"} 查找窗口。填写窗口记录中的完整 processName（不含 .exe），仅 ASCII 字母忽略大小写，空格参与匹配。可与 processId、className 和一种标题条件组合。若可能匹配的进程名无法读取，该窗口不列出，processNameFilterComplete 和 observationCompleted 均为 false。
    使用以上任一筛选条件时，如果搜索完整且只有一个匹配项，默认摘要就会返回 summary.windowHandleHash。截断后只显示一行不算唯一匹配。进程退出后，Windows 可能复用其 ID。
    用 observe.waitFor 等待 window_present 或 window_absent 时，query 只接受 titleExact、titleContains、processId、className、processName 和 windowHandleHash，未知字段返回 validation_failed。未指定句柄时，标题、进程 ID 或类名明确不匹配的窗口不占用 200 个候选名额。若标题无法读取且其他条件也无法排除该窗口，则不能确认目标不存在。
 2. 将标识传给 screenshot.capture，通常先使用 minimizedStrategy: "report_only"。使用结果前检查 ok、error 和帧可靠性。默认摘要的 summary.path 保留已保存 PNG 的完整路径。保存后内联读取失败时，检查 evidence.path 和 pngReadError。
@@ -157,7 +158,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 ### 先选定一个窗口再启动观察
 
-用 `windowFromStep` 代替固定窗口哈希，为帧比较、UIA 等待和目标定位指定窗口。把示例中的 `42` 和 `Report` 换成实际进程 ID 和窗口标题片段。来源步骤 `window.list` 可单独使用 `titleExact`，也可用它替代 `titleContains`，与 `processId` 或 `className` 组合。
+用 `windowFromStep` 代替固定窗口哈希，为帧比较、UIA 等待和目标定位指定窗口。把示例中的 `42` 和 `Report` 换成实际进程 ID 和窗口标题片段。来源步骤 `window.list` 可单独使用 `titleExact`，也可用它替代 `titleContains`，与 `processId` 或 `className` 组合。要在应用重启后复用工作流，可将 `"processId":42` 换成 `"processName":"notepad"`，并填入实际进程名。
 
 ```json
 {

@@ -2131,6 +2131,7 @@ mod tests {
         plan["dryRun"] = json!(false);
         for (idx, patch, path) in [
             (0, json!({"titleContains":"  "}), "$.steps[0].arguments.titleContains"),
+            (0, json!({"processName":"  "}), "$.steps[0].arguments.processName"),
             (1, json!({"hints":{"windowHandleHash":"other"}}), "$.steps[1].arguments.hints.windowHandleHash"),
             (1, json!({"includeUiaEvents":false}), "$.steps[4].sessionFromStep"),
             (2, json!({"windowHandleHash":"other"}), "$.steps[2].arguments.windowHandleHash"),

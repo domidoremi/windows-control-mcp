@@ -72,6 +72,7 @@ The check recognizes `windows-control-mcp-native.exe` in this project’s `nativ
 1. Call window.list with {"evidenceLevel":"standard"} and keep the target windowHandleHash. Resolve it again if the application recreates the window.
    In window.list, use {"titleContains":"Report"} for a substring (ASCII case-insensitive) or {"titleExact":"Report"} for the entire title (case-sensitive, including leading and trailing spaces). Both filters reject blank strings. Specify at most one. Filtering precedes limit. If titleFilterComplete=false, an unreadable or incomplete title is not a confirmed mismatch; an empty list does not establish absence.
    Use {"className":"#32770"} for an exact Win32 class name (case and spaces matter). Combine it with processId and either title filter. Only windows matching all filters count toward limit. An unreadable class on a possible match sets classNameFilterComplete=false and observationCompleted=false.
+   Use {"processName":"notepad"} to find an app again after its process ID changes. Match the entire processName from a window row (no .exe); only ASCII letters ignore case and spaces are significant. Combine it with processId, className and one title filter. A possible match with an unreadable process name is omitted and sets processNameFilterComplete=false and observationCompleted=false.
    With any of these filters, a complete search with exactly one match returns summary.windowHandleHash even at the default evidence level. A truncated page with one row is not a unique match. Windows can reuse process IDs after exit.
    For observe.waitFor with window_present or window_absent, query accepts only titleExact, titleContains, processId, className, processName and windowHandleHash. Unknown fields return validation_failed. Without a handle, known title, process ID or class mismatches do not count toward the 200 candidates. An unreadable title prevents confirming absence unless another selector rules out that window.
 2. Call screenshot.capture with the hash, usually using minimizedStrategy: "report_only" first. Check ok, error and frame reliability before using the result. The default summary keeps the full saved PNG path in summary.path. If inline readback fails after saving, inspect evidence.path and pngReadError.
@@ -157,7 +158,7 @@ Preflight checks the steps after recovery patches, before any step runs. Do not 
 
 ### Select one window before starting
 
-Use `windowFromStep` instead of a literal window hash to scope frames, UIA waits and target resolution. Replace `42` and `Report` with the process ID and title fragment of your window. The source `window.list` can use `titleExact` alone or instead of `titleContains` alongside `processId` or `className`.
+Use `windowFromStep` instead of a literal window hash to scope frames, UIA waits and target resolution. Replace `42` and `Report` with the process ID and title fragment of your window. The source `window.list` can use `titleExact` alone or instead of `titleContains` alongside `processId` or `className`. To reuse the workflow after a restart, replace `"processId":42` with `"processName":"notepad"` using the name of your app.
 
 ```json
 {
