@@ -2887,6 +2887,50 @@ mod tests {
     }
 
     #[test]
+    fn workflow_target_binding_preflights_effective_arguments_without_desktop_access() {
+        let dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(dir.runtime_env());
+        let server = Server::new(&runtime);
+        let check = |args: &Value| {
+            let mut response = server.handle(json!(1), "tools/call", &json!({"name":"workflow.run","arguments":args}));
+            let result = response["result"]["structuredContent"].take();
+            assert_eq!(result["evidence"]["stepsRun"], 0, "{result}");
+            assert_eq!(result["evidence"]["dispatched"], false);
+            result
+        };
+        let args = json!({"dryRun":true,"evidenceLevel":"standard","steps":[
+            {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture","query":{"automationId":"Save"}}},
+            {"tool":"target.read","targetFromStep":0,"arguments":{"includeValue":true}},
+            {"tool":"target.preview","targetFromStep":0},
+            {"tool":"screenshot.capture","targetFromStep":0}
+        ]});
+        assert_eq!(check(&args)["data"]["targetBindings"], json!({"1":0,"2":0,"3":0}));
+        for patch in [
+            json!({"stepIndex":1,"arguments":{"targetId":"other"}}),
+            json!({"stepIndex":3,"arguments":{"windowHandleHash":"other"}}),
+            json!({"stepIndex":1,"arguments":{"maxChars":0}}),
+            json!({"stepIndex":0,"arguments":{"kind":"point"}}),
+        ] {
+            for dry_run in [false,true] {
+                let mut invalid = args.clone();
+                invalid["dryRun"] = json!(dry_run);
+                invalid["recoveryPatches"] = json!([patch]);
+                let rejected = check(&invalid);
+                assert_eq!(rejected["error"]["code"], "validation_failed", "{rejected}");
+            }
+        }
+        // A session or dynamically selected window can scope the UIA resolve source.
+        let scoped = json!({"dryRun":true,"evidenceLevel":"standard","steps":[
+            {"tool":"window.list","arguments":{"processId":42}},
+            {"tool":"observe.start","windowFromStep":0,"arguments":{"includeWindowSummary":false}},
+            {"tool":"target.resolve","sessionFromStep":1,"arguments":{"kind":"uia"}},
+            {"tool":"target.read","targetFromStep":2}
+        ]});
+        assert_eq!(check(&scoped)["data"]["targetBindings"], json!({"3":2}));
+        assert!(!dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
     fn workflow_window_capture_preflights_effective_selectors_before_any_dispatch() {
         let audit_dir = WorkflowAuditDir::new();
         let runtime = Runtime::new(audit_dir.runtime_env());

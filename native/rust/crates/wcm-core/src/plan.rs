@@ -984,6 +984,7 @@ pub struct WorkflowStep {
     pub arguments: JsonObject,
     pub session_from_step: Option<usize>,
     pub window_from_step: Option<usize>,
+    pub target_from_step: Option<usize>,
     pub always_run: bool,
 }
 
@@ -1069,7 +1070,7 @@ pub fn build_workflow_plan_checked(
             ));
         };
         for key in obj.keys() {
-            if !matches!(key.as_str(), "tool" | "arguments" | "sessionFromStep" | "windowFromStep" | "alwaysRun") {
+            if !matches!(key.as_str(), "tool" | "arguments" | "sessionFromStep" | "windowFromStep" | "targetFromStep" | "alwaysRun") {
                 return Err(WorkflowPlanError::new(
                     format!("$.steps[{step_idx}].{key}"),
                     format!("Unsupported workflow step field '{key}'."),
@@ -1097,6 +1098,12 @@ pub fn build_workflow_plan_checked(
                 ));
             }
         };
+        if obj.contains_key("targetFromStep")
+            && (obj.contains_key("sessionFromStep") || obj.contains_key("windowFromStep")) {
+            return Err(WorkflowPlanError::new(
+                format!("$.steps[{step_idx}].targetFromStep"), "Choose targetFromStep, windowFromStep or sessionFromStep, not multiple bindings.",
+            ));
+        }
         let session_from_step = match obj.get("sessionFromStep") {
             None => None,
             Some(value) => {
@@ -1134,6 +1141,19 @@ pub fn build_workflow_plan_checked(
                 Some(index as usize)
             }
         };
+        let target_from_step = match obj.get("targetFromStep") {
+            None => None,
+            Some(value) => {
+                let path = format!("$.steps[{step_idx}].targetFromStep");
+                if !matches!(tool.as_str(), "target.read" | "target.preview" | "screenshot.capture") {
+                    return Err(WorkflowPlanError::new(path, "Only target.read, target.preview and screenshot.capture accept targetFromStep."));
+                }
+                let Some(index) = integral_json_i64(value, 0..=(step_idx as i64 - 1)) else {
+                    return Err(WorkflowPlanError::new(path, "targetFromStep must be the zero-based index of an earlier target.resolve step."));
+                };
+                Some(index as usize)
+            }
+        };
         let always_run = match obj.get("alwaysRun") {
             None => false,
             Some(Value::Bool(flag)) if tool == "observe.stop" && session_from_step.is_some() => *flag,
@@ -1142,7 +1162,7 @@ pub fn build_workflow_plan_checked(
                 "alwaysRun must be a boolean on an observe.stop step with sessionFromStep.",
             )),
         };
-        steps.push(WorkflowStep { tool, arguments, session_from_step, window_from_step, always_run });
+        steps.push(WorkflowStep { tool, arguments, session_from_step, window_from_step, target_from_step, always_run });
     }
 
     let mut applied_patch_count = 0usize;
@@ -1218,6 +1238,30 @@ pub fn build_workflow_plan_checked(
     // Check the final arguments: patches must not redirect a bound step.
     let mut stopped = HashSet::new();
     for (index, step) in steps.iter().enumerate() {
+        if let Some(source) = step.target_from_step {
+            let resolve = &steps[source];
+            if resolve.tool != "target.resolve" {
+                return Err(WorkflowPlanError::new(
+                    format!("$.steps[{index}].targetFromStep"), "Reference an earlier target.resolve step.",
+                ));
+            }
+            for field in ["targetId", "windowHandleHash"] {
+                if step.arguments.contains_key(field) {
+                    return Err(WorkflowPlanError::new(
+                        format!("$.steps[{index}].arguments.{field}"), "Omit explicit target and window IDs when using targetFromStep.",
+                    ));
+                }
+            }
+            if step.tool == "target.read" {
+                let scoped = resolve.window_from_step.is_some() || resolve.session_from_step.is_some()
+                    || resolve_window_hash("uia", &resolve.arguments).ok().flatten().is_some();
+                if resolve.arguments.get("kind").and_then(Value::as_str) != Some("uia") || !scoped {
+                    return Err(WorkflowPlanError::new(
+                        format!("$.steps[{index}].targetFromStep"), "target.read requires a window-scoped UIA target.resolve source.",
+                    ));
+                }
+            }
+        }
         if let Some(source) = step.window_from_step {
             let lookup = &steps[source];
             if lookup.tool == "window.list"
@@ -1325,6 +1369,9 @@ pub fn build_workflow_plan_checked(
             }
             if let Some(source) = s.window_from_step {
                 item["windowFromStep"] = json!(source);
+            }
+            if let Some(source) = s.target_from_step {
+                item["targetFromStep"] = json!(source);
             }
             if s.always_run {
                 item["alwaysRun"] = json!(true);
@@ -1546,6 +1593,48 @@ mod tests {
             let err = build_automation_plan_checked(args.as_object().unwrap()).unwrap_err();
             assert_eq!(err.input_path, expected_path, "{args}");
         }
+    }
+
+    #[test]
+    fn workflow_target_bindings_validate_sources_conflicts_and_plan_identity() {
+        let plan = |args: Value| build_workflow_plan_checked(args.as_object().unwrap());
+        let resolve = json!({"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture"}});
+        let from = |index: Value| plan(json!({"steps":[resolve, resolve, {"tool":"target.read","targetFromStep":index}]}));
+        let original = from(json!(0)).unwrap().current_plan_id;
+        assert_eq!(from(json!(0.0)).unwrap().current_plan_id, original);
+        assert_ne!(from(json!(1)).unwrap().current_plan_id, original);
+        for index in [json!(-1),json!(0.5),json!("0"),json!(null),json!(2),json!(3)] {
+            assert_eq!(from(index).unwrap_err().input_path, "$.steps[2].targetFromStep");
+        }
+        for tool in ["target.read", "target.preview", "screenshot.capture"] {
+            let consumer = json!({"tool":tool,"targetFromStep":0});
+            assert!(plan(json!({"steps":[resolve,consumer]})).is_ok());
+            for field in ["targetId", "windowHandleHash"] {
+                let args = json!({"steps":[resolve,consumer],"recoveryPatches":[
+                    {"stepIndex":1,"arguments":{(field):"conflict"}}
+                ]});
+                assert_eq!(plan(args).unwrap_err().input_path, format!("$.steps[1].arguments.{field}"));
+            }
+            for field in ["sessionFromStep", "windowFromStep"] {
+                let mut step = consumer.clone();
+                step[field] = json!(0);
+                assert_eq!(plan(json!({"steps":[resolve,step]})).unwrap_err().input_path, "$.steps[1].targetFromStep");
+            }
+            assert_eq!(plan(json!({"steps":[{"tool":"health"},consumer]})).unwrap_err().input_path, "$.steps[1].targetFromStep");
+        }
+        for tool in ["health", "action.click", "target.resolve"] {
+            assert_eq!(plan(json!({"steps":[resolve,{"tool":tool,"targetFromStep":0}]})).unwrap_err().input_path, "$.steps[1].targetFromStep");
+        }
+        for arguments in [json!({"kind":"point"}),json!({"kind":"uia"}),json!({"kind":"dom"})] {
+            assert_eq!(plan(json!({"steps":[{"tool":"target.resolve","arguments":arguments},
+                {"tool":"target.read","targetFromStep":0}]})).unwrap_err().input_path, "$.steps[1].targetFromStep");
+        }
+        assert!(plan(json!({"steps":[{"tool":"window.list","arguments":{"processId":42}},
+            {"tool":"target.resolve","windowFromStep":0,"arguments":{"kind":"uia"}},
+            {"tool":"target.read","targetFromStep":1}]})).is_ok());
+        let patched = plan(json!({"steps":[resolve,{"tool":"target.read","targetFromStep":0}],
+            "recoveryPatches":[{"stepIndex":0,"arguments":{"kind":"point"}}]})).unwrap_err();
+        assert_eq!(patched.input_path, "$.steps[1].targetFromStep");
     }
 
     #[test]

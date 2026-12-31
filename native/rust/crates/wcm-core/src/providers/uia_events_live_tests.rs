@@ -1337,12 +1337,44 @@ fn check_workflow_wait_binding(hash: &str, fixture: &Fixture) {
     }
     plan["replayOnly"] = json!(true);
     let replay = runtime.run_tool("workflow.run", &plan);
+    let original_value = std::mem::replace(&mut *fixture.state.value.lock().unwrap(), "workflow-read-value😀".into());
+    let mut bound = json!({"idempotencyKey":"resolve-then-read", "dryRun":true, "steps":[
+        {"tool":"window.list","arguments":{"windowHandleHash":hash}},
+        {"tool":"target.resolve","windowFromStep":0,"arguments":{
+            "kind":"uia","query":{"nameExact":"uia-event-initial"},"timeoutMs":3000}},
+        {"tool":"target.read","targetFromStep":1,"arguments":{"includeValue":true,"timeoutMs":3000}},
+        {"tool":"target.preview","targetFromStep":1}
+    ]});
+    let value_reads_before = fixture.state.value_reads.load(Ordering::Acquire);
+    let bound_preview = runtime.run_tool("workflow.run", &bound);
+    let value_reads_after_preview = fixture.state.value_reads.load(Ordering::Acquire);
+    bound["dryRun"] = json!(false);
+    let bound_result = runtime.run_tool("workflow.run", &bound);
+    let value_reads_after = fixture.state.value_reads.load(Ordering::Acquire);
+    bound["replayOnly"] = json!(true);
+    let bound_replay = runtime.run_tool("workflow.run", &bound);
+    let value_reads_after_replay = fixture.state.value_reads.load(Ordering::Acquire);
+    *fixture.state.value.lock().unwrap() = original_value;
     let audit = crate::audit::audit_log_path(runtime.env());
     let log = std::fs::read_to_string(&audit);
     if audit.exists() {
         std::fs::remove_file(audit).unwrap();
     }
     std::fs::remove_dir(&dir).unwrap();
+    assert_eq!(bound_preview["data"]["targetBindings"], json!({"2":1,"3":1}));
+    assert_eq!(value_reads_after_preview, value_reads_before);
+    assert_eq!(bound_result["ok"], true, "{bound_result:?}");
+    let bound_receipts = &bound_result["evidence"]["stepReceipts"];
+    assert_eq!(bound_receipts["1"]["targetBindingSatisfied"], true);
+    assert_eq!(bound_receipts["2"]["targetFromStep"], 1);
+    assert_eq!(bound_receipts["2"]["result"]["evidence"]["valueObservation"], "observed");
+    assert_eq!(bound_receipts["2"]["result"]["evidence"]["targetId"], bound_result["data"]["targetIds"]["1"]);
+    assert!(value_reads_after > value_reads_before);
+    assert!(!serde_json::to_string(&bound_result).unwrap().contains("workflow-read-value"));
+    assert_eq!(bound_replay["ok"], true, "{bound_replay:?}");
+    assert_eq!(bound_replay["evidence"]["stepsRun"], 0);
+    assert_eq!(value_reads_after_replay, value_reads_after);
+    assert!(!log.as_ref().unwrap().contains("workflow-read-value"));
     assert_eq!(planned["ok"], true, "{planned:?}");
     assert_eq!(planned["data"]["windowBindings"], json!({"1":0}));
     assert_eq!(planned["evidence"]["stepsRun"], 0);

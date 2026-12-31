@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.52.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.53.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -168,6 +168,24 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 入力値を読む場合は `{"targetId":"<targetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}` を明示します。非パスワードと確認できた場合のみ ValuePattern の本文を `data.values[0].text` に返します。`valueObservation`、`valueLength`（Unicode スカラー数）、`valueTruncated` を確認してください。空文字の取得成功と値の取得不能は区別されます。既定の要約とワークフローのレシートは本文を含みません。`maxChars` は 1–16384、既定値は 4096 です。
 
 対象を再検索し、読み取り前後にウィンドウと RuntimeId の同一性を確認します。同一性を確認できなくなった場合はサンプルを破棄します。キャッシュ更新、クリック、フォーカス、書き込み、復帰、画像取得、OCR・クリップボードへのフォールバックは行いません。`timeoutMs`（50–5000、既定値 1000）は対象検索の予算であり、COM 呼び出しの厳密な期限ではありません。後続操作時にも同じ状態であることは保証しません。
+
+### 同じワークフローで解決して読み取る
+
+`workflow.run` を有効にした後、`targetFromStep` で先行する `target.resolve` の ID を `target.read`、`target.preview` または `screenshot.capture` に渡せます。次の例をプレビューし、実行時は `dryRun` を `false` にします。ウィンドウハッシュと AutomationId は実際の値に置き換えてください。
+
+```json
+{
+  "dryRun": true,
+  "steps": [
+    {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"<windowHandleHash>","query":{"automationId":"SaveCommand"}}},
+    {"tool":"target.read","targetFromStep":0}
+  ]
+}
+```
+
+プレビューは `targetBindings: {"1":0}` を返し、コントロールの解決やキャッシュの読み取りを行いません。インデックスは 0 始まりで、待機や操作ではなく、前の `target.resolve` のみを参照できます。読み取り元はウィンドウ範囲の UIA ターゲットとし、直接指定または既存のウィンドウ・セッションのステップ参照で範囲を指定します。
+
+参照ステップでは `arguments.targetId`、`arguments.windowHandleHash`、`windowFromStep`、`sessionFromStep` を省略します。パッチ適用後の競合は最初のステップ前に拒否されます。解決が成功しても ID がない場合は `targetBindingSatisfied=false` として解決元で停止し、中間・後続ステップを実行しません。レシートは `targetFromStep` を記録し、値の読み取りを指定しても本文を含みません。冪等リプレイは再解決や再読み取りを行わず、履歴のレシートのみを返します。ステップ間の状態変化は防ぎません。
 
 ## 観測セッション ID を確認する
 
