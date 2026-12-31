@@ -1202,6 +1202,14 @@ pub fn build_workflow_plan_checked(
     for (index, step) in steps.iter().enumerate() {
         if let Some(source) = step.window_from_step {
             let lookup = &steps[source];
+            if lookup.tool == "window.list"
+                && lookup.arguments.get("offset").and_then(Value::as_f64).is_some_and(|offset| offset > 0.0)
+            {
+                return Err(WorkflowPlanError::new(
+                    format!("$.steps[{source}].arguments.offset"),
+                    "A later window.list page cannot establish a unique match for windowFromStep. Omit offset or set it to zero.",
+                ));
+            }
             let filtered = match lookup.tool.as_str() {
                 "window.list" => ["windowHandleHash", "processName", "processId", "titleContains", "titleExact", "className"]
                     .iter().any(|key| lookup.arguments.contains_key(*key)),
@@ -1516,6 +1524,13 @@ mod tests {
             assert_eq!(from(index).unwrap_err().input_path, "$.steps[2].windowFromStep");
         }
         let start = json!({"tool":"observe.start","windowFromStep":0});
+        for consumer in [&start, &json!({"tool":"screenshot.capture","windowFromStep":0})] {
+            let page = |offset: Value| plan(json!({"steps":[list, consumer],
+                "recoveryPatches":[{"stepIndex":0,"arguments":{"processId":42,"offset":offset}}]
+            }));
+            assert!(page(json!(0.0)).is_ok());
+            assert_eq!(page(json!(1)).unwrap_err().input_path, "$.steps[0].arguments.offset");
+        }
         let unfiltered = json!({"tool":"window.list","arguments":{"limit":1}});
         for steps in [
             json!([list,{"tool":"target.resolve","windowFromStep":0}]),

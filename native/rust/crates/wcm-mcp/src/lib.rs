@@ -512,6 +512,21 @@ mod tests {
     }
 
     #[test]
+    fn window_list_offset_schema_accepts_zero_and_rejects_invalid_pages() {
+        let tool = wcm_core::tool_by_name("window.list").unwrap();
+        assert_eq!(tool.input_schema["properties"]["offset"]["default"], 0);
+        for offset in [json!(0), json!(1.0), json!(u32::MAX)] {
+            assert!(schema_validation::validate_mcp_tool_arguments(
+                &tool, &json!({"offset":offset, "limit":10, "processId":42}),
+            ).is_none());
+        }
+        for offset in [json!(-1), json!(1.5), json!(4294967296u64), json!("0"), Value::Null] {
+            let issue = schema_validation::validate_mcp_tool_arguments(&tool, &json!({"offset":offset})).unwrap();
+            assert_eq!(issue.path, "$.offset");
+        }
+    }
+
+    #[test]
     fn window_list_accepts_process_ids_and_rejects_invalid_filters_before_enumeration() {
         let tool = wcm_core::tool_by_name("window.list").unwrap();
         for id in [json!(1), json!(42.0), json!(u32::MAX)] {

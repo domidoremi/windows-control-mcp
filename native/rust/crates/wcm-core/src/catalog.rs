@@ -958,7 +958,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "window.list",
             title: "List Windows",
-            description: "List visible top-level windows through the Rust Win32 provider. Filter by windowHandleHash, processName, processId, titleContains or titleExact, and className before applying limit. If a possible match needs an unreadable process name, processNameFilterComplete=false and observationCompleted=false. An unreadable or possibly truncated title has titleReadComplete=false. When a possible match needs that title, titleFilterComplete=false and observationCompleted=false independently of the result limit.",
+            description: "List visible top-level windows through the Rust Win32 provider. Filter by windowHandleHash, processName, processId, titleContains or titleExact, and className before applying offset and limit. If a possible match needs an unreadable process name, processNameFilterComplete=false and observationCompleted=false. An unreadable or possibly truncated title has titleReadComplete=false. When a possible match needs that title, titleFilterComplete=false and observationCompleted=false independently of the result limit.",
             capability: "window.read",
             provider: "windows-rust",
             risk: ToolRisk::Read,
@@ -967,6 +967,10 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             input_schema: window_selector_schema(
                 json!({
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
+                    "offset": {
+                        "type": "integer", "minimum": 0, "maximum": u32::MAX, "default": 0,
+                        "description": "Skip this many confirmed matches. Use nextOffset with the same filters for the next page. An incomplete filter suppresses nextOffset. Each call enumerates live windows, so rows can move between pages. Only offset=0 can establish a unique match for windowFromStep."
+                    },
                     "includeUntitled": { "type": "boolean", "default": false },
                     "windowHandleHash": {
                         "type": "string", "minLength": 1, "pattern": "\\S",
@@ -1292,7 +1296,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                                 "arguments": { "type": "object" },
                                 "windowFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,
-                                    "description": "For observe.start or screenshot.capture: reference an earlier filtered window.list or observe.waitFor with condition=window_present (zero-based index). Execution stops at that step unless the search is complete with exactly one match. Omit window hashes on bound steps and their sessionFromStep consumers. Omit requestKey on the start and targetId on the capture. Preview shows windowBindings without selecting a window."
+                                    "description": "For observe.start or screenshot.capture: reference an earlier filtered window.list with offset=0 or observe.waitFor with condition=window_present (zero-based index). Execution stops at that step unless the search is complete with exactly one match. Omit window hashes on bound steps and their sessionFromStep consumers. Omit requestKey on the start and targetId on the capture. Preview shows windowBindings without selecting a window."
                                 },
                                 "sessionFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,

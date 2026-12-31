@@ -770,13 +770,14 @@ mod imp {
     }
 
     pub fn window_list(limit: usize, include_untitled: bool) -> Result<JsonObject, ProviderError> {
-        window_list_filtered(limit, include_untitled, WindowFilters::default())
+        window_list_filtered(limit, 0, include_untitled, WindowFilters::default())
     }
 
     pub(crate) fn window_list_filtered(
-        limit: usize, include_untitled: bool, filters: WindowFilters<'_>,
+        limit: usize, offset: usize, include_untitled: bool, filters: WindowFilters<'_>,
     ) -> Result<JsonObject, ProviderError> {
         let page = WindowListPage::new(limit, include_untitled, filters.title, filters.process_id, filters.class_name)
+            .with_offset(offset)
             .with_process_name_filter(filters.process_name);
         window_list_selected(page, filters.handle_hash)
     }
@@ -796,6 +797,7 @@ mod imp {
 
     struct WindowListPage {
         limit: usize,
+        matches_to_skip: usize,
         include_untitled: bool,
         title_filter: Option<TitleFilter>,
         process_id: Option<u32>,
@@ -821,6 +823,7 @@ mod imp {
         ) -> Self {
             Self {
                 limit: limit.clamp(1, 200),
+                matches_to_skip: 0,
                 include_untitled,
                 title_filter,
                 process_id,
@@ -834,6 +837,11 @@ mod imp {
                 class_name_filter_complete: true,
                 process_name_filter_complete: true,
             }
+        }
+
+        fn with_offset(mut self, offset: usize) -> Self {
+            self.matches_to_skip = offset;
+            self
         }
 
         fn with_process_name_filter(mut self, filter: Option<&str>) -> Self {
@@ -902,6 +910,10 @@ mod imp {
                     self.title_filter_complete &= title_matches.is_some();
                     self.class_name_filter_complete &= !class_unknown;
                     self.process_name_filter_complete &= !name_unknown;
+                    return true;
+                }
+                if self.matches_to_skip > 0 {
+                    self.matches_to_skip -= 1;
                     return true;
                 }
             }
@@ -1708,6 +1720,43 @@ mod imp {
         }
 
         #[test]
+        fn window_list_offset_skips_only_confirmed_matches_before_the_page_limit() {
+            let mut page = WindowListPage::new(1, false, Some(TitleFilter::contains("report")), None, None)
+                .with_offset(2);
+            for title in [Some("Report A"), None, Some("other"), Some("REPORT B")] {
+                assert!(page.visit_visible(|| panic!("unused PID"), || title.map(str::to_owned),
+                    || panic!("unused class"), |_, _, _| panic!("skipped window")));
+            }
+            assert!(page.windows.is_empty());
+            assert!(!page.title_filter_complete);
+            assert!(page.visit(Some("Report C".into()), |title| {
+                JsonObject::from_iter([("title".into(), json!(title))])
+            }));
+            assert!(page.visit(None, |_| panic!("unknown title")));
+            assert!(page.visit(Some("other".into()), |_| panic!("unmatched window")));
+            assert!(!page.truncated);
+            assert!(!page.observation_completed());
+            assert!(!page.visit(Some("Report D".into()), |_| panic!("over limit")));
+            assert!(page.truncated);
+            assert_eq!(page.windows, [json!({"title":"Report C"})]);
+        }
+
+        #[test]
+        fn window_list_offset_at_or_beyond_last_match_returns_a_complete_empty_page() {
+            for offset in [1, 2, usize::MAX] {
+                let mut page = WindowListPage::new(1, true, None, Some(42), Some("Editor"))
+                    .with_process_name_filter(Some("editor")).with_offset(offset);
+                for name in ["other", "EDITOR"] {
+                    assert!(page.visit_window(|| 42, || None, || "Editor".into(), |_| name.into(),
+                        |_, _, _, _| panic!("outside page")));
+                }
+                assert!(page.windows.is_empty());
+                assert!(!page.truncated);
+                assert!(page.observation_completed());
+            }
+        }
+
+        #[test]
         fn window_list_unknown_title_is_not_a_negative_match_or_a_truncation() {
             for include_untitled in [true, false] {
                 let mut page = WindowListPage::new(1, include_untitled, Some(TitleFilter::contains("key")), None, None);
@@ -1820,7 +1869,7 @@ pub fn window_list(
 
 #[cfg(not(windows))]
 pub(crate) fn window_list_filtered(
-    limit: usize, include_untitled: bool, _filters: WindowFilters<'_>,
+    limit: usize, _offset: usize, include_untitled: bool, _filters: WindowFilters<'_>,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     window_list(limit, include_untitled)
 }
