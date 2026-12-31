@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.26.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.27.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -120,12 +120,16 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
     {"tool": "observe.start", "arguments": {"includeWindowSummary": false}},
     {"tool": "observe.snapshot", "sessionFromStep": 0, "arguments": {"cachedOnly": true}},
     {"tool": "observe.events", "sessionFromStep": 0, "arguments": {"cachedOnly": true}},
-    {"tool": "observe.stop", "sessionFromStep": 0}
+    {"tool": "observe.stop", "sessionFromStep": 0, "alwaysRun": true}
   ]
 }
 ```
 
-`dryRun: true` 在 `data.sessionBindings` 中预览引用关系。执行后，`evidence.stepReceipts` 提供读取游标（`eventCursor` 或 `nextCursor`），不包含完整事件列表。须显式安排 `observe.stop`。中途失败会跳过后续步骤（包括停止），可用 `evidence.observationSessionIds`（重试被拒时为 `evidence.priorFailure.observationSessionIds`）停止剩余会话。ID 只记录历史，重放不会重新创建会话。
+只有带 `sessionFromStep` 的 `observe.stop` 步骤可指定布尔值 `alwaysRun`（默认 `false`）。设为 `true` 会改变 `planId`。使用 `dryRun: true` 时，`data.sessionBindings` 显示全部会话引用，`data.alwaysRunStops` 将标记的停止步骤索引映射到启动步骤索引（本例为 `{"3":0}`）。
+
+中途失败后，仅当引用的会话在本次运行中启动成功，才会尝试尚未执行的 `alwaysRun: true` 停止步骤。每步只尝试一次，原始失败不变。本例中，若步骤 1 失败，则跳过步骤 2，仍执行步骤 3，`stepsRun` 为 3。`evidence.stepReceipts` 保留原始索引和读取游标（`eventCursor` 或 `nextCursor`），不含完整事件列表。
+
+按停止步骤索引查看 `observationStops`：成功时在 `data`，失败时在 `evidence`，审计中在 `summary`，重试被拒时在 `evidence.priorFailure`。每个已尝试的标记步骤都记录 `afterFailure` 和停止结果。检查 `releasedBuffers` 和可用时的 `nativeHandlerRemovalAcknowledged`；若未确认释放，按启动步骤索引取 `observationSessionIds[source]`，仅重试 `observe.stop`。启动失败留下的 `observationCleanupSessionId` 须单独清理。幂等重放不会重新创建会话或再次停止。
 
 工作流会在应用恢复补丁后、执行第一步前检查参数。`cachedOnly: true` 不能与 `refresh: true` 或 `includeFrameDiff: true` 同用。用 `sessionFromStep` 比较帧时，须在快照步骤或引用的启动步骤中指定 `windowHandleHash`（启动时也可用 `hints.windowHandleHash`），或在启动步骤中使用 `windowFromStep`。只有比较帧时才能使用 `background_wake`。
 

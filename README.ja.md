@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.26.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.27.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -120,12 +120,16 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
     {"tool": "observe.start", "arguments": {"includeWindowSummary": false}},
     {"tool": "observe.snapshot", "sessionFromStep": 0, "arguments": {"cachedOnly": true}},
     {"tool": "observe.events", "sessionFromStep": 0, "arguments": {"cachedOnly": true}},
-    {"tool": "observe.stop", "sessionFromStep": 0}
+    {"tool": "observe.stop", "sessionFromStep": 0, "alwaysRun": true}
   ]
 }
 ```
 
-`dryRun: true` で `data.sessionBindings` に参照関係が表示されます。実行時の `evidence.stepReceipts` には読み取りカーソル（`eventCursor` または `nextCursor`）が含まれ、イベント一覧は含まれません。`observe.stop` は明示的に指定します。途中で失敗すると停止を含む後続のステップは実行されません。`evidence.observationSessionIds`（再試行が拒否された場合は `evidence.priorFailure.observationSessionIds`）を使って残りのセッションを停止してください。ID は履歴であり、リプレイでセッションは再作成されません。
+ブール値 `alwaysRun`（既定は `false`）は `sessionFromStep` を指定した `observe.stop` ステップでのみ使用できます。`true` にすると `planId` が変わります。`dryRun: true` では、`data.sessionBindings` にすべてのセッション参照、`data.alwaysRunStops` に指定した停止ステップから開始ステップへのインデックスの対応（この例では `{"3":0}`）が表示されます。
+
+途中で失敗した場合、今回の実行で開始に成功したセッションに限り、未実行の `alwaysRun: true` の停止ステップを各 1 回試みます。元の失敗は保持されます。この例でステップ 1 が失敗すると、ステップ 2 を飛ばしてステップ 3 を実行し、`stepsRun` は 3 になります。`evidence.stepReceipts` は元のインデックスと読み取りカーソル（`eventCursor` または `nextCursor`）を保持し、イベント一覧は含みません。
+
+停止ステップのインデックスをキーとする `observationStops` は、成功時は `data`、失敗時は `evidence`、監査記録では `summary`、再試行を拒否された場合は `evidence.priorFailure` にあります。実行した対象ステップごとに `afterFailure` と停止結果が記録されます。`releasedBuffers` と、あれば `nativeHandlerRemovalAcknowledged` を確認し、解放が未確認なら開始ステップのインデックスで `observationSessionIds[source]` を取得して `observe.stop` だけを再試行してください。開始失敗時の `observationCleanupSessionId` は別途クリーンアップが必要です。冪等なリプレイではセッションの再作成も停止の再実行も行いません。
 
 復旧パッチ適用後、最初のステップを実行する前に引数を検証します。`cachedOnly: true` は `refresh: true` または `includeFrameDiff: true` と併用できません。`sessionFromStep` でフレームを比較する場合、スナップショットまたは参照先の開始ステップに `windowHandleHash` を指定します（開始時は `hints.windowHandleHash` も使用可能）。開始ステップで `windowFromStep` を使うこともできます。`background_wake` はフレーム比較時のみ使用できます。
 

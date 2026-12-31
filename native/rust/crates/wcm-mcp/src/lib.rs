@@ -2633,6 +2633,52 @@ mod tests {
     }
 
     #[test]
+    fn workflow_always_run_stops_only_its_session_and_preserves_the_first_error() {
+        let audit_dir = WorkflowAuditDir::new();
+        let mut env = audit_dir.runtime_env();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".into(), "1".into());
+        let runtime = Runtime::new(env);
+        let server = Server::new(&runtime);
+        let start = json!({"tool":"observe.start","arguments":{"includeWindowSummary":false}});
+        let mut call = json!({"name":"workflow.run", "arguments":{
+            "idempotencyKey":"stop-on-error", "steps":[start, start,
+                {"tool":"target.preview", "arguments":{"targetId":"point:missing"}},
+                start,
+                {"tool":"observe.stop", "sessionFromStep":0},
+                {"tool":"observe.stop", "sessionFromStep":1, "alwaysRun":true},
+                {"tool":"observe.stop", "sessionFromStep":3, "alwaysRun":true}
+            ]
+        }});
+        let failed = server.handle(json!(1), "tools/call", &call);
+        let result = &failed["result"]["structuredContent"];
+        assert_eq!(result["error"]["code"], "target_not_found");
+        let ev = &result["evidence"];
+        assert_eq!(ev["failedStepIndex"], 2);
+        assert_eq!(ev["stepsRun"], 4);
+        assert_eq!(ev["stepReceipts"]["5"]["afterFailure"], true);
+        assert_eq!(ev["stepReceipts"]["5"]["sessionFromStep"], 1);
+        let stops = json!({"5":{"sessionFromStep":1,"afterFailure":true,"ok":true,"releasedBuffers":true}});
+        assert_eq!(ev["observationStops"], stops);
+        let ids = &ev["observationSessionIds"];
+        assert_eq!(ids.as_object().unwrap().len(), 2);
+        for (id, replay) in [(2, false), (3, true)] {
+            call["arguments"]["replayOnly"] = json!(replay);
+            let retry = server.handle(json!(id), "tools/call", &call);
+            let evidence = &retry["result"]["structuredContent"]["evidence"];
+            assert_eq!(evidence["stepsRun"], 0);
+            assert_eq!(evidence["priorFailure"]["observationStops"], stops);
+            assert_eq!(evidence["priorFailure"]["observationSessionIds"], *ids);
+        }
+        let audit = workflow_audit_summary(&runtime, &ev["planId"]);
+        assert_eq!(audit["observationStops"], stops);
+        assert_eq!(audit["failedStepIndex"], 2);
+        for (source, active) in [("0", true), ("1", false)] {
+            let stop = runtime.run_tool("observe.stop", &json!({"sessionId":ids[source]}));
+            assert_eq!(stop["data"]["stopped"], active);
+        }
+    }
+
+    #[test]
     fn workflow_observation_ids_allow_cleanup_after_later_failure() {
         let audit_dir = WorkflowAuditDir::new();
         let mut env = audit_dir.runtime_env();
