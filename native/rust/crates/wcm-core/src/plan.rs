@@ -547,12 +547,17 @@ pub fn build_automation_plan_checked(
             let score = crate::providers::vision::parse_min_score_value(value)
                 .map_err(|msg| AutomationPlanError::new("$.resolve.query.minScore", msg))?;
             *value = json!(score);
-        } else if matches!(resolve_kind, "text" | "ocr")
-            && let Some(value) = query.get_mut("occurrence")
-        {
-            let index = crate::providers::ocr::parse_occurrence(value)
-                .map_err(|msg| AutomationPlanError::new("$.resolve.query.occurrence", msg))?;
-            *value = json!(index);
+        } else if matches!(resolve_kind, "text" | "ocr") {
+            if let Some(value) = query.get_mut("occurrence") {
+                let index = crate::providers::ocr::parse_occurrence(value)
+                    .map_err(|msg| AutomationPlanError::new("$.resolve.query.occurrence", msg))?;
+                *value = json!(index);
+            }
+            if let Some(value) = query.get_mut("region") {
+                let region = crate::providers::screenshot::CaptureRegion::parse(value, "$.resolve.query.region")
+                    .map_err(|path| AutomationPlanError::new(path, "Invalid OCR search rectangle in resolve.query.region."))?;
+                *value = json!(region);
+            }
         }
     }
     if let Some(session_val) = resolve_args.get("sessionId")

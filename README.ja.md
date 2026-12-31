@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.28.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.29.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -78,6 +78,10 @@ Claude Desktop などの mcpServers クライアントは JSON で同じ実行�
 取得時の予算はフレーム全体に適用されます。保存またはインライン出力する PNG は切り抜いた領域のみです。`captureRegion` は相対オフセットとサイズ、結果の `left` と `top` は切り抜き領域の左上の画面座標を示します。`pngDimensions` は出力サイズ、`captureFrameDimensions` はフレーム全体のサイズです。切り抜いた画像が真っ黒な場合は信頼性なしと判定されます。切り抜きによって機密情報がすべて除外される保証はありません。
 
 `automation.step` では、`verify.screenshot=true` に設定し、同じ矩形を `verify.region` に指定します（DOM 以外の対象のみ）。`point` と `window-region` には、`resolve.windowHandleHash` またはウィンドウに紐付いた `resolve.sessionId` が必要です。操作後に実際に取得したネイティブウィンドウのフレームの左上を原点とし、物理ピクセル単位で切り抜きます。画像取得に失敗しても操作は取り消されません。操作結果を確認し、画像取得だけを再試行してください。保存した領域は `savedScreenshot.captureRegion`、ワークフローでは `savedScreenshots[index].captureRegion` で確認できます。
+
+OCR の対象をウィンドウの一部に限定するには、`target.resolve` または `automation.step.resolve` で `kind` を `ocr` または `text` に設定し、`query.region` を指定します。`observe.waitFor` の `text_present` と `text_absent` でも指定できます。`target.resolve` の例：`{"kind":"ocr","query":{"windowHandleHash":"<windowHandleHash>","text":"Save","region":{"left":20,"top":40,"width":320,"height":180}},"evidenceLevel":"standard"}`。
+
+実際に取得したウィンドウフレームの左上を原点とし、物理ピクセル単位で指定します。オフセットは 0 以上の整数、幅と高さは正の整数です。取得時の予算はフレーム全体に適用され、切り抜いた領域だけを OCR で認識します。フレーム外にはみ出す矩形は拒否され、真っ黒な領域は使用できません。どちらの場合も文字が存在しないとは判定できません。`occurrence` は領域内で 0 から始まり、`matchCount` は領域内の一致のみを数えます。`frameBounds` の原点は引き続きフレーム全体の左上で、`bounds` は画面座標です。`standard` レベルの証拠の `ocrRegion` で対象領域を確認できます。
 
 | タスク | 経路と既定の動作 |
 | --- | --- |

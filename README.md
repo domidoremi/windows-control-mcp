@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.28.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.29.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -78,6 +78,10 @@ To crop a native window, pass `region` to `screenshot.capture`, e.g. `{"windowHa
 The full-frame capture budget still applies. Only the cropped PNG is saved or sent inline. `captureRegion` reports the relative offsets and size; the result’s `left` and `top` give the crop’s top-left corner in screen coordinates. `pngDimensions` describes the output and `captureFrameDimensions` the full frame. An all-black crop is marked unreliable. Cropping does not guarantee that sensitive information is excluded.
 
 In `automation.step`, set `verify.screenshot=true` and pass the same rectangle as `verify.region` (non-DOM targets only). For `point` and `window-region`, supply `resolve.windowHandleHash` or a window-scoped `resolve.sessionId`. The crop uses physical pixels from the top-left of the actual native window frame captured after the action. A capture failure does not undo the action. Check the action result and retry only the capture. The saved rectangle appears in `savedScreenshot.captureRegion` or, in a workflow, `savedScreenshots[index].captureRegion`.
+
+To limit OCR to part of a window, set `query.region` in `target.resolve` or `automation.step.resolve` (with `kind` set to `ocr` or `text`), or in `observe.waitFor` for `text_present` or `text_absent`. Example for `target.resolve`: `{"kind":"ocr","query":{"windowHandleHash":"<windowHandleHash>","text":"Save","region":{"left":20,"top":40,"width":320,"height":180}},"evidenceLevel":"standard"}`.
+
+Use physical pixels from the top-left of the actual captured window frame. Offsets must be nonnegative integers and dimensions must be positive integers. The full-frame capture budget applies. The frame is cropped before OCR, so only the selected region is recognized. An out-of-bounds rectangle is rejected and an all-black region is unusable. Neither proves absence. `occurrence` starts at 0 within the region, and `matchCount` counts only matches there. `frameBounds` remains relative to the full frame; `bounds` uses screen coordinates. Standard evidence shows the selected `ocrRegion`.
 
 | Task | Route and default behavior |
 | --- | --- |

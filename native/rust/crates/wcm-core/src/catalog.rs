@@ -180,7 +180,18 @@ fn resolve_schema() -> JsonObject {
     }), &["kind"]);
     schema.insert("if".into(), json!({"required":["kind"], "properties":{"kind":{"const":"uia"}}}));
     schema.insert("then".into(), json!({"properties":{"query": &*UIA_QUERY_SCHEMA}}));
+    schema.insert("else".into(), ocr_region_constraint("kind", ["ocr", "text"]));
     schema
+}
+
+// Image templates have separate region semantics. Only constrain OCR queries here.
+fn ocr_region_constraint(field: &str, values: [&str; 2]) -> Value {
+    let mut region = CAPTURE_REGION_SCHEMA.clone();
+    region.insert("description".into(), json!("OCR only: recognize this rectangle in physical pixels from the captured frame's top left. The full frame is captured first. Out-of-bounds or all-black regions cannot confirm absence. occurrence and matchCount apply within ocrRegion. frameBounds remain relative to the whole frame; bounds use screen coordinates."));
+    json!({
+        "if":{"required":[field], "properties":{(field):{"enum":values}}},
+        "then":{"properties":{"query":{"properties":{"region":region}}}}
+    })
 }
 
 fn visual_query_schema() -> Value {
@@ -533,7 +544,8 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                                 "required": ["condition"],
                                 "properties": {"condition":{"enum":["uia_present", "uia_absent"]}}
                             },
-                            "then": {"properties":{"query": &*UIA_QUERY_SCHEMA}}
+                            "then": {"properties":{"query": &*UIA_QUERY_SCHEMA}},
+                            "else": ocr_region_constraint("condition", ["text_present", "text_absent"])
                         }
                     }),
                 );

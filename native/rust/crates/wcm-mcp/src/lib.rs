@@ -1970,6 +1970,47 @@ mod tests {
     }
 
     #[test]
+    fn ocr_region_is_checked_in_direct_calls_and_patched_workflows() {
+        let dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(dir.runtime_env());
+        let server = Server::new(&runtime);
+        let query = json!({"windowHandleHash":"fixture", "text":"Save", "minimizedStrategy":"background_wake",
+            "region":{"left":0, "top":2.0, "width":30, "height":10}});
+        for (tool, mut args, path) in [
+            ("target.resolve", json!({"kind":"ocr","query":query}), "query"),
+            ("target.resolve", json!({"kind":"text","query":query}), "query"),
+            ("observe.waitFor", json!({"condition":"text_present","query":query}), "query"),
+            ("observe.waitFor", json!({"condition":"text_absent","query":query}), "query"),
+            ("automation.step", json!({"resolve":{"kind":"ocr","query":query}}), "resolve.query"),
+        ] {
+            let definition = wcm_core::tool_by_name(tool).unwrap();
+            assert!(schema_validation::validate_mcp_tool_arguments(&definition, &args).is_none(), "{args}");
+            let valid = args.clone();
+            let pointer = if tool == "automation.step" { "/resolve/query/region/width" } else { "/query/region/width" };
+            *args.pointer_mut(pointer).unwrap() = json!(0);
+            let issue = schema_validation::validate_mcp_tool_arguments(&definition, &args).unwrap();
+            assert_eq!(issue.path, format!("$.{path}.region.width"));
+            let reply = server.handle(json!(1), "tools/call", &json!({"name":tool,"arguments":args}));
+            let failure = &reply["result"]["structuredContent"];
+            assert_eq!(failure["error"]["code"], "validation_failed", "{tool}");
+            assert_eq!(failure["evidence"]["inputPath"], issue.path);
+            for preview in [true, false] {
+                let params = json!({"name":"workflow.run", "arguments":{"dryRun":preview,
+                    "steps":[{"tool":"health"}, {"tool":tool,"arguments":valid}],
+                    "recoveryPatches":[{"stepIndex":1,"arguments":args}]
+                }});
+                let reply = server.handle(json!(2), "tools/call", &params);
+                let result = &reply["result"]["structuredContent"];
+                assert_eq!(result["error"]["code"], "validation_failed", "{tool}");
+                assert_eq!(result["evidence"]["inputPath"], format!("$.steps[1].arguments.{path}.region.width"));
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert_eq!(result["evidence"]["dispatched"], false);
+            }
+        }
+        assert!(!dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
     fn screenshot_region_schema_accepts_integral_pixels_with_each_inline_format() {
         let tool = wcm_core::tool_by_name("screenshot.capture").unwrap();
         for option in ["includeImage", "includePixels"] {
