@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.27.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.28.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -62,10 +62,10 @@ Claude Desktop などの mcpServers クライアントは JSON で同じ実行�
 ## 画像取得と観測
 
 1. window.list に {"evidenceLevel":"standard"} を渡し、対象の windowHandleHash を保持します。アプリがウィンドウを作り直した場合は再取得します。
-   タイトルの一部が分かる場合は {"titleContains":"報告"} を追加します。部分一致で絞り込んでから limit を適用します（ASCII 英字の大文字・小文字は区別しません）。titleFilterComplete=false の場合、読み取れないタイトルがあるため、空の結果でも対象が存在しないとは判定できません。
-   {"className":"#32770"} で Win32 ウィンドウクラス名を完全一致で絞り込みます（大文字・小文字と空白を区別）。processId、titleContains と併用でき、すべての条件に一致するものだけを limit に数えます。一致の可能性があるクラス名を取得できない場合は classNameFilterComplete=false、observationCompleted=false になります。
+   window.list では、部分一致に {"titleContains":"報告"}（ASCII 英字の大文字・小文字を区別しない）、完全一致に {"titleExact":"報告"}（大文字・小文字と前後の空白を区別）を使います。両方の同時指定、空文字列、空白だけの文字列は無効です。絞り込み後に limit を適用します。titleFilterComplete=false の場合、完全に読み取れなかったタイトルは不一致とみなせず、結果が空でも不在は確定できません。
+   {"className":"#32770"} で Win32 ウィンドウクラス名を完全一致で絞り込みます（大文字・小文字と空白を区別）。processId やいずれかのタイトル条件と併用でき、すべての条件に一致するものだけを limit に数えます。一致の可能性があるクラス名を取得できない場合は classNameFilterComplete=false、observationCompleted=false になります。
    いずれかの条件で絞り込み、検索が完了して一致が 1 件だけの場合は、既定の要約でも summary.windowHandleHash を返します。件数制限で 1 件だけ表示された場合は対象外です。プロセス終了後に Windows が ID を再利用することがあります。
-   observe.waitFor で window_present または window_absent を待つ場合、query は titleContains、processId、className、processName、windowHandleHash のみを受け付けます。未知の項目は validation_failed になります。ハンドル未指定時、タイトル、プロセス ID、クラス名のいずれかが明らかに一致しないウィンドウは候補の上限 200 件に含めません。タイトルを読み取れず、他の条件でも除外できない候補がある場合、不在は確定できません。
+   observe.waitFor で window_present または window_absent を待つ場合、query は titleExact、titleContains、processId、className、processName、windowHandleHash のみを受け付けます。未知の項目は validation_failed になります。ハンドル未指定時、タイトル、プロセス ID、クラス名のいずれかが明らかに一致しないウィンドウは候補の上限 200 件に含めません。タイトルを読み取れず、他の条件でも除外できない候補がある場合、不在は確定できません。
 2. 識別子を screenshot.capture に渡し、通常は最初に minimizedStrategy: "report_only" を使用します。使用前に ok、error、フレームの信頼性を確認します。既定の要約では、保存した PNG のフルパスを summary.path に保持します。保存後にインライン読み取りが失敗した場合は、evidence.path と pngReadError を確認します。
    既定では同じランタイムのウィンドウと DOM の両方に、キャプチャ完了から 1 秒間の共通の待ち時間があります。budget_exceeded の場合は evidence.retryAfterMs ミリ秒以上待ってから、スクリーンショットだけを再試行します。evidence.degradedReason が screenshot_in_progress の場合、前の処理がまだ実行中のため残り時間は不明です。
 
@@ -135,7 +135,7 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 
 ### ウィンドウを 1 件選択してから観測を開始する
 
-固定のウィンドウハッシュの代わりに `windowFromStep` を使い、フレーム比較、UIA 待機、ターゲット解決の対象を指定します。`42` と `Report` を対象のプロセス ID とタイトルの一部に置き換えます。`processId`、`titleContains`、`className` は単独でも組み合わせても使えます。
+固定のウィンドウハッシュの代わりに `windowFromStep` を使い、フレーム比較、UIA 待機、ターゲット解決の対象を指定します。`42` と `Report` を対象のプロセス ID とタイトルの一部に置き換えます。参照先の `window.list` では、`titleExact` を単独で使うことも、`titleContains` の代わりに `processId` や `className` と組み合わせることもできます。
 
 ```json
 {
@@ -182,14 +182,14 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 
 ## 操作後のウィンドウ状態を確認する
 
-`automation.step` の `verify.expected` で、条件に合う可視トップレベルウィンドウの存在（`window_present`）または不在（`window_absent`）を確認できます。`query` に `titleContains`、`className`、`processName`、`processId`、`windowHandleHash` のいずれかを指定します。指定したすべての項目が一致する必要があります。
+`automation.step` の `verify.expected` で、条件に合う可視トップレベルウィンドウの存在（`window_present`）または不在（`window_absent`）を確認できます。`query` に `titleExact`、`titleContains`、`className`、`processName`、`processId`、`windowHandleHash` のいずれかを指定します。指定したすべての項目が一致する必要があります。`window.list` と同様に、タイトル条件は 1 つだけ指定できます。
 
 ```json
 {
   "verify": {
     "expected": {
       "condition": "window_present",
-      "query": { "titleContains": "Save As", "className": "#32770" },
+      "query": { "titleExact": "Save As", "className": "#32770" },
       "timeoutMs": 3000
     }
   }

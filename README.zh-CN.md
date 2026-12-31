@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.27.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.28.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -62,10 +62,10 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 ## 捕获与观察
 
 1. 调用 window.list，传入 {"evidenceLevel":"standard"}，保留目标的 windowHandleHash；应用重建窗口后须重新定位。
-   已知部分标题时可加上 {"titleContains":"报告"}。先按子串匹配，再应用 limit；仅 ASCII 字母忽略大小写。titleFilterComplete=false 表示有标题无法确认，此时空列表不能证明目标不存在。
-   用 {"className":"#32770"} 按 Win32 窗口类名精确筛选，区分大小写，空格也参与匹配。可与 processId、titleContains 组合，窗口必须满足所有条件才占用 limit 名额。若可能匹配的窗口类名无法读取，classNameFilterComplete 和 observationCompleted 均为 false。
+   在 window.list 中，用 {"titleContains":"报告"} 匹配子串（仅 ASCII 字母忽略大小写），或用 {"titleExact":"报告"} 匹配完整标题（区分大小写，保留首尾空格）。两者互斥，均不接受空串或全空白字符串。先筛选，再应用 limit。titleFilterComplete=false 表示有标题无法完整确认，不能视为不匹配，空列表也不能证明目标不存在。
+   用 {"className":"#32770"} 按 Win32 窗口类名精确筛选，区分大小写，空格也参与匹配。可与 processId 和任一标题条件组合，窗口必须满足所有条件才占用 limit 名额。若可能匹配的窗口类名无法读取，classNameFilterComplete 和 observationCompleted 均为 false。
    使用以上任一筛选条件时，如果搜索完整且只有一个匹配项，默认摘要就会返回 summary.windowHandleHash。截断后只显示一行不算唯一匹配。进程退出后，Windows 可能复用其 ID。
-   用 observe.waitFor 等待 window_present 或 window_absent 时，query 只接受 titleContains、processId、className、processName 和 windowHandleHash，未知字段返回 validation_failed。未指定句柄时，标题、进程 ID 或类名明确不匹配的窗口不占用 200 个候选名额。若标题无法读取且其他条件也无法排除该窗口，则不能确认目标不存在。
+   用 observe.waitFor 等待 window_present 或 window_absent 时，query 只接受 titleExact、titleContains、processId、className、processName 和 windowHandleHash，未知字段返回 validation_failed。未指定句柄时，标题、进程 ID 或类名明确不匹配的窗口不占用 200 个候选名额。若标题无法读取且其他条件也无法排除该窗口，则不能确认目标不存在。
 2. 将标识传给 screenshot.capture，通常先使用 minimizedStrategy: "report_only"。使用结果前检查 ok、error 和帧可靠性。默认摘要的 summary.path 保留已保存 PNG 的完整路径。保存后内联读取失败时，检查 evidence.path 和 pngReadError。
    默认情况下，同一服务进程中的窗口和 DOM 截图共用 1 秒冷却期，从捕获完成时起算。若收到 budget_exceeded，至少等待 evidence.retryAfterMs 指示的毫秒数，再单独重试截图。若 evidence.degradedReason 为 screenshot_in_progress，前一次截图仍在进行，暂时无法给出剩余时间。
 
@@ -135,7 +135,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 ### 先选定一个窗口再启动观察
 
-用 `windowFromStep` 代替固定窗口哈希，为帧比较、UIA 等待和目标定位指定窗口。把示例中的 `42` 和 `Report` 换成实际进程 ID 和窗口标题片段。可单独或组合使用 `processId`、`titleContains`、`className`。
+用 `windowFromStep` 代替固定窗口哈希，为帧比较、UIA 等待和目标定位指定窗口。把示例中的 `42` 和 `Report` 换成实际进程 ID 和窗口标题片段。来源步骤 `window.list` 可单独使用 `titleExact`，也可用它替代 `titleContains`，与 `processId` 或 `className` 组合。
 
 ```json
 {
@@ -182,14 +182,14 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 ## 检查动作后的窗口状态
 
-在 `automation.step` 的 `verify.expected` 中指定 `window_present`（存在匹配的可见顶层窗口）或 `window_absent`（没有匹配的可见顶层窗口）。`query` 至少提供 `titleContains`、`className`、`processName`、`processId`、`windowHandleHash` 中的一项，所有已提供的条件都必须匹配。
+在 `automation.step` 的 `verify.expected` 中指定 `window_present`（存在匹配的可见顶层窗口）或 `window_absent`（没有匹配的可见顶层窗口）。`query` 至少提供 `titleExact`、`titleContains`、`className`、`processName`、`processId`、`windowHandleHash` 中的一项，所有已提供的条件都必须匹配。与 `window.list` 一样，最多指定一种标题条件。
 
 ```json
 {
   "verify": {
     "expected": {
       "condition": "window_present",
-      "query": { "titleContains": "Save As", "className": "#32770" },
+      "query": { "titleExact": "Save As", "className": "#32770" },
       "timeoutMs": 3000
     }
   }

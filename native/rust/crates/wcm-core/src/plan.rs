@@ -1189,12 +1189,12 @@ pub fn build_workflow_plan_checked(
     for (index, step) in steps.iter().enumerate() {
         if let Some(source) = step.window_from_step {
             let list = &steps[source];
-            if list.tool != "window.list" || !["processId", "titleContains", "className"]
+            if list.tool != "window.list" || !["processId", "titleContains", "titleExact", "className"]
                 .iter().any(|key| list.arguments.contains_key(*key))
             {
                 return Err(WorkflowPlanError::new(
                     format!("$.steps[{index}].windowFromStep"),
-                    "Reference an earlier window.list filtered by processId, titleContains or className.",
+                    "Reference an earlier window.list filtered by processId, titleContains, titleExact or className.",
                 ));
             }
             if step.arguments.contains_key("requestKey") {

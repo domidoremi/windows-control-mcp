@@ -534,6 +534,26 @@ mod tests {
     }
 
     #[test]
+    fn window_list_exact_title_validates_before_enumeration() {
+        let tool = wcm_core::tool_by_name("window.list").unwrap();
+        let args = json!({"titleExact":" Save ", "className":"Dialog", "processId":42});
+        assert!(schema_validation::validate_mcp_tool_arguments(&tool, &args).is_none());
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        for args in [
+            json!({"titleExact":"Save", "titleContains":"Save"}), json!({"titleExact":""}),
+            json!({"titleExact":"  "}), json!({"titleExact":true}), json!({"titleExact":null}),
+        ] {
+            let params = json!({"name":"window.list", "arguments":args});
+            let response = server.handle(json!(1), "tools/call", &params);
+            let failure = &response["result"]["structuredContent"];
+            assert_eq!(failure["error"]["code"], "validation_failed", "{args}");
+            assert_eq!(failure["evidence"]["inputPath"], "$.titleExact");
+            assert_eq!(failure["evidence"]["windowEnumerationAttempted"], false);
+        }
+    }
+
+    #[test]
     fn window_list_accepts_class_names_and_rejects_invalid_values_before_enumeration() {
         let tool = wcm_core::tool_by_name("window.list").unwrap();
         for args in [
@@ -2375,7 +2395,10 @@ mod tests {
             {"tool":"observe.stop", "sessionFromStep":1}
         ]});
         assert_eq!(preview(&args)["error"]["code"], "validation_failed");
-        for filter in [json!({"processId":42}), json!({"titleContains":"Report"}), json!({"className":"#32770"})] {
+        for filter in [
+            json!({"processId":42}), json!({"titleContains":"Report"}),
+            json!({"titleExact":"Report"}), json!({"className":"#32770"}),
+        ] {
             args["steps"][0]["arguments"] = filter;
             let plan = preview(&args);
             assert_eq!(plan["ok"], true, "{plan}");
@@ -2897,6 +2920,9 @@ mod tests {
         let mut args = json!({"dryRun":true, "evidenceLevel":"standard", "verify":{"expected":{}}});
         let empty = stdio_point_preview(&server, args.clone());
         assert_eq!(empty["data"]["plannedTools"], json!(["target.resolve", "target.preview"]));
+        args["verify"]["expected"] = json!({"condition":"window_absent", "query":{"titleExact":"Report"}});
+        let exact = stdio_point_preview(&server, args.clone());
+        assert_eq!(exact["data"]["plannedTools"], json!(["target.resolve", "target.preview", "observe.waitFor"]));
         args["verify"]["expected"] = json!({
             "condition":"window_present", "query":{"processId":42, "titleContains":"test"}
         });
@@ -2911,6 +2937,8 @@ mod tests {
             (json!({"condition":"window_present", "query":{}}), "$.verify.expected.query"),
             (json!({"condition":"window_absent", "query":{"processId":0}}), "$.verify.expected.query.processId"),
             (json!({"condition":"window_present", "query":{"titleContains":"  "}}), "$.verify.expected.query.titleContains"),
+            (json!({"condition":"window_present", "query":{"titleExact":"  "}}), "$.verify.expected.query.titleExact"),
+            (json!({"condition":"window_absent", "query":{"titleExact":"A", "titleContains":"A"}}), "$.verify.expected.query.titleExact"),
         ] {
             let result = stdio_point_preview(&server, json!({"verify":{"expected":expected}}));
             assert_eq!(result["error"]["code"], "validation_failed", "{expected}");
