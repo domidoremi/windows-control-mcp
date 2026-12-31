@@ -372,6 +372,52 @@ mod tests {
     }
 
     #[test]
+    fn capabilities_summary_lists_optional_gates_only_on_request_and_matches_tools_list() {
+        for (profile, explicit, workflow, audit) in [
+            ("manual", false, false, false),
+            ("dev-auto", false, true, false),
+            ("manual", true, true, true),
+        ] {
+            let mut env = RuntimeEnv::new();
+            env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), profile.into());
+            if explicit {
+                env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+                env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".into(), "1".into());
+            }
+            let runtime = Runtime::new(env);
+            let server = Server::new(&runtime);
+            let list = |args: Value| {
+                let params = json!({"name":"capabilities.list", "arguments":args});
+                let response = server.handle(json!(1), "tools/call", &params);
+                let reply = &response["result"];
+                assert_eq!(reply["isError"], false);
+                let text: Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+                assert_eq!(text, reply["structuredContent"]);
+                text
+            };
+            assert!(list(json!({}))["summary"].get("optionalTools").is_none());
+            let summary = list(json!({"includeHidden":true}));
+            assert!(summary.get("data").is_none());
+            let optional = &summary["summary"]["optionalTools"];
+            assert_eq!(optional["workflow.run"], json!({
+                "enabled":workflow, "enableEnv":"WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW"
+            }));
+            assert_eq!(optional["audit.query"]["enabled"], audit);
+            assert_eq!(optional["isolation.session"]["enabled"], false);
+            assert!(optional.get("health").is_none());
+            let standard = list(json!({"includeHidden":true, "evidenceLevel":"standard"}));
+            assert_eq!(&standard["data"]["optionalTools"], optional);
+            assert!(standard["data"]["capabilities"].is_array());
+            let published = server.handle(json!(2), "tools/list", &json!({}));
+            let tools = published["result"]["tools"].as_array().unwrap();
+            for (name, gate) in optional.as_object().unwrap() {
+                assert_eq!(gate["enabled"], tools.iter().any(|tool| tool["name"] == name.as_str()), "{name}");
+                assert!(gate["enableEnv"].as_str().unwrap().starts_with("WINDOWS_CONTROL_MCP_ENABLE_"));
+            }
+        }
+    }
+
+    #[test]
     fn tool_calls_use_the_current_runtime_visibility_before_schema_validation() {
         let mut profile = RuntimeEnv::new();
         profile.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());

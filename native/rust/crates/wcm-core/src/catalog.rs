@@ -469,7 +469,10 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             enable_env: None,
             input_schema: object_schema(
                 json!({
-                    "includeHidden": { "type": "boolean", "default": false }
+                    "includeHidden": {
+                        "type": "boolean", "default": false,
+                        "description": "Return summary.optionalTools keyed by tool name, with current visibility (enabled) and the switch name (enableEnv). Does not enable any tools."
+                    }
                 }),
                 &[],
             ),
@@ -1609,6 +1612,16 @@ pub fn list_profile_gate_manifests() -> Vec<JsonObject> {
         .iter()
         .map(|profile| profile_gate_manifest(profile))
         .collect()
+}
+
+// Keep tool-level gates addressable in summaries, which only count arrays of objects.
+pub(crate) fn optional_tool_states(env: &RuntimeEnv) -> JsonObject {
+    TOOL_CATALOG.iter().filter(|tool| !tool.default_visible).map(|tool| {
+        (tool.name.to_owned(), json!({
+            "enabled": is_tool_enabled(tool, env),
+            "enableEnv": tool.enable_env,
+        }))
+    }).collect()
 }
 
 pub fn list_capability_states(env: &RuntimeEnv) -> Vec<JsonObject> {

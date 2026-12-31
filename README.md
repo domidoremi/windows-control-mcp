@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.48.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.49.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -362,7 +362,7 @@ For text, pass `{"includeText":true,"maxChars":2000,"evidenceLevel":"standard"}`
 - observe.events reports missedEvents relative to the requested cursor (default 0), while droppedEvents counts all events evicted from the session buffer. If missedEvents is positive, refresh the snapshot before relying on incremental changes. Resume with nextCursor.
 - If a native drain fails, retry observe.events with the original cursor, cachedOnly=true and refresh=false. This reads retained events without draining pending signals. Use standard evidence for raw events and advance only after reading the page.
 - To inspect stored windows without taking pending UIA signals, call observe.snapshot with cachedOnly=true and evidenceLevel=standard. Omit refresh and includeFrameDiff or set both to false. Check stalenessMs and windowSummaryComplete before using knownWindows. By default, refresh=false alone still drains native signals.
-- WINDOWS_CONTROL_MCP_PROFILE defaults to manual; capabilities.list with includeHidden=true shows additional gates.
+- `WINDOWS_CONTROL_MCP_PROFILE` defaults to `manual`. Call `capabilities.list` with `{"includeHidden":true}` and look up entries such as `summary.optionalTools["workflow.run"]` for current visibility (`enabled`) and the switch name (`enableEnv`). The call does not enable tools.
 - Set WINDOWS_CONTROL_MCP_DOM_CDP_URL for browser DOM targets. System input requires explicit authorization for the intrusive route and is never replayed after failure.
 - Treat a DOM targetId as an opaque, runtime-local locator. The page endpoint, page ID, selector, text and role are separate fields, including colons in CSS or labels. DOM script actions look up the current match, not a fixed node. Resolve again after a restart or navigation.
 - At resolution, dom.find and DOM target.resolve require all non-empty page filters to match. pageId is exact; pageUrl and pageTitle are case-sensitive substrings. A direct page WebSocket checks only the attached page and never switches tabs. A mismatch returns dom_page_not_found. If Target.getTargetInfo cannot confirm the page, dom_page_info_unavailable indicates that a loopback HTTP endpoint with /json/list may be needed. Neither failure runs the element query. Without filters, the direct connection's placeholder ID (direct) is not a CDP page ID for filtering.

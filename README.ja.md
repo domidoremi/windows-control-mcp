@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.48.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.49.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -362,7 +362,7 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 - observe.events の missedEvents は指定カーソル（既定値 0）以降に失われたイベント数、droppedEvents はセッションのバッファから削除された累計数です。missedEvents が正の場合は差分に依存する前にスナップショットを更新し、nextCursor で読み取りを再開します。
 - ネイティブイベントの取得に失敗した場合は、元のカーソルで cachedOnly=true、refresh=false を指定して observe.events を再実行します。保留中の信号を取り出さずに保存済みのイベントを読み取れます。生のイベントには standard を使用し、ページを読んでからカーソルを進めます。
 - 保留中の UIA 信号を取り出さずに保存済みのウィンドウを確認するには、observe.snapshot に cachedOnly=true と evidenceLevel=standard を指定します。refresh と includeFrameDiff は省略するか、両方を false にします。knownWindows を使う前に stalenessMs と windowSummaryComplete を確認してください。既定では refresh=false だけでは信号の取り出しを防げません。
-- WINDOWS_CONTROL_MCP_PROFILE の既定値は manual です。capabilities.list に includeHidden=true を指定すると追加の有効化条件を確認できます。
+- `WINDOWS_CONTROL_MCP_PROFILE` の既定値は `manual` です。`capabilities.list` に `{"includeHidden":true}` を渡すと、`summary.optionalTools["workflow.run"]` などの項目で現在の表示状態（`enabled`）と環境変数名（`enableEnv`）を確認できます。この呼び出しでツールが有効になることはありません。
 - ブラウザー DOM には WINDOWS_CONTROL_MCP_DOM_CDP_URL を指定します。システム入力には intrusive 経路への明示的な承認が必要で、失敗時に再送しません。
 - dom.find と DOM の target.resolve は解決時に空でないページ条件をすべて確認します。pageId は完全一致、pageUrl と pageTitle は大文字と小文字を区別する部分一致です。ページの WebSocket に直接接続した場合、接続先だけを確認し、タブを切り替えません。不一致なら dom_page_not_found、Target.getTargetInfo で確認できなければ dom_page_info_unavailable を返し、どちらも要素を検索しません。後者の場合は /json/list をサポートするループバック HTTP 接続を使用できます。条件なしの直接接続で返る direct は仮の値で、絞り込み用のページ ID ではありません。
 - target.resolve と automation.step.resolve は、有効な observe.start セッションの sessionId を任意で受け取れます。セッションには明示的な windowHandleHash ヒントが必要です。DOM 以外の解決ではそのヒントを使用し、指定されたハッシュが異なる場合はルーティングまたは保存前に拒否します。イベントは消費せず、セッション TTL も延長しません。DOM 対象は sessionId を拒否します。セッションがない、または期限切れの場合は target_not_found、ウィンドウヒントがない場合は validation_failed を返します。
