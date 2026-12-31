@@ -725,6 +725,7 @@ fn quiet_session_before_fixture() -> (SessionSnapshot, u32) {
 fn native_target_read_observes_state_and_opt_in_value_without_mutating_the_control() {
     let (before, _) = quiet_session_before_fixture();
     let mut fixture = Fixture::start();
+    fixture.state.selected.store(0, Ordering::Release);
     let hash = hash_handle_from_hwnd(fixture.hwnd);
     let runtime = Runtime::new(RuntimeEnv::new());
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -740,7 +741,7 @@ fn native_target_read_observes_state_and_opt_in_value_without_mutating_the_contr
         assert_eq!(state["ok"], true, "{state:?}");
         assert_eq!(fixture.state.value_reads.load(Ordering::Acquire), reads);
         for (key, expected) in [("isEnabled",json!(true)),("isOffscreen",json!(false)),
-            ("isReadOnly",json!(false)),("isSelected",Value::Null),("toggleState",json!("off")),
+            ("isReadOnly",json!(false)),("isSelected",json!(false)),("toggleState",json!("off")),
             ("valueObservation",json!("not_requested")),("valueReadAttempted",json!(false))] {
             assert_eq!(state["data"][key], expected, "{state:?}");
         }
@@ -769,6 +770,7 @@ fn native_target_read_observes_state_and_opt_in_value_without_mutating_the_contr
         assert_eq!(empty["data"]["values"], json!([{"text":""}]));
         assert_eq!(fixture.state.value_writes.load(Ordering::Acquire), 0);
         assert_eq!(fixture.state.toggle_calls.load(Ordering::Acquire), 0);
+        assert_eq!(fixture.state.selection_actions.load(Ordering::Acquire), 0);
         let session = SessionSnapshot::capture().observation_since(before);
         assert_eq!(session.foreground_preserved, Some(true));
         assert_eq!(session.cursor_preserved, Some(true));
