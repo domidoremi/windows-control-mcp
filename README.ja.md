@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.44.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.44.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -154,6 +154,8 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 ## ワークフロー内で観測セッションを使う
 
 `workflow.run` は実行前に、パッチ適用後の `target.resolve`、`automation.step.resolve`、`observe.waitFor` の画像クエリを検査します。空でない `templateBase64`（指定時に優先）または `templatePath` が必要です。`region` の `left`、`top`、`width`、`height` は符号なし 32 ビット整数で、幅と高さは正の値にします。プレビューではファイルの読み取り、PNG の内容、キャプチャ領域にテンプレートが収まるかは検査しません。
+
+ワークフローは最初のステップの前に OCR クエリと `frame_changed` も検査します。`ocr` と `text` には空白だけではない `query.text` を指定します。`text` を省略した場合は `query.name` を使用できます。`matchMode` は `contains` または `exact`、`caseSensitive` は真偽値です。`language` を指定する場合、空文字や空白だけの値は使えません。画像・文字・画面変化の待機には、セッション ID ではなくトップレベルまたは `query` 内の `windowHandleHash` が必要です。プレビューは画面のキャプチャや OCR 言語のインストール状況の確認を行いません。
 
 `workflow.run`（既定では無効）を有効にし、`sessionFromStep` に先行する `observe.start` のステップ番号（0 始まり）を指定します。次の例ではウィンドウを更新せずに新しいセッションのキャッシュを読み取り、セッションを解放します。再試行にはワークフローの `idempotencyKey` を使い、参照先の開始ステップでは `requestKey`、参照するステップでは `arguments.sessionId` を省略します。
 

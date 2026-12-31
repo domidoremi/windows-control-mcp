@@ -1,6 +1,10 @@
 //! Windows 11 native WinRT OCR (`Windows.Media.Ocr`) provider for background visual text
 //! localization directly over in-memory WGC/PrintWindow RGBA frames.
 
+use serde_json::{Value, json};
+
+use crate::providers::ProviderError;
+use crate::providers::screenshot::CaptureOptions;
 use crate::types::JsonObject;
 
 /// Bounding rectangle in local frame pixels (or physical screen pixels after offset).
@@ -213,6 +217,146 @@ pub(crate) fn parse_occurrence(value: &serde_json::Value) -> Result<usize, &'sta
         .ok_or("OCR query.occurrence must be a non-negative integer representable as usize.")
 }
 
+fn ocr_validation_error(input_path: &str, degraded_reason: &str, message: &str) -> ProviderError {
+    let mut payload = JsonObject::new();
+    payload.insert("ok".to_string(), json!(false));
+    payload.insert("code".to_string(), json!("validation_failed"));
+    payload.insert("route".to_string(), json!("winrt-ocr"));
+    payload.insert("inputPath".to_string(), json!(input_path));
+    payload.insert("degradedReason".to_string(), json!(degraded_reason));
+    payload.insert("message".to_string(), json!(message));
+    crate::providers::screenshot::mark_capture_not_attempted(&mut payload);
+    payload.insert("minimizedWakeAttempted".to_string(), json!(false));
+    payload.insert("minimizedWakeApplied".to_string(), json!(false));
+    payload.insert("wokeFromMinimized".to_string(), json!(false));
+    ProviderError::new("validation_failed", message, payload)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+struct OcrQuery<'a> {
+    text: &'a str,
+    capture_options: CaptureOptions,
+    language: Option<&'a str>,
+    mode: OcrMatchMode,
+    case_sensitive: bool,
+    occurrence: usize,
+}
+
+// The caller resolves the window separately: a workflow may bind it at execution time.
+fn parse_ocr_query(query: &JsonObject) -> Result<OcrQuery<'_>, ProviderError> {
+    if let Some(val) = query.get("text")
+        && !val.is_string()
+    {
+        return Err(ocr_validation_error(
+            "$.query.text",
+            "ocr_query_text_invalid",
+            "OCR query.text must be a non-empty string when provided.",
+        ));
+    }
+    if let Some(val) = query.get("name")
+        && !val.is_string()
+    {
+        return Err(ocr_validation_error(
+            "$.query.name",
+            "ocr_query_text_invalid",
+            "OCR query.name must be a string when provided.",
+        ));
+    }
+    let text_from_text = query
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if query.contains_key("text") && text_from_text.is_none() {
+        return Err(ocr_validation_error(
+            "$.query.text",
+            "ocr_query_text_invalid",
+            "OCR query.text must not be empty.",
+        ));
+    }
+    let text = match text_from_text.or_else(|| {
+        query
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }) {
+        Some(text) => text,
+        None => {
+            let path = if query.contains_key("name") {
+                "$.query.name"
+            } else {
+                "$.query.text"
+            };
+            return Err(ocr_validation_error(
+                path,
+                "ocr_query_text_invalid",
+                "OCR target.resolve requires query.windowHandleHash and query.text.",
+            ));
+        }
+    };
+
+    let capture_options = CaptureOptions::for_visual_query(query)?;
+    let language = match query.get("language") {
+        None => None,
+        Some(Value::String(raw)) if !raw.trim().is_empty() => Some(raw.trim()),
+        Some(_) => {
+            return Err(ocr_validation_error(
+                "$.query.language",
+                "ocr_query_language_invalid",
+                "OCR query.language must be a non-empty string when provided.",
+            ));
+        }
+    };
+    let mode = match query.get("matchMode") {
+        None => OcrMatchMode::Contains,
+        Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
+            "contains" => OcrMatchMode::Contains,
+            "exact" => OcrMatchMode::Exact,
+            _ => {
+                return Err(ocr_validation_error(
+                    "$.query.matchMode",
+                    "ocr_query_match_mode_invalid",
+                    "OCR query.matchMode must be 'contains' or 'exact'.",
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(ocr_validation_error(
+                "$.query.matchMode",
+                "ocr_query_match_mode_invalid",
+                "OCR query.matchMode must be 'contains' or 'exact'.",
+            ));
+        }
+    };
+    let case_sensitive = match query.get("caseSensitive") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(ocr_validation_error(
+                "$.query.caseSensitive",
+                "ocr_query_case_sensitive_invalid",
+                "OCR query.caseSensitive must be a boolean.",
+            ));
+        }
+    };
+    let occurrence = match query.get("occurrence") {
+        None => 0usize,
+        Some(value) => parse_occurrence(value).map_err(|message| {
+            ocr_validation_error(
+                "$.query.occurrence",
+                "ocr_query_occurrence_invalid",
+                message,
+            )
+        })?,
+    };
+    Ok(OcrQuery { text, capture_options, language, mode, case_sensitive, occurrence })
+}
+
+pub(crate) fn check_ocr_query(query: &JsonObject) -> Result<(), ProviderError> {
+    parse_ocr_query(query).map(|_| ())
+}
+
 #[cfg(windows)]
 mod imp {
     use std::sync::OnceLock;
@@ -227,7 +371,7 @@ mod imp {
 
     use super::{
         OcrFrameResult, OcrLineBox, OcrMatchMode, OcrRect, OcrWordBox, find_ocr_matches,
-        rgba_to_bgra,
+        OcrQuery, ocr_validation_error, parse_ocr_query, rgba_to_bgra,
     };
     use crate::providers::ProviderError;
     use crate::providers::screenshot::{CaptureOptions, CaptureRegion, VisualCapture};
@@ -563,21 +707,6 @@ mod imp {
         result
     }
 
-    fn ocr_validation_error(input_path: &str, degraded_reason: &str, message: &str) -> ProviderError {
-        let mut payload = JsonObject::new();
-        payload.insert("ok".to_string(), json!(false));
-        payload.insert("code".to_string(), json!("validation_failed"));
-        payload.insert("route".to_string(), json!("winrt-ocr"));
-        payload.insert("inputPath".to_string(), json!(input_path));
-        payload.insert("degradedReason".to_string(), json!(degraded_reason));
-        payload.insert("message".to_string(), json!(message));
-        crate::providers::screenshot::mark_capture_not_attempted(&mut payload);
-        payload.insert("minimizedWakeAttempted".to_string(), json!(false));
-        payload.insert("minimizedWakeApplied".to_string(), json!(false));
-        payload.insert("wokeFromMinimized".to_string(), json!(false));
-        ProviderError::new("validation_failed", message, payload)
-    }
-
     struct WindowRecognition {
         ocr: OcrFrameResult,
         region: Option<CaptureRegion>,
@@ -710,112 +839,8 @@ mod imp {
                 ));
             }
         };
-        if let Some(val) = query.get("text")
-            && !val.is_string()
-        {
-            return Err(ocr_validation_error(
-                "$.query.text",
-                "ocr_query_text_invalid",
-                "OCR query.text must be a non-empty string when provided.",
-            ));
-        }
-        if let Some(val) = query.get("name")
-            && !val.is_string()
-        {
-            return Err(ocr_validation_error(
-                "$.query.name",
-                "ocr_query_text_invalid",
-                "OCR query.name must be a string when provided.",
-            ));
-        }
-        let text_from_text = query
-            .get("text")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if query.contains_key("text") && text_from_text.is_none() {
-            return Err(ocr_validation_error(
-                "$.query.text",
-                "ocr_query_text_invalid",
-                "OCR query.text must not be empty.",
-            ));
-        }
-        let text = match text_from_text.or_else(|| {
-            query
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        }) {
-            Some(text) => text,
-            None => {
-                let path = if query.contains_key("name") {
-                    "$.query.name"
-                } else {
-                    "$.query.text"
-                };
-                return Err(ocr_validation_error(
-                    path,
-                    "ocr_query_text_invalid",
-                    "OCR target.resolve requires query.windowHandleHash and query.text.",
-                ));
-            }
-        };
-
-        let capture_options = CaptureOptions::for_visual_query(query)?;
-        let language = match query.get("language") {
-            None => None,
-            Some(Value::String(raw)) if !raw.trim().is_empty() => Some(raw.trim()),
-            Some(_) => {
-                return Err(ocr_validation_error(
-                    "$.query.language",
-                    "ocr_query_language_invalid",
-                    "OCR query.language must be a non-empty string when provided.",
-                ));
-            }
-        };
-        let mode = match query.get("matchMode") {
-            None => OcrMatchMode::Contains,
-            Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
-                "contains" => OcrMatchMode::Contains,
-                "exact" => OcrMatchMode::Exact,
-                _ => {
-                    return Err(ocr_validation_error(
-                        "$.query.matchMode",
-                        "ocr_query_match_mode_invalid",
-                        "OCR query.matchMode must be 'contains' or 'exact'.",
-                    ));
-                }
-            },
-            Some(_) => {
-                return Err(ocr_validation_error(
-                    "$.query.matchMode",
-                    "ocr_query_match_mode_invalid",
-                    "OCR query.matchMode must be 'contains' or 'exact'.",
-                ));
-            }
-        };
-        let case_sensitive = match query.get("caseSensitive") {
-            None => false,
-            Some(Value::Bool(flag)) => *flag,
-            Some(_) => {
-                return Err(ocr_validation_error(
-                    "$.query.caseSensitive",
-                    "ocr_query_case_sensitive_invalid",
-                    "OCR query.caseSensitive must be a boolean.",
-                ));
-            }
-        };
-        let occurrence = match query.get("occurrence") {
-            None => 0usize,
-            Some(value) => super::parse_occurrence(value).map_err(|message| {
-                ocr_validation_error(
-                    "$.query.occurrence",
-                    "ocr_query_occurrence_invalid",
-                    message,
-                )
-            })?,
-        };
+        let OcrQuery { text, capture_options, language, mode, case_sensitive, occurrence } =
+            parse_ocr_query(query)?;
 
         let recognition = recognize_window(
             target, window_hash, capture_options, language, query.get("region"), "$.query.region",

@@ -2429,6 +2429,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stdio_workflow_visual_preflight_checks_patched_ocr_waits_and_nested_resolution() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let wait = |text: &str| json!({
+            "condition":"text_absent", "windowHandleHash":"fixture", "query":{"text":text}
+        });
+        let nested = |mode: &str| json!({
+            "resolve":{"kind":"ocr", "windowHandleHash":"fixture", "query":{"text":"Save", "matchMode":mode}},
+            "action":{"type":"preview"}
+        });
+        for (tool, valid, invalid, field) in [
+            ("observe.waitFor", wait("Save"), wait(" \t "), "query.text"),
+            ("automation.step", nested("exact"), nested("invalid"), "resolve.query.matchMode"),
+        ] {
+            let call = |args: &Value, patch: &Value, dry_run: bool| {
+                let request = json!({
+                    "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                    "params":{"name":"workflow.run", "arguments":{
+                        "evidenceLevel":"standard", "dryRun":dry_run,
+                        "steps":[{"tool":"health"}, {"tool":tool, "arguments":args}],
+                        "recoveryPatches":[{"stepIndex":1, "arguments":patch}]
+                    }}
+                });
+                let mut output = Vec::new();
+                server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+                let mut response: Value = serde_json::from_slice(&output).unwrap();
+                let result = response["result"]["structuredContent"].take();
+                let ev = &result["evidence"];
+                assert_eq!(ev["stepsRun"], 0, "{result}");
+                assert_eq!(ev["dispatched"], false);
+                assert!(ev.get("stepReceipts").is_none());
+                result
+            };
+            for dry_run in [true, false] {
+                let failure = call(&valid, &invalid, dry_run);
+                assert_eq!(failure["error"]["code"], "validation_failed", "{failure}");
+                let ev = &failure["evidence"];
+                assert_eq!(ev["failedStepIndex"], 1);
+                assert_eq!(ev["failedStep"], tool);
+                assert_eq!(ev["inputPath"], format!("$.steps[1].arguments.{field}"));
+            }
+            let repaired = call(&invalid, &valid, true);
+            assert_eq!(repaired["ok"], true, "{repaired}");
+            assert_eq!(repaired["data"]["appliedRecoveryPatchCount"], 1);
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
     #[cfg(windows)]
     #[test]
     fn stdio_workflow_failure_preserves_step_receipts_in_standard_and_summary() {

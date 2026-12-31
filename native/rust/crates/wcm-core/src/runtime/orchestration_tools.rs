@@ -1238,11 +1238,11 @@ impl Runtime {
                         ev, false,
                     );
                 }
-                if let Err((field, message)) = check_workflow_image(step) {
+                if let Err((field, message)) = check_workflow_visual(step) {
                     return failure(
                         tool, started_at, "validation_failed",
                         format!("Workflow step {index}: {message} No steps ran."),
-                        "Correct the image query at inputPath and preview the workflow again.",
+                        "Correct the visual query at inputPath and preview the workflow again.",
                         step_evidence(&format!("{path}.{field}")), false,
                     );
                 }
@@ -1572,39 +1572,52 @@ fn check_workflow_resolution(
     }
 }
 
-fn check_workflow_image(step: &WorkflowStep) -> Result<(), (String, String)> {
+fn check_workflow_visual(step: &WorkflowStep) -> Result<(), (String, String)> {
     let args = &step.arguments;
-    let (args, prefix) = match step.tool.as_str() {
-        "target.resolve" if args["kind"] == "image" => (args, ""),
+    let (args, prefix, kind) = match step.tool.as_str() {
+        "target.resolve" => (args, "", args["kind"].as_str()),
         "automation.step" => {
             let Some(resolve) = args.get("resolve").and_then(Value::as_object) else { return Ok(()) };
-            if resolve.get("kind").and_then(Value::as_str) != Some("image") { return Ok(()) }
-            (resolve, "resolve.")
+            (resolve, "resolve.", resolve.get("kind").and_then(Value::as_str))
         }
-        "observe.waitFor" if matches!(args["condition"].as_str(), Some("image_present" | "image_absent")) => {
+        "observe.waitFor" => {
+            let kind = match args["condition"].as_str() {
+                Some("image_present" | "image_absent") => "image",
+                Some("text_present" | "text_absent") => "ocr",
+                Some("frame_changed") => "frame_changed",
+                _ => return Ok(()),
+            };
             if args.contains_key("sessionId") {
-                return Err(("sessionId".into(), "Image waits require a window hash, not a UIA session.".into()));
+                return Err(("sessionId".into(), "Visual waits require a window hash, not a UIA session.".into()));
             }
             if args.get("query").is_some_and(|query| query.get("processId").is_some()) {
                 return Err(("query.processId".into(), "Only window waits support query.processId.".into()));
             }
-            (args, "")
+            (args, "", Some(kind))
         }
         _ => return Ok(()),
     };
-    let window = crate::plan::resolve_window_hash("image", args)
+    let Some(kind @ ("ocr" | "text" | "image" | "frame_changed")) = kind else { return Ok(()) };
+    let window = crate::plan::resolve_window_hash(kind, args)
         .map_err(|err| (format!("{prefix}{}", err.field), err.message.to_owned()))?;
     if let Some(session) = args.get("sessionId") {
         if !session.as_str().is_some_and(|id| !id.trim().is_empty()) {
             return Err((format!("{prefix}sessionId"), "The session ID must be a non-empty string.".into()));
         }
     } else if window.is_none() && step.session_from_step.is_none() {
-        return Err((format!("{prefix}windowHandleHash"), "Supply a windowHandleHash for image matching.".into()));
+        return Err((format!("{prefix}windowHandleHash"), "Supply a windowHandleHash for this visual query.".into()));
     }
     let empty = JsonObject::new();
     let query = args.get("query").and_then(Value::as_object).unwrap_or(&empty);
-    crate::providers::vision::check_image_query(query).map_err(|err| {
-        let path = err.payload["inputPath"].as_str().unwrap_or("$.query");
+    let result = match kind {
+        "frame_changed" => return super::core_tools::frame_wait_region(query).map(|_| ()).map_err(|path| {
+            (path.trim_start_matches("$.").to_owned(), "Use a frame region whose right and bottom edges fit in u32.".into())
+        }),
+        "image" => crate::providers::vision::check_image_query(query),
+        _ => crate::providers::ocr::check_ocr_query(query),
+    };
+    result.map_err(|err| {
+        let path = err.payload.get("inputPath").and_then(Value::as_str).unwrap_or("$.query");
         (format!("{prefix}{}", path.trim_start_matches("$.")), err.message)
     })
 }
@@ -2587,13 +2600,32 @@ mod tests {
     }
 
     #[test]
-    fn workflow_image_preflight_blocks_invalid_queries_before_session_creation() {
-        let dir = TestWorkflowRuntimeDirectory::new("workflow-image-preflight");
+    fn workflow_visual_preflight_blocks_invalid_queries_before_session_creation() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-visual-preflight");
         let mut env = crate::RuntimeEnv::new();
         env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
         env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
         let runtime = Runtime::new(env);
         for (tool, args, field) in [
+            ("target.resolve", json!({"kind":"ocr","query":{"text":"Save"}}), "windowHandleHash"),
+            ("target.resolve", json!({"kind":"text","sessionId":"s"}), "query.text"),
+            ("target.resolve", json!({"kind":"ocr","sessionId":"s","query":{"name":" "}}), "query.name"),
+            ("target.resolve", json!({"kind":"ocr","sessionId":"s","query":{"text":"Save","name":3}}), "query.name"),
+            ("automation.step", json!({"resolve":{"kind":"text","sessionId":"s",
+                "query":{"text":"Save","matchMode":"first"}}}), "resolve.query.matchMode"),
+            ("automation.step", json!({"resolve":{"kind":"ocr","windowHandleHash":"w",
+                "query":{"name":"Save","caseSensitive":"false"}}}), "resolve.query.caseSensitive"),
+            ("observe.waitFor", json!({"condition":"text_present","windowHandleHash":"w",
+                "query":{"text":" ","name":"Save"}}), "query.text"),
+            ("observe.waitFor", json!({"condition":"text_absent","windowHandleHash":"w",
+                "query":{"text":"Save","language":" "}}), "query.language"),
+            ("observe.waitFor", json!({"condition":"text_absent","sessionId":"s"}), "sessionId"),
+            ("observe.waitFor", json!({"condition":"text_present","query":{"processId":1}}), "query.processId"),
+            ("observe.waitFor", json!({"condition":"frame_changed"}), "windowHandleHash"),
+            ("observe.waitFor", json!({"condition":"frame_changed","windowHandleHash":"w",
+                "query":{"windowHandleHash":"other"}}), "windowHandleHash"),
+            ("observe.waitFor", json!({"condition":"frame_changed","windowHandleHash":"w",
+                "query":{"region":{"left":u32::MAX,"top":0,"width":1,"height":1}}}), "query.region"),
             ("target.resolve", json!({"kind":"image","windowHandleHash":"w"}), "query"),
             ("target.resolve", json!({"kind":"image","query":{"templatePath":"fake.png"}}), "windowHandleHash"),
             ("target.resolve", json!({"kind":"image","query":{"windowHandleHash":"w",
@@ -2608,7 +2640,7 @@ mod tests {
             ("automation.step", json!({"resolve":{"kind":"image","windowHandleHash":"w",
                 "query":{"templatePath":3}}}), "resolve.query.templatePath"),
         ] {
-            let result = runtime.run_tool("workflow.run", &json!({"idempotencyKey":"image-test", "steps":[
+            let result = runtime.run_tool("workflow.run", &json!({"idempotencyKey":"visual-test", "steps":[
                 {"tool":"observe.start", "arguments":{"includeWindowSummary":false}},
                 {"tool":tool, "arguments":args},
             ]}));
@@ -2626,12 +2658,19 @@ mod tests {
     }
 
     #[test]
-    fn workflow_image_preview_accepts_scoped_queries_without_loading_templates() {
+    fn workflow_visual_preview_accepts_scoped_queries_without_capture_or_loading_templates() {
         let mut env = crate::RuntimeEnv::new();
         env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
         let runtime = Runtime::new(env);
         let result = runtime.run_tool("workflow.run", &json!({"dryRun":true,"steps":[
             {"tool":"observe.start","arguments":{"windowHandleHash":"w"}},
+            {"tool":"target.resolve","sessionFromStep":0,"arguments":{"kind":"text","query":{
+                "name":"Save","matchMode":" ExAct ","language":" en-US ","caseSensitive":true,"occurrence":1.0}}},
+            {"tool":"automation.step","arguments":{"resolve":{"kind":"ocr","sessionId":"synthetic",
+                "query":{"text":"Save"}}}},
+            {"tool":"observe.waitFor","arguments":{"condition":"text_present","query":{"windowHandleHash":"w","text":"OK"}}},
+            {"tool":"observe.waitFor","arguments":{"condition":"frame_changed","windowHandleHash":"w",
+                "query":{"region":{"left":0,"top":1,"width":u32::MAX,"height":2}}}},
             {"tool":"target.resolve","sessionFromStep":0,"arguments":{"kind":"image","query":{
                 "templatePath":"missing.png","region":{"left":0,"top":0,"width":u32::MAX,"height":1}}}},
             {"tool":"automation.step","arguments":{"resolve":{"kind":"image","sessionId":"synthetic",
