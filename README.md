@@ -201,26 +201,28 @@ Replace `<windowHandleHash>` with a value from `window.list` and adjust the butt
   "steps": [
     {"tool":"observe.start","arguments":{"includeUiaEvents":true,"windowHandleHash":"<windowHandleHash>","includeWindowSummary":false}},
     {"tool":"observe.waitFor","sessionFromStep":0,"arguments":{"condition":"uia_present","query":{"name":"Save","controlType":"Button"},"timeoutMs":5000}},
-    {"tool":"observe.stop","sessionFromStep":0}
+    {"tool":"observe.stop","sessionFromStep":0,"alwaysRun":true}
   ]
 }
 ```
 
-Only `uia_present`, `uia_absent`, `uia_toggle_state`, `uia_enabled` and `uia_disabled` support this binding. Omit the window hash on the wait or match the start window. Set `eventFallbackMs` at least as high as `intervalMs`. A timeout skips the stop step; use the session ID from the failure receipt to stop it.
+Only `uia_present`, `uia_absent`, `uia_toggle_state`, `uia_enabled` and `uia_disabled` support this binding. Omit the window hash on the wait or match the start window. Set `eventFallbackMs` at least as high as `intervalMs`. If the wait fails, `alwaysRun: true` still attempts to stop the session. Check `evidence.observationStops` for the outcome.
 
 If Save is visible before it becomes available, replace the wait step’s `condition` with `uia_enabled`. Use `uia_disabled` for the reverse. Both require a window (or native session) and a control selector such as `automationId` or `nameExact`. Without a session, `observe.waitFor` polls the window. A missing control keeps the wait pending; an unreadable property fails the wait. Inspect `evidence.isEnabled` and `evidence.enabledObservation`. A match confirms the sampled state only, not a click or a successful save.
 
 ### Resolve a target in the same window
 
-To obtain the button ID, insert this step between the wait and stop above. For resolution alone, replace the wait with this step and omit `includeUiaEvents` on start.
+After a successful three-step workflow, pass `summary.targetIds["1"]` (`data.targetIds["1"]` in standard mode) to `target.preview` in the same server process. This uses the target found by the wait without another search. Waits without a target, such as `uia_absent`, have no entry.
+
+To locate the button again, insert this step between the wait and stop. For resolution alone, replace the wait with this step and omit `includeUiaEvents` on start.
 
 ```json
 {"tool":"target.resolve","sessionFromStep":0,"arguments":{"kind":"uia","query":{"name":"Save","controlType":"Button"}}}
 ```
 
-Set `windowHandleHash` or `hints.windowHandleHash` on the start. Omit the window hash on the resolution step or use the same value. DOM targets do not support this binding.
+Scope the start with `windowHandleHash`, `hints.windowHandleHash` or `windowFromStep`. Omit the window hash on the resolution step or use the same value. DOM targets do not support this binding.
 
-In the four-step example, pass `summary.targetIds["2"]` (`data.targetIds["2"]` in standard mode) from the successful result to `target.preview` in the same server process. Stopping observation does not clear the target cache. Replay returns historical IDs.
+In the four-step example, index `"1"` identifies the wait and `"2"` the new resolution. Stopping observation does not clear the target cache. Replay returns historical IDs.
 
 Preview reads the cache only (`cacheOnly: true`, `liveReadAttempted: false`). `cacheAgeMs` measures milliseconds since the current entry was stored. Replacing the entry under the same ID resets the age; reading it does not. Even 0 does not prove the UI is unchanged. A post-action preview in `automation.step` can still show pre-action coordinates. Resolve again for current control properties or use `observe.waitFor` to check state.
 

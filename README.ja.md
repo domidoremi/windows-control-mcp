@@ -201,26 +201,28 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
   "steps": [
     {"tool":"observe.start","arguments":{"includeUiaEvents":true,"windowHandleHash":"<windowHandleHash>","includeWindowSummary":false}},
     {"tool":"observe.waitFor","sessionFromStep":0,"arguments":{"condition":"uia_present","query":{"name":"Save","controlType":"Button"},"timeoutMs":5000}},
-    {"tool":"observe.stop","sessionFromStep":0}
+    {"tool":"observe.stop","sessionFromStep":0,"alwaysRun":true}
   ]
 }
 ```
 
-この参照を利用できる条件は `uia_present`、`uia_absent`、`uia_toggle_state`、`uia_enabled`、`uia_disabled` です。待機時のウィンドウハッシュは省略するか、開始時と同じ値を指定します。`eventFallbackMs` は `intervalMs` 以上に設定します。タイムアウト時は停止ステップが実行されないため、失敗時の応答に記録されたセッション ID で停止してください。
+この参照を利用できる条件は `uia_present`、`uia_absent`、`uia_toggle_state`、`uia_enabled`、`uia_disabled` です。待機時のウィンドウハッシュは省略するか、開始時と同じ値を指定します。`eventFallbackMs` は `intervalMs` 以上に設定します。待機に失敗しても `alwaysRun: true` によりセッションの停止を試みます。結果は `evidence.observationStops` で確認できます。
 
 「保存」ボタンが表示されてもまだ使えない場合は、待機ステップの `condition` を `uia_enabled` に変更します。無効になるまで待つ場合は `uia_disabled` を指定します。どちらもウィンドウまたはネイティブセッションと、`automationId` や `nameExact` などのコントロールセレクターが必要です。セッションがない場合、`observe.waitFor` は対象ウィンドウをポーリングします。コントロールが見つからない場合は待機を続け、プロパティを取得できない場合はエラーを返します。読み取り結果は `evidence.isEnabled` と `evidence.enabledObservation` に残ります。一致は取得時の状態だけを示し、クリックの実行や保存の成功は確認しません。
 
 ### 同じウィンドウ内でターゲットを特定する
 
-上の例でボタンの ID を取得するには、待機と停止の間に次のステップを挿入します。特定だけが必要な場合は、待機をこのステップで置き換え、開始時の `includeUiaEvents` を省略できます。
+上の 3 ステップが成功したら、`summary.targetIds["1"]`（標準モードでは `data.targetIds["1"]`）を同じサーバープロセスで `target.preview` に渡します。再検索せずに待機中に見つかったボタンを確認できます。`uia_absent` など、ターゲットを返さない待機には対応する項目がありません。
+
+ボタンを再検索するには、待機と停止の間に次のステップを挿入します。特定だけが必要な場合は、待機をこのステップで置き換え、開始時の `includeUiaEvents` を省略できます。
 
 ```json
 {"tool":"target.resolve","sessionFromStep":0,"arguments":{"kind":"uia","query":{"name":"Save","controlType":"Button"}}}
 ```
 
-開始時に `windowHandleHash` または `hints.windowHandleHash` を指定します。特定時のウィンドウハッシュは省略するか、同じ値を指定します。DOM ターゲットではこの参照は使えません。
+開始時に `windowHandleHash`、`hints.windowHandleHash` または `windowFromStep` を指定します。特定時のウィンドウハッシュは省略するか、同じ値を指定します。DOM ターゲットではこの参照は使えません。
 
-4 ステップの例では、成功時の `summary.targetIds["2"]`（標準モードでは `data.targetIds["2"]`）を同じサーバープロセスで `target.preview` に渡します。観測を停止してもターゲットのキャッシュは消えません。再生時の ID は過去のものです。
+4 ステップの例では、インデックス `"1"` は待機、`"2"` は再検索に対応します。観測を停止してもターゲットのキャッシュは消えません。再生時の ID は過去のものです。
 
 プレビューはキャッシュだけを読みます（`cacheOnly: true`、`liveReadAttempted: false`）。`cacheAgeMs` は現在の項目を保存してからの経過時間（ミリ秒）です。同じ ID で置き換えるとリセットされますが、読み取りではリセットされません。0 でも UI が変わっていないとは限りません。`automation.step` の操作後のプレビューには操作前の座標が表示されることがあります。現在の属性を取得するには再度特定し、状態を確認するには `observe.waitFor` を使用します。
 

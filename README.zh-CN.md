@@ -201,26 +201,28 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
   "steps": [
     {"tool":"observe.start","arguments":{"includeUiaEvents":true,"windowHandleHash":"<windowHandleHash>","includeWindowSummary":false}},
     {"tool":"observe.waitFor","sessionFromStep":0,"arguments":{"condition":"uia_present","query":{"name":"Save","controlType":"Button"},"timeoutMs":5000}},
-    {"tool":"observe.stop","sessionFromStep":0}
+    {"tool":"observe.stop","sessionFromStep":0,"alwaysRun":true}
   ]
 }
 ```
 
-仅 `uia_present`、`uia_absent`、`uia_toggle_state`、`uia_enabled` 和 `uia_disabled` 支持这种绑定。等待步骤可省略窗口哈希；如果指定，须与启动步骤一致。`eventFallbackMs` 不能小于 `intervalMs`。超时会跳过停止步骤，请用失败回执中的会话 ID 停止会话。
+仅 `uia_present`、`uia_absent`、`uia_toggle_state`、`uia_enabled` 和 `uia_disabled` 支持这种绑定。等待步骤可省略窗口哈希；如果指定，须与启动步骤一致。`eventFallbackMs` 不能小于 `intervalMs`。等待失败时，`alwaysRun: true` 仍会尝试停止会话。可在 `evidence.observationStops` 中查看结果。
 
 如果“保存”按钮已经出现但暂时不能点击，将示例中等待步骤的 `condition` 改为 `uia_enabled`。等待按钮被禁用时用 `uia_disabled`。这两个条件都需要指定窗口或原生会话，并提供 `automationId`、`nameExact` 等控件选择器。不使用会话时，`observe.waitFor` 轮询指定窗口。暂未找到控件会继续等待，属性读不到会返回错误。可在 `evidence.isEnabled` 和 `evidence.enabledObservation` 中查看读数。匹配只确认采样时的状态，不代表执行过点击或保存成功。
 
 ### 在同一窗口中定位目标
 
-要取得上例中按钮的目标 ID，在等待和停止之间插入以下步骤。只需定位时，可用它替换等待步骤，并省略启动时的 `includeUiaEvents`。
+三步工作流成功后，将 `summary.targetIds["1"]`（标准模式为 `data.targetIds["1"]`）传给同一服务进程的 `target.preview`，即可预览等待命中的按钮，无需再查找。`uia_absent` 等未返回目标的等待没有对应条目。
+
+如需重新定位按钮，在等待和停止之间插入以下步骤。只需定位时，可用它替换等待步骤，并省略启动时的 `includeUiaEvents`。
 
 ```json
 {"tool":"target.resolve","sessionFromStep":0,"arguments":{"kind":"uia","query":{"name":"Save","controlType":"Button"}}}
 ```
 
-启动步骤必须用 `windowHandleHash` 或 `hints.windowHandleHash` 指定窗口。定位时可省略窗口哈希，显式提供时须一致。DOM 目标不支持这种绑定。
+启动步骤用 `windowHandleHash`、`hints.windowHandleHash` 或 `windowFromStep` 指定窗口。定位时可省略窗口哈希，显式提供时须一致。DOM 目标不支持这种绑定。
 
-在四步示例中，从成功响应的 `summary.targetIds["2"]`（标准模式为 `data.targetIds["2"]`）取出 ID，在同一服务进程中传给 `target.preview`。停止观察不会清除目标缓存，重放返回历史 ID。
+在四步示例中，索引 `"1"` 对应等待，`"2"` 对应重新定位。停止观察不会清除目标缓存，重放返回历史 ID。
 
 预览只读缓存（`cacheOnly: true`、`liveReadAttempted: false`）。`cacheAgeMs` 是当前条目写入缓存后经过的毫秒数，读取不会重置它。同一 ID 被替换时重新计时。即使值为 0，也不能证明界面未变。动作后的 `automation.step` 预览可能仍显示动作前的坐标。要获取当前控件属性，请重新定位；要确认状态，请使用 `observe.waitFor`。
 
