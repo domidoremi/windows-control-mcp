@@ -1175,7 +1175,17 @@ impl Runtime {
                 // A bound session's hints are known after patching. Do not inspect live
                 // sessions during preflight when the caller supplies a literal sessionId.
                 let source = step.session_from_step.map(|source| &plan.steps[source]);
-                let validation = if step.tool == "target.resolve" {
+                let uia_query = match step.tool.as_str() {
+                    "target.resolve" => arguments["kind"] == "uia",
+                    "observe.waitFor" => arguments["condition"].as_str().is_some_and(super::core_tools::native_wait_condition),
+                    _ => false,
+                };
+                let validation = if uia_query
+                    && let Some(value) = arguments["query"].get("index")
+                    && let Err(message) = crate::providers::uia::parse_index(value)
+                {
+                    Err(("query.index".into(), message.into()))
+                } else if step.tool == "target.resolve" {
                     check_workflow_resolution(&step.arguments, source)
                 } else if step.tool == "screenshot.capture" {
                     // The schema already checked types. Leave target lookup to execution.
@@ -2161,6 +2171,7 @@ mod tests {
             (json!({"sessionId":"external"}), "bounds"),
             (json!({"bounds":point,"guardBounds":{"left":0,"top":0,"width":8,"height":8}}), "bounds"),
             (json!({"kind":"uia","windowHandleHash":"a","query":{"windowHandleHash":"b"}}), "windowHandleHash"),
+            (json!({"kind":"uia","query":{"name":"Save","index":0.5}}), "query.index"),
             (json!({"kind":"dom","sessionId":"external"}), "sessionId"),
         ] {
             for dry_run in [true, false] {
@@ -2849,6 +2860,8 @@ mod tests {
                 "verify.expected.expectedToggleState", "validation_failed"),
             (json!({"resolve":{"kind":"dom","sessionId":"external"}}),
                 "resolve.sessionId", "validation_failed"),
+            (json!({"resolve":{"kind":"uia","query":{"index":-1}}}),
+                "resolve.query.index", "validation_failed"),
             (json!({"resolve":{"kind":"dom"},"verify":{"screenshot":true,"region":region}}),
                 "verify.region", "validation_failed"),
             (json!({"verify":{"screenshot":true,"region":{"left":0,"top":0,"width":0,"height":3}}}),

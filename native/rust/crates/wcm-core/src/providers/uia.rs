@@ -2,6 +2,11 @@ const MAX_TRAVERSAL_NODES: usize = 2_000;
 // The root counts toward the visit budget but never toward the descendant offset.
 pub(crate) const MAX_LIST_OFFSET: usize = MAX_TRAVERSAL_NODES - 2;
 
+pub(crate) fn parse_index(value: &serde_json::Value) -> Result<usize, &'static str> {
+    crate::plan::integral_json_usize(value)
+        .ok_or("UIA query.index must be a non-negative integer representable as usize.")
+}
+
 #[derive(Default)]
 pub(crate) struct ControlFilter<'a> {
     pub control_type: Option<&'a str>,
@@ -407,32 +412,14 @@ mod imp {
             let runtime_id_hash = selector_str("runtimeIdHash", false)?;
             let index = match query.get("index") {
                 None => 0,
-                Some(value) => {
-                    let index = value.as_u64().and_then(|index| usize::try_from(index).ok())
-                        .or_else(|| {
-                            let number = value.as_f64()?;
-                            // The exclusive power-of-two bound stays exact on 32/64-bit hosts.
-                            // usize::MAX rounds up to this bound when represented as f64 on x64.
-                            (number.is_finite() && number.fract() == 0.0
-                                && (0.0..2.0_f64.powi(usize::BITS as i32)).contains(&number))
-                                .then_some(number as usize)
-                        });
-                    let Some(index) = index else {
-                        let mut error = uia_error(
-                            "validation_failed",
-                            "UIA query.index must be a non-negative integer representable as usize.",
-                            "find",
-                        );
-                        error.payload.insert("inputPath".to_string(), json!("$.query.index"));
-                        error.payload.insert("requestedIndex".to_string(), value.clone());
-                        error
-                            .payload
-                            .insert("requestedIndexType".to_string(), json!(value_type_name(value)));
-                        error.payload.insert("degradedReason".to_string(), json!("uia_query_index_invalid"));
-                        return Err(error);
-                    };
-                    index
-                }
+                Some(value) => super::parse_index(value).map_err(|message| {
+                    let mut error = uia_error("validation_failed", message, "find");
+                    error.payload.insert("inputPath".into(), json!("$.query.index"));
+                    error.payload.insert("requestedIndex".into(), value.clone());
+                    error.payload.insert("requestedIndexType".into(), json!(value_type_name(value)));
+                    error.payload.insert("degradedReason".into(), json!("uia_query_index_invalid"));
+                    error
+                })?,
             };
             Ok(Self {
                 name,

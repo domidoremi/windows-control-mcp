@@ -831,6 +831,55 @@ mod tests {
         assert!(!audit_dir.path.join("audit.jsonl").exists());
     }
 
+    #[test]
+    fn uia_index_preflight_checks_effective_selectors_before_start_or_dispatch() {
+        let audit_dir = WorkflowAuditDir::new();
+        let mut env = audit_dir.runtime_env();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        let runtime = Runtime::new(env);
+        let server = Server::new(&runtime);
+        let call = |tool: &str, args: &Value| {
+            let response = server.handle(json!(1), "tools/call", &json!({"name":tool, "arguments":args}));
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["evidence"]["stepsRun"], 0, "{result}");
+            assert_eq!(result["evidence"]["dispatched"], false);
+            result.clone()
+        };
+        let mut automation = json!({
+            "resolve":{"kind":"uia","windowHandleHash":"fixture","query":{"name":"Save"}},
+            "action":{"type":"preview"}, "dryRun":true
+        });
+        let mut wait = json!({"dryRun":true,"steps":[
+            {"tool":"observe.start","arguments":{"includeWindowSummary":false}},
+            {"tool":"observe.waitFor","arguments":{"condition":"uia_enabled","windowHandleHash":"fixture","query":{"name":"Save"}}}
+        ]});
+        for index in [Value::Null, json!("1"), json!(-1), json!(0.5), json!(2.0_f64.powi(usize::BITS as i32))] {
+            automation["resolve"]["query"]["index"] = index.clone();
+            wait["recoveryPatches"] = json!([{"stepIndex":1,"arguments":{"query":{"name":"Save","index":index}}}]);
+            for preview in [true, false] {
+                automation["dryRun"] = json!(preview);
+                wait["dryRun"] = json!(preview);
+                for (result, path) in [
+                    (call("automation.step", &automation), "$.resolve.query.index"),
+                    (call("workflow.run", &wait), "$.steps[1].arguments.query.index"),
+                ] {
+                    assert_eq!(result["error"]["code"], "validation_failed", "{result}");
+                    assert_eq!(result["evidence"]["inputPath"], path);
+                }
+            }
+        }
+        automation["dryRun"] = json!(true);
+        wait["dryRun"] = json!(true);
+        wait["steps"][1]["arguments"]["query"]["index"] = json!(-1);
+        for index in [json!(0), json!(1.0), json!(usize::MAX)] {
+            automation["resolve"]["query"]["index"] = index.clone();
+            wait["recoveryPatches"][0]["arguments"]["query"]["index"] = index;
+            assert_eq!(call("automation.step", &automation)["ok"], true);
+            assert_eq!(call("workflow.run", &wait)["ok"], true);
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
     #[cfg(windows)]
     #[test]
     fn stdio_uia_query_index_rejections_preserve_before_search_evidence() {

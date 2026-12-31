@@ -204,16 +204,7 @@ pub fn find_ocr_matches(
 }
 
 pub(crate) fn parse_occurrence(value: &serde_json::Value) -> Result<usize, &'static str> {
-    value
-        .as_u64()
-        .and_then(|v| usize::try_from(v).ok())
-        .or_else(|| {
-            let number = value.as_f64()?;
-            (number.is_finite()
-                && number.fract() == 0.0
-                && (0.0..2.0_f64.powi(usize::BITS as i32)).contains(&number))
-            .then_some(number as usize)
-        })
+    crate::plan::integral_json_usize(value)
         .ok_or("OCR query.occurrence must be a non-negative integer representable as usize.")
 }
 
