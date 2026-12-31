@@ -555,19 +555,21 @@ mod tests {
     }
 
     #[test]
-    fn window_list_accepts_class_and_process_names_and_rejects_invalid_values_before_enumeration() {
+    fn window_list_accepts_handle_class_and_process_names_and_rejects_invalid_values_before_enumeration() {
         let tool = wcm_core::tool_by_name("window.list").unwrap();
         for args in [
             json!({"className": "#32770"}),
             json!({"className": "Report Window", "processId": 42, "titleContains": "Report"}),
             json!({"processName": " Report Editor "}),
+            json!({"windowHandleHash":" ABC "}),
+            json!({"windowHandleHash":"abc", "processId":42, "className":"Editor", "includeUntitled":true}),
             json!({"className": "Report Window", "processName": "Editor", "processId": 42, "titleContains": "Report"}),
         ] {
             assert!(schema_validation::validate_mcp_tool_arguments(&tool, &args).is_none(), "{args}");
         }
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);
-        for field in ["className", "processName"] {
+        for field in ["className", "processName", "windowHandleHash"] {
             let path = format!("$.{field}");
             for value in [json!(""), json!(" \t "), json!(42), json!(false), Value::Null] {
                 let args = json!({(field): value});
@@ -2620,6 +2622,7 @@ mod tests {
         for filter in [
             json!({"processId":42}), json!({"titleContains":"Report"}),
             json!({"titleExact":"Report"}), json!({"processName":"Editor"}), json!({"className":"#32770"}),
+            json!({"windowHandleHash":"abc"}),
         ] {
             args["steps"][0]["arguments"] = filter;
             let plan = preview(&args);

@@ -8,6 +8,15 @@ pub(crate) enum TitleFilter {
     Exact(String),
 }
 
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct WindowFilters<'a> {
+    pub title: Option<TitleFilter>,
+    pub process_id: Option<u32>,
+    pub class_name: Option<&'a str>,
+    pub process_name: Option<&'a str>,
+    pub handle_hash: Option<&'a str>,
+}
+
 impl TitleFilter {
     fn contains(text: &str) -> Self {
         Self::Contains(text.to_ascii_lowercase())
@@ -242,7 +251,7 @@ mod imp {
     use crate::providers::{action_evidence, dpi, isolation};
     use crate::providers::{ProviderError, bounds_object, hash_handle};
     use crate::types::JsonObject;
-    use super::{BackgroundWakeOutcome, SessionObservation, SessionSnapshot, TitleFilter, WakeIdentityPhase};
+    use super::{BackgroundWakeOutcome, SessionObservation, SessionSnapshot, TitleFilter, WakeIdentityPhase, WindowFilters};
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) struct TargetIdentity {
@@ -761,16 +770,15 @@ mod imp {
     }
 
     pub fn window_list(limit: usize, include_untitled: bool) -> Result<JsonObject, ProviderError> {
-        window_list_filtered(limit, include_untitled, None, None, None, None)
+        window_list_filtered(limit, include_untitled, WindowFilters::default())
     }
 
     pub(crate) fn window_list_filtered(
-        limit: usize, include_untitled: bool, title_filter: Option<TitleFilter>, process_id: Option<u32>,
-        class_name: Option<&str>, process_name_filter: Option<&str>,
+        limit: usize, include_untitled: bool, filters: WindowFilters<'_>,
     ) -> Result<JsonObject, ProviderError> {
-        let page = WindowListPage::new(limit, include_untitled, title_filter, process_id, class_name)
-            .with_process_name_filter(process_name_filter);
-        window_list_selected(page, None)
+        let page = WindowListPage::new(limit, include_untitled, filters.title, filters.process_id, filters.class_name)
+            .with_process_name_filter(filters.process_name);
+        window_list_selected(page, filters.handle_hash)
     }
 
     pub fn window_list_by_hash(window_handle_hash: &str) -> Result<JsonObject, ProviderError> {
@@ -1812,8 +1820,7 @@ pub fn window_list(
 
 #[cfg(not(windows))]
 pub(crate) fn window_list_filtered(
-    limit: usize, include_untitled: bool, _title_filter: Option<TitleFilter>, _process_id: Option<u32>,
-    _class_name: Option<&str>, _process_name_filter: Option<&str>,
+    limit: usize, include_untitled: bool, _filters: WindowFilters<'_>,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     window_list(limit, include_untitled)
 }

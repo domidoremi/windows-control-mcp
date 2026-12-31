@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.37.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.38.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -73,6 +73,7 @@ Claude Desktop などの mcpServers クライアントは JSON で同じ実行�
    window.list では、部分一致に {"titleContains":"報告"}（ASCII 英字の大文字・小文字を区別しない）、完全一致に {"titleExact":"報告"}（大文字・小文字と前後の空白を区別）を使います。両方の同時指定、空文字列、空白だけの文字列は無効です。絞り込み後に limit を適用します。titleFilterComplete=false の場合、完全に読み取れなかったタイトルは不一致とみなせず、結果が空でも不在は確定できません。
    {"className":"#32770"} で Win32 ウィンドウクラス名を完全一致で絞り込みます（大文字・小文字と空白を区別）。processId やいずれかのタイトル条件と併用でき、すべての条件に一致するものだけを limit に数えます。一致の可能性があるクラス名を取得できない場合は classNameFilterComplete=false、observationCompleted=false になります。
    アプリの再起動でプロセス ID が変わる場合は {"processName":"notepad"} で検索します。ウィンドウの processName 全体（.exe なし）を指定します。ASCII 英字の大文字・小文字のみ区別せず、空白は区別します。processId、className、タイトル条件 1 つと併用できます。一致する可能性があるプロセス名を取得できない場合はそのウィンドウを除外し、processNameFilterComplete=false、observationCompleted=false になります。
+   既知のウィンドウを再確認するには、`window.list` に `{"windowHandleHash":"<windowHandleHash>","processId":42}` を渡します。ハッシュの前後の空白と ASCII 英字の大小は無視します。タイトルのない場合は `includeUntitled:true` を指定します。ハンドルは再利用されるため、所有プロセスやクラス名も照合してください。ハッシュで絞り込んだ一覧も `windowFromStep` の参照先にできます。
    いずれかの条件で絞り込み、検索が完了して一致が 1 件だけの場合は、既定の要約でも summary.windowHandleHash を返します。件数制限で 1 件だけ表示された場合は対象外です。プロセス終了後に Windows が ID を再利用することがあります。
    observe.waitFor で window_present または window_absent を待つ場合、query は titleExact、titleContains、processId、className、processName、windowHandleHash のみを受け付けます。未知の項目は validation_failed になります。ハンドル未指定時、タイトル、プロセス ID、プロセス名、クラス名のいずれかが明らかに一致しないウィンドウは候補の上限 200 件に含めません。タイトルを読み取れず、他の条件でも除外できない候補がある場合、不在は確定できません。
 2. 識別子を screenshot.capture に渡し、通常は最初に minimizedStrategy: "report_only" を使用します。使用前に ok、error、フレームの信頼性を確認します。既定の要約では、保存した PNG のフルパスを summary.path に保持します。保存後にインライン読み取りが失敗した場合は、evidence.path と pngReadError を確認します。

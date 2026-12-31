@@ -1202,12 +1202,12 @@ pub fn build_workflow_plan_checked(
     for (index, step) in steps.iter().enumerate() {
         if let Some(source) = step.window_from_step {
             let list = &steps[source];
-            if list.tool != "window.list" || !["processName", "processId", "titleContains", "titleExact", "className"]
+            if list.tool != "window.list" || !["windowHandleHash", "processName", "processId", "titleContains", "titleExact", "className"]
                 .iter().any(|key| list.arguments.contains_key(*key))
             {
                 return Err(WorkflowPlanError::new(
                     format!("$.steps[{index}].windowFromStep"),
-                    "Reference an earlier window.list filtered by processName, processId, titleContains, titleExact or className.",
+                    "Reference an earlier window.list filtered by windowHandleHash, processName, processId, titleContains, titleExact or className.",
                 ));
             }
             if step.arguments.contains_key("requestKey") {
@@ -1520,6 +1520,10 @@ mod tests {
             "recoveryPatches":[{"stepIndex":0,"arguments":{"processName":name}}]
         })).unwrap().current_plan_id;
         assert_ne!(by_name("Editor"), by_name("Viewer"));
+        let by_hash = |hash: &str| plan(json!({"steps":[unfiltered,start],
+            "recoveryPatches":[{"stepIndex":0,"arguments":{"windowHandleHash":hash}}]
+        })).unwrap().current_plan_id;
+        assert_ne!(by_hash("first"), by_hash("second"));
     }
 
     #[test]
