@@ -1151,7 +1151,7 @@ impl Runtime {
                     arguments["sessionId"] = json!("obs_pending");
                 }
                 if step.window_from_step.is_some() {
-                    // Validate includeUiaEvents without enumerating windows during preview.
+                    // Validate the scoped tool without enumerating windows during preview.
                     arguments["windowHandleHash"] = json!("window_pending");
                 }
                 if let Some(issue) = validate_against_schema(
@@ -1177,6 +1177,18 @@ impl Runtime {
                 let source = step.session_from_step.map(|source| &plan.steps[source]);
                 let validation = if step.tool == "target.resolve" {
                     check_workflow_resolution(&step.arguments, source)
+                } else if step.tool == "screenshot.capture" {
+                    // The schema already checked types. Leave target lookup to execution.
+                    let selectors = ["windowHandleHash", "targetId"];
+                    if let Some(field) = selectors.into_iter().find(|key| {
+                        arguments[*key].as_str().is_some_and(|value| value.trim().is_empty())
+                    }) {
+                        Err((field.into(), format!("{field} must not be blank.")))
+                    } else if !selectors.iter().any(|key| arguments.get(*key).is_some()) {
+                        Err(("windowHandleHash".into(), "Specify windowHandleHash, targetId or windowFromStep for the capture.".into()))
+                    } else {
+                        Ok(())
+                    }
                 } else if let Some(source) = source {
                     check_bound_observation(step, source)
                 } else if step.tool == "observe.waitFor"
@@ -1487,8 +1499,8 @@ impl Runtime {
 
 // Stop at the source on failure, before any intervening steps can have side effects.
 fn bind_observation_windows(source: usize, tool: &str, data: &Value, pending: &mut [WorkflowStep]) -> Option<bool> {
-    let mut starts = pending.iter_mut().filter(|step| step.window_from_step == Some(source)).peekable();
-    starts.peek()?;
+    let mut consumers = pending.iter_mut().filter(|step| step.window_from_step == Some(source)).peekable();
+    consumers.peek()?;
     let selected = match tool {
         // window.list reports this field only for a complete, unique match.
         "window.list" => &data["windowHandleHash"],
@@ -1500,8 +1512,8 @@ fn bind_observation_windows(source: usize, tool: &str, data: &Value, pending: &m
     let Some(hash) = selected.as_str().filter(|hash| !hash.trim().is_empty()) else {
         return Some(false);
     };
-    for start in starts {
-        start.arguments.insert("windowHandleHash".into(), json!(hash));
+    for consumer in consumers {
+        consumer.arguments.insert("windowHandleHash".into(), json!(hash));
     }
     Some(true)
 }
@@ -2175,11 +2187,11 @@ mod tests {
 
     #[test]
     fn workflow_window_binding_requires_the_unique_hash_and_updates_only_its_consumers() {
-        let start = |source| WorkflowStep {
-            tool: "observe.start".into(), arguments: JsonObject::new(),
+        let consumer = |tool: &str, source| WorkflowStep {
+            tool: tool.into(), arguments: JsonObject::new(),
             session_from_step: None, window_from_step: Some(source), always_run: false,
         };
-        let mut pending = [start(0), start(1), start(0)];
+        let mut pending = [consumer("observe.start", 0), consumer("screenshot.capture", 1), consumer("screenshot.capture", 0)];
         let page = json!({"windows":[{"windowHandleHash":"first"}],"truncated":true});
         assert_eq!(bind_observation_windows(2, "window.list", &page, &mut pending), None);
         assert_eq!(bind_observation_windows(0, "window.list", &page, &mut pending), Some(false));

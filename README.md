@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.43.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.44.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -199,6 +199,23 @@ If the window may open later, replace the first step with this wait. The session
 ```
 
 An unbound `window_present` needs only one definite hit. With `windowFromStep`, an ambiguous or incomplete result stops the workflow at the wait; it does not keep polling for uniqueness. Check `windowBindingSatisfied` and `result.evidence.searchComplete` in the wait receipt. Only a complete search reports `result.evidence.windowMatchCount`.
+
+### Capture the matching window
+
+For a single screenshot, bind `screenshot.capture` directly to the list or wait above. No observation session is needed. Omit `targetId` and `windowHandleHash` on the capture, including in recovery patches.
+
+```json
+{
+  "dryRun": true,
+  "evidenceLevel": "standard",
+  "steps": [
+    {"tool":"window.list","arguments":{"processId":42,"titleExact":"Report"}},
+    {"tool":"screenshot.capture","windowFromStep":0}
+  ]
+}
+```
+
+Replace the filters and set `dryRun` to `false` to save a PNG. The workflow returns a file receipt, not an inline image. Check `data.savedScreenshots["1"].fileName`, `captureReliable` and `pngPlaceholder`. The default `report_only` leaves a minimized window minimized and can save a placeholder instead of a frame.
 
 ### Wait for a control in the session window
 

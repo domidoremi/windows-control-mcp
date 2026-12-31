@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.43.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.44.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -199,6 +199,23 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 ```
 
 `window_present` 単独では確実な一致が 1 件あれば成功します。`windowFromStep` で参照した場合、複数一致または検索未完了なら待機ステップで停止し、1 件になるまでポーリングを続けません。待機レシートの `windowBindingSatisfied` と `result.evidence.searchComplete` を確認してください。`result.evidence.windowMatchCount` は検索完了時のみ返されます。
+
+### 一致したウィンドウをキャプチャする
+
+スクリーンショットだけが必要な場合は、`screenshot.capture` から上記の一覧または待機ステップを直接参照します。観測セッションは不要です。キャプチャステップとその復旧パッチでは `targetId` と `windowHandleHash` を省略します。
+
+```json
+{
+  "dryRun": true,
+  "evidenceLevel": "standard",
+  "steps": [
+    {"tool":"window.list","arguments":{"processId":42,"titleExact":"Report"}},
+    {"tool":"screenshot.capture","windowFromStep":0}
+  ]
+}
+```
+
+フィルターを置き換え、`dryRun` を `false` にすると PNG が保存されます。ワークフローは画像を埋め込まず、ファイルの保存情報を返します。`data.savedScreenshots["1"].fileName`、`captureReliable`、`pngPlaceholder` を確認してください。既定の `report_only` は最小化したウィンドウを復元せず、代わりにプレースホルダーを保存する場合があります。
 
 ### セッションのウィンドウでコントロールを待つ
 

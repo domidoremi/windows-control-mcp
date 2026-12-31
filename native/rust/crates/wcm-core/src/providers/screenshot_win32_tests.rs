@@ -2300,6 +2300,57 @@ fn print_fixture_marker_base64() -> String {
 }
 
 #[test]
+fn live_workflow_window_capture_preserves_minimized_fixture() {
+    let _host = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let (class, window, _, _, _) = print_fixture(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let _ = unsafe { ShowWindow(window.0, SW_SHOWMINNOACTIVE) };
+    assert!(unsafe { IsIconic(window.0) }.as_bool());
+    let print_calls = PRINT_WINDOW_CALLS.load(Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("wcm-workflow-capture-{}", crate::trace_id()));
+    fs::create_dir(&dir).unwrap();
+    let mut env = crate::types::RuntimeEnv::new();
+    env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+    env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+    let runtime = crate::runtime::Runtime::new(env);
+    let mut args = json!({"idempotencyKey":"capture-fixture", "steps":[
+        {"tool":"window.list", "arguments":{
+            "processId":std::process::id(), "includeUntitled":true,
+            "className":String::from_utf16(&class.0[..class.0.len()-1]).unwrap()
+        }},
+        {"tool":"screenshot.capture", "windowFromStep":0}
+    ]});
+    let first = runtime.run_tool("workflow.run", &args);
+    assert_eq!(first["ok"], true, "{first:?}");
+    args["replayOnly"] = json!(true);
+    let replay = runtime.run_tool("workflow.run", &args);
+    let folder = dir.join("screenshots");
+    let path = fs::read_dir(&folder).unwrap().next().unwrap().unwrap().path();
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(&folder).unwrap(); // Replay must not create a second file.
+    fs::remove_file(crate::audit::audit_log_path(runtime.env())).unwrap();
+    fs::remove_dir(&dir).unwrap();
+
+    assert!(unsafe { IsIconic(window.0) }.as_bool());
+    assert_eq!(PRINT_WINDOW_CALLS.load(Ordering::SeqCst), print_calls);
+    assert_eq!(first["evidence"]["stepsRun"], 2);
+    let receipts = &first["evidence"]["stepReceipts"];
+    assert_eq!(receipts["0"]["windowBindingSatisfied"], true);
+    assert_eq!(receipts["1"]["windowFromStep"], 0);
+    assert_eq!(receipts["1"]["result"]["evidence"]["captureAttempted"], false);
+    let file = &first["data"]["savedScreenshots"]["1"];
+    assert_eq!(file["fileName"], path.file_name().unwrap().to_str().unwrap());
+    assert_eq!(file["captureReliable"], false);
+    assert_eq!(file["pngPlaceholder"], true);
+    let png = crate::providers::vision::decode_png_bytes(&bytes).unwrap();
+    assert_eq!((png.width, png.height), (1, 1));
+    assert_eq!(png.rgba, vec![0; 4]);
+    assert_eq!(replay["data"]["replayed"], true);
+    assert_eq!(replay["evidence"]["stepsRun"], 0);
+    assert_eq!(&replay["data"]["savedScreenshots"]["1"], file);
+}
+
+#[test]
 fn live_workflow_visual_wake_blocks_repetition_after_a_later_failure() {
     let _host = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let (_class, window, _, _, _) = print_fixture(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
