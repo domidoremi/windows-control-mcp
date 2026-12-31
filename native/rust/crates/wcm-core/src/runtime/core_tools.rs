@@ -5153,11 +5153,15 @@ mod tests {
         assert!(rejected["error"]["nextAction"]
             .as_str()
             .unwrap()
-            .contains("wait until native cleanup releases a capacity slot"));
+            .contains("Use observe.list to recover retained session IDs"));
         assert!(rejected["error"]["nextAction"]
             .as_str()
             .unwrap()
-            .contains("an in-flight start completing may retain its slot"));
+            .contains("In-flight starts are not listed"));
+        assert!(rejected["error"]["nextAction"]
+            .as_str()
+            .unwrap()
+            .contains("wait for them to finish or for native cleanup to release capacity"));
     }
 
     #[test]
