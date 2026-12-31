@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.50.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.50.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -67,6 +67,8 @@ Claude Desktop などの mcpServers クライアントは JSON で同じ実行�
 ~~~
 
 このチェックでは、プロジェクト内の `native/rust/target/debug` または `native/rust/target/release` にある `windows-control-mcp-native.exe` を自動認識します。別の場所にある場合は、`--entrypoint-path '<path-to-exe>'` を追加し、サーバーの実行ファイルのフルパスを指定します。`--strict` を指定すると、問題が見つかった場合に終了コード 1 を返します。
+
+`hasWindowsControlMcp=true` はコマンドと引数の一致のみを示し、起動可能な保証ではありません。Codex TOML の `enabled=false` は `configStatus="entry-disabled"`、真偽値以外は `entry-invalid` を返します。チェックは編集とクライアント再起動の手順だけを返し、設定の変更や有効化を行いません。有効な Cargo 設定でも Cargo を解決できない場合は `runtime-unavailable` を返します。クライアントの PATH から Cargo を利用可能にするか独立 EXE を設定し、クライアントを再起動してください。不正、無効、エントリーポイント欠落の状態を優先します。
 
 有効なプロファイルを照合するには `--expected-profile input-auto` を追加します。大文字と小文字は区別せず、`full-auto` は `dev-auto` として扱います。省略時は特定のプロファイルとの一致を求めません。`expected_profile_invalid` が返されたら、クライアント設定を変更する前にオプションを修正してください。
 
