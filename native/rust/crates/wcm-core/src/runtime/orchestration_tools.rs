@@ -947,7 +947,7 @@ impl Runtime {
                 );
                 ev.insert("failedStep".into(), json!("observe.waitFor"));
                 return failure(
-                    tool, started_at, code, "automation.step window condition was not confirmed.",
+                    tool, started_at, code, "automation.step expected condition was not confirmed.",
                     "Do not repeat the action. Inspect conditionResult and retry only observe.waitFor if needed.",
                     ev, recoverable,
                 );
@@ -2521,6 +2521,10 @@ mod tests {
             (json!({"verify":{"region":region}}), "verify.region", "validation_failed"),
             (json!({"verify":{"expected":{"condition":"window_present","query":{"titleExact":"A","titleContains":"A"}}}}),
                 "verify.expected.query.titleExact", "validation_failed"),
+            (json!({"verify":{"expected":{"condition":"uia_disabled","query":{"windowHandleHash":"w","index":1}}}}),
+                "verify.expected.query", "validation_failed"),
+            (json!({"verify":{"expected":{"condition":"uia_toggle_state","query":{"windowHandleHash":"w","name":"Pin"}}}}),
+                "verify.expected.expectedToggleState", "validation_failed"),
             (json!({"resolve":{"kind":"dom","sessionId":"external"}}),
                 "resolve.sessionId", "validation_failed"),
             (json!({"resolve":{"kind":"dom"},"verify":{"screenshot":true,"region":region}}),

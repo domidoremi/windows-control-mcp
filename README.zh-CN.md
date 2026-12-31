@@ -204,7 +204,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 预览只读缓存（`cacheOnly: true`、`liveReadAttempted: false`）。`cacheAgeMs` 是当前条目写入缓存后经过的毫秒数，读取不会重置它。同一 ID 被替换时重新计时。即使值为 0，也不能证明界面未变。动作后的 `automation.step` 预览可能仍显示动作前的坐标。要获取当前控件属性，请重新定位；要确认状态，请使用 `observe.waitFor`。
 
-## 检查动作后的窗口状态
+## 检查动作后的窗口或控件状态
 
 在 `automation.step` 的 `verify.expected` 中指定 `window_present`（存在匹配的可见顶层窗口）或 `window_absent`（没有匹配的可见顶层窗口）。`query` 至少提供 `titleExact`、`titleContains`、`className`、`processName`、`processId`、`windowHandleHash` 中的一项，所有已提供的条件都必须匹配。与 `window.list` 一样，最多指定一种标题条件。
 
@@ -220,7 +220,18 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 }
 ```
 
-等待占用四步预算中的一步，在动作和可选预览之后、可选截图之前执行。超时会跳过截图。分别检查 `evidence.conditionResult` 和 `actionResult`。`conditionVerified: true` 只确认观察时的窗口状态，不能证明该状态由本次动作引起。重放返回历史结果。如果动作可能已派发，仅使用相同的条件参数重试 `observe.waitFor`。
+等待控件时，按下例设置 `verify.expected`，将哈希替换为 `window.list` 返回的值。这里的查询独立于 `resolve`，可检查另一个控件。
+
+```json
+{
+  "condition": "uia_enabled",
+  "query": { "windowHandleHash": "<windowHandleHash>", "automationId": "Save" }
+}
+```
+
+要等待控件禁用，使用 `uia_disabled`；要等待开关状态，使用 `uia_toggle_state`，并指定 `expectedToggleState` 为 `on`、`off` 或 `indeterminate`。三种条件都要求 `query.windowHandleHash` 和控件选择器。检查只做轮询，不使用会话、不派发输入、不截图、不唤醒窗口。找不到控件不算禁用。
+
+等待占用四步预算中的一步，在动作和可选预览之后、可选截图之前执行。超时会跳过截图。分别检查 `evidence.conditionResult` 和 `actionResult`。`conditionVerified: true` 只确认观察时的状态，不能证明该状态由本次动作引起。重放返回历史结果。如果动作可能已派发，仅使用相同的条件参数重试 `observe.waitFor`。
 
 ## 找回丢失的 automation.step 回执
 
