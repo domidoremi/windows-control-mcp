@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.35.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.36.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -251,6 +251,14 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 ```
 
 `summary.failedStep`、`actionDispatched`（null は不明）、`windowEffectPossible`（ウィンドウの復帰や状態変更の可能性）を確認します。ターゲットや操作の引数は保存されません。メモリ上のリプレイキャッシュも復元されません。記録が見つからない場合や書き込みに失敗した場合も、再実行が安全とは限りません。
+
+`audit.query` で特定の 1 時間を調べる例です。開始時刻 `since` を含み、終了時刻 `before` は含みません。どちらも単独で指定できます。
+
+```json
+{"since":"2026-05-30T09:00:00+08:00","before":"2026-05-30T10:00:00+08:00","evidenceLevel":"standard"}
+```
+
+`scanTruncated=true` の場合は、結果が空でも同じ時間範囲を指定し、`nextCursor` を `cursor` に渡して次のページを取得します。ワークフローの事前検証では時間範囲とカーソルの形式を確認し、ログとの照合はクエリ実行時に行います。
 
 ## クリップボードのテキストを読む
 

@@ -1982,6 +1982,60 @@ mod tests {
     }
 
     #[test]
+    fn audit_query_exports_before_and_rejects_invalid_patched_filters_before_any_step() {
+        let dir = WorkflowAuditDir::new();
+        let mut env = dir.runtime_env();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".into(), "1".into());
+        let runtime = Runtime::new(env);
+        let server = Server::new(&runtime);
+        let list = server.handle(json!(1), "tools/list", &json!({}));
+        let audit = list["result"]["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["name"] == "audit.query").unwrap();
+        let before = &audit["inputSchema"]["properties"]["before"];
+        assert_eq!(before["type"], "string");
+        assert!(before["description"].as_str().unwrap().to_ascii_lowercase().contains("exclusive"));
+
+        let since = "2026-05-30T00:00:00Z";
+        let preview = server.handle(json!(2), "tools/call", &json!({
+            "name":"workflow.run", "arguments":{"dryRun":true, "steps":[
+                {"tool":"audit.query", "arguments":{"since":since, "before":" \t "}},
+                {"tool":"audit.query", "arguments":{"since":since, "before":"2026-05-30T08:00:01+08:00"}}
+            ]}
+        }));
+        assert_eq!(preview["result"]["structuredContent"]["ok"], true, "{preview}");
+        for (args, field) in [
+            (json!({"since":since, "before":"2026-05-30T08:00:00+08:00"}), "before"),
+            (json!({"since":since, "before":"2026-05-29T23:59:59Z"}), "before"),
+            (json!({"before":"2026-05-30T12:00:00"}), "before"),
+            (json!({"since":"2026-02-30T00:00:00Z"}), "since"),
+            (json!({"cursor":"invalid"}), "cursor"),
+        ] {
+            let workflow = |dry_run: bool| json!({
+                "dryRun":dry_run, "steps":[{"tool":"health"}, {"tool":"audit.query"}],
+                "recoveryPatches":[{"stepIndex":1, "arguments":args}]
+            });
+            for (name, arguments, prefix) in [
+                ("audit.query", args.clone(), "$"),
+                ("workflow.run", workflow(true), "$.steps[1].arguments"),
+                ("workflow.run", workflow(false), "$.steps[1].arguments"),
+            ] {
+                let params = json!({"name":name, "arguments":arguments});
+                let reply = server.handle(json!(3), "tools/call", &params);
+                let failure = &reply["result"]["structuredContent"];
+                assert_eq!(failure["error"]["code"], "validation_failed", "{params}");
+                let ev = &failure["evidence"];
+                assert_eq!(ev["inputPath"], format!("{prefix}.{field}"), "{params}");
+                assert_eq!(ev["auditScanAttempted"], false, "{params}");
+                assert_eq!(ev["dispatched"], false, "{params}");
+                if name == "workflow.run" {
+                    assert_eq!(ev["stepsRun"], 0, "{params}");
+                }
+            }
+        }
+        assert!(!dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
     fn ocr_and_frame_regions_are_checked_in_direct_calls_and_patched_workflows() {
         let dir = WorkflowAuditDir::new();
         let runtime = Runtime::new(dir.runtime_env());

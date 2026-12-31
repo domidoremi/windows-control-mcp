@@ -1137,6 +1137,9 @@ impl Runtime {
                 ev.insert("inputPath".into(), json!(path));
                 ev.insert("failedStepIndex".into(), json!(index));
                 ev.insert("failedStep".into(), json!(step.tool));
+                if step.tool == "audit.query" {
+                    ev.insert("auditScanAttempted".into(), json!(false));
+                }
                 ev
             };
             if let Some(enabled) = definition.filter(|candidate| is_tool_enabled(candidate, &self.env)) {
@@ -1190,6 +1193,17 @@ impl Runtime {
                         format!("Workflow step {index}: {message} No steps ran."),
                         "Correct the step at inputPath after recoveryPatches, then preview again.",
                         step_evidence(&input_path), false,
+                    );
+                }
+                if step.tool == "audit.query"
+                    && let Err(AuditQueryError::InvalidInput(field, message)) = crate::audit::parse_audit_window(&step.arguments)
+                {
+                    let ev = step_evidence(&format!("{path}{}", field.trim_start_matches('$')));
+                    return failure(
+                        tool, started_at, "validation_failed",
+                        format!("Workflow step {index}: {message} No steps ran."),
+                        "Correct the audit filters or cursor at inputPath and preview the workflow again.",
+                        ev, false,
                     );
                 }
                 if step.tool == "automation.step"
@@ -2449,6 +2463,36 @@ mod tests {
         let stopped = runtime.run_tool("observe.stop", &json!({"sessionId":ids["0"]}));
         assert_eq!(stopped["data"]["stopped"], true);
         assert!(runtime.state.read().unwrap().sessions.is_empty());
+    }
+
+    #[test]
+    fn workflow_preflights_audit_window_before_creating_sessions_or_reserving_keys() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-audit-preflight");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".into(), "1".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let runtime = Runtime::new(env);
+        for args in [
+            json!({"since":"2026-01-01T00:00:00Z", "before":"2026-01-01T08:00:00+08:00"}),
+            json!({"since":"2026-01-02T00:00:00Z", "before":"2026-01-01T00:00:00Z"}),
+        ] {
+            let plan = json!({"idempotencyKey":"audit-bounds", "steps":[
+                {"tool":"observe.start", "arguments":{"includeWindowSummary":false}},
+                {"tool":"audit.query", "arguments":args},
+            ]});
+            let result = runtime.run_tool("workflow.run", &plan);
+            assert_eq!(result["error"]["code"], "validation_failed");
+            let ev = &result["evidence"];
+            assert_eq!(ev["inputPath"], "$.steps[1].arguments.before");
+            assert_eq!(ev["stepsRun"], 0);
+            assert_eq!(ev["auditScanAttempted"], false);
+            assert!(!dir.path().exists());
+            let state = runtime.state.read().unwrap();
+            assert!(state.sessions.is_empty());
+            assert!(state.in_flight_plans.is_empty());
+            assert!(state.cached_plans.is_empty());
+        }
     }
 
     #[test]

@@ -1307,7 +1307,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "audit.query",
             title: "Query Audit",
-            description: "Query local audit records newest first. Use standard evidence for records. When scanTruncated=true, pass nextCursor as cursor even if count=0. unreadableRecords counts invalid lines on this page and, with since, missing or invalid timestamps. scanComplete requires reaching the start of the log without unreadable records on any page. Filter by action and idempotencyKey with includeSummary=true. For automation.step (recordAudit=true), check summary.actionDispatched (null if unknown), windowEffectPossible and failedStep. For workflow.run: Check summary.adminRequestIds and observationSessionIds even on failure. For observe.stop only, check observationCleanupSessionId. IDs are historical. Failed runs can include summary.failedStepIndex (zero-based), failedStep and sideEffectObserved (includes uncertain dispatch). Missing IDs or a false flag do not prove retry safety.",
+            description: "Query local audit records newest first. Use standard evidence for records. When scanTruncated=true, pass nextCursor as cursor even if count=0. unreadableRecords counts invalid lines on this page and, with since or before, missing or invalid timestamps. scanComplete requires reaching the start of the log without unreadable records on any page. Filter by action and idempotencyKey with includeSummary=true. For automation.step (recordAudit=true), check summary.actionDispatched (null if unknown), windowEffectPossible and failedStep. For workflow.run: Check summary.adminRequestIds and observationSessionIds even on failure. For observe.stop only, check observationCleanupSessionId. IDs are historical. Failed runs can include summary.failedStepIndex (zero-based), failedStep and sideEffectObserved (includes uncertain dispatch). Missing IDs or a false flag do not prove retry safety.",
             capability: "audit.query",
             provider: "audit",
             risk: ToolRisk::Read,
@@ -1322,7 +1322,8 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "recoveryPatchSourceAuditId": { "type": "string" },
                     "action": { "type": "string" },
                     "outcome": { "type": "string", "enum": ["success", "failure"] },
-                    "since": { "type": "string", "description": "Inclusive RFC 3339 timestamp with UTC offset (e.g. 2026-05-30T00:00:00Z). Blank disables the time filter." },
+                    "since": { "type": "string", "description": "Inclusive RFC 3339 timestamp with UTC offset (e.g. 2026-05-30T00:00:00Z). Blank omits this bound." },
+                    "before": { "type": "string", "description": "Exclusive RFC 3339 upper bound with UTC offset. Must be later than since. Blank omits this bound. Retain both bounds when paging." },
                     "cursor": { "type": "string", "minLength": 1, "maxLength": 90, "description": "Use nextCursor with the same filters for older records. You may change limit, maxScan and includeSummary. Omit cursor to see new entries or restart after log replacement." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
                     "maxScan": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 200 },

@@ -151,21 +151,45 @@ fn parse_optional_audit_string<'a>(
     }
 }
 
-fn parse_audit_since(args: &JsonObject) -> Result<Option<i128>, AuditQueryError> {
-    let Some(since) = parse_optional_audit_string(args, "since", "$.since")?
+fn parse_audit_time(
+    args: &JsonObject, key: &str, path: &'static str,
+) -> Result<Option<i128>, AuditQueryError> {
+    let Some(timestamp) = parse_optional_audit_string(args, key, path)?
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
         return Ok(None);
     };
-    OffsetDateTime::parse(since, &Rfc3339)
+    OffsetDateTime::parse(timestamp, &Rfc3339)
         .map(|date| Some(date.unix_timestamp_nanos()))
         .map_err(|_| {
             AuditQueryError::InvalidInput(
-                "$.since",
-                "audit.query.since must be an RFC 3339 timestamp with a UTC offset.".to_string(),
+                path,
+                format!("audit.query.{key} must be an RFC 3339 timestamp with a UTC offset."),
             )
         })
+}
+
+pub(crate) struct AuditWindow<'a> {
+    since_ns: Option<i128>,
+    before_ns: Option<i128>,
+    cursor: Option<AuditCursor<'a>>,
+}
+
+// Shared by workflow preflight and dispatch. Cursor continuity depends on the live
+// log and is only checked under the read lock during dispatch.
+pub(crate) fn parse_audit_window(args: &JsonObject) -> Result<AuditWindow<'_>, AuditQueryError> {
+    let since_ns = parse_audit_time(args, "since", "$.since")?;
+    let before_ns = parse_audit_time(args, "before", "$.before")?;
+    if let (Some(since), Some(before)) = (since_ns, before_ns) && since >= before {
+        return Err(AuditQueryError::InvalidInput(
+            "$.before", "audit.query.before must be later than since.".into(),
+        ));
+    }
+    let cursor = parse_optional_audit_string(args, "cursor", "$.cursor")?
+        .map(AuditCursor::parse)
+        .transpose()?;
+    Ok(AuditWindow { since_ns, before_ns, cursor })
 }
 
 pub(crate) fn query_audit_records_checked(
@@ -219,7 +243,7 @@ pub(crate) fn query_audit_records_checked(
     )?
     .map(str::trim);
     let filter_action = parse_optional_audit_string(args, "action", "$.action")?;
-    let since_ns = parse_audit_since(args)?;
+    let AuditWindow { since_ns, before_ns, cursor } = parse_audit_window(args)?;
     let filter_outcome = match args.get("outcome") {
         None => None,
         Some(Value::String(s)) if matches!(s.as_str(), "success" | "failure") => Some(s.as_str()),
@@ -241,10 +265,8 @@ pub(crate) fn query_audit_records_checked(
             ("outcome", filter_outcome),
         ],
         since_ns,
+        before_ns,
     };
-    let cursor = parse_optional_audit_string(args, "cursor", "$.cursor")?
-        .map(AuditCursor::parse)
-        .transpose()?;
     query_audit_records_filtered(env, limit, max_scan, include_summary, filters, cursor)
 }
 
@@ -263,6 +285,9 @@ const AUDIT_BLOCK_BYTES: usize = 8192;
 struct AuditFilters<'a> {
     fields: [(&'static str, Option<&'a str>); 7],
     since_ns: Option<i128>,
+    // Preserve existing v1 cursors when no upper bound was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    before_ns: Option<i128>,
 }
 
 impl AuditFilters<'_> {
@@ -270,9 +295,12 @@ impl AuditFilters<'_> {
         let Ok(Value::Object(rec)) = serde_json::from_slice::<Value>(line) else {
             return Err(());
         };
-        if let Some(since) = self.since_ns {
+        if self.since_ns.is_some() || self.before_ns.is_some() {
             let ms = rec.get("timestampMs").and_then(Value::as_i64).ok_or(())?;
-            if i128::from(ms) * 1_000_000 < since {
+            let ns = i128::from(ms) * 1_000_000;
+            if self.since_ns.is_some_and(|since| ns < since)
+                || self.before_ns.is_some_and(|before| ns >= before)
+            {
                 return Ok(None);
             }
         }
@@ -807,6 +835,44 @@ mod tests {
             assert_eq!(result["evidence"]["inputPath"], "$.cursor");
             assert_eq!(result["evidence"]["auditScanAttempted"], false);
         }
+    }
+
+    #[test]
+    fn audit_before_is_exclusive_and_pages_bind_the_normalized_time_interval() {
+        let dir = std::env::temp_dir().join(format!("wcm-audit-window-{}", trace_id()));
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+        let path = audit_log_path(&env);
+        fs::create_dir(&dir).unwrap();
+        let rows = [1000, 999, 1001, 1002].map(|ms| json!({"timestampMs":ms}).to_string());
+        fs::write(&path, format!("{}\n{{}}\n", rows.join("\n"))).unwrap();
+        let query = |args: Value| query_audit_records_checked(&env, args.as_object().unwrap());
+        let upper = "1970-01-01T00:00:01.002Z";
+        let lower = "1970-01-01T00:00:01Z";
+        let first = query(json!({"since":lower, "before":upper, "maxScan":2})).unwrap();
+        let cursor = &first["nextCursor"];
+        let second = query(json!({
+            "since":lower, "before":"1970-01-01T08:00:01.002+08:00", "cursor":cursor,
+        })).unwrap();
+        let removed = query(json!({"since":lower, "cursor":cursor}));
+        let changed = query(json!({"since":lower, "before":"1970-01-01T00:00:02Z", "cursor":cursor}));
+        let precise = query(json!({"before":"1970-01-01T00:00:01.000000001Z"})).unwrap();
+        let blank = query(json!({"before":"  "})).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+
+        assert_eq!(first["count"], 0);
+        assert_eq!(first["unreadableRecords"], 1);
+        assert_eq!(first["scanTruncated"], true);
+        assert_eq!(second["records"], json!([{"timestampMs":1001}, {"timestampMs":1000}]));
+        assert_eq!(second["scanComplete"], false);
+        for result in [removed, changed] {
+            assert!(matches!(result, Err(AuditQueryError::InvalidInput("$.cursor", _))));
+        }
+        assert_eq!(precise["records"], json!([{"timestampMs":999}, {"timestampMs":1000}]));
+        assert_eq!(precise["unreadableRecords"], 1);
+        assert_eq!(blank["count"], 5);
+        assert_eq!(blank["scanComplete"], true);
     }
 
     #[test]
