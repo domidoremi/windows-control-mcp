@@ -59,6 +59,14 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 
 修改配置后须重启客户端。
 
+将 `<client-config-path>` 替换为客户端的 TOML 或 JSON 配置文件路径，在仓库根目录用 PowerShell 运行只读检查：
+
+~~~powershell
+./native/rust/target/debug/windows-control-dev.exe client-config-check --config-path '<client-config-path>' --strict
+~~~
+
+检查工具会自动识别本项目 `native/rust/target/debug` 或 `native/rust/target/release` 目录中的 `windows-control-mcp-native.exe`。若使用自定义目录，请追加 `--entrypoint-path '<path-to-exe>'`，填入服务端可执行文件的完整路径。指定 `--strict` 后，检查发现问题时返回退出码 1。
+
 ## 捕获与观察
 
 1. 调用 window.list，传入 {"evidenceLevel":"standard"}，保留目标的 windowHandleHash；应用重建窗口后须重新定位。

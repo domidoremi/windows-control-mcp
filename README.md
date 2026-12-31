@@ -59,6 +59,14 @@ Claude Desktop and other mcpServers clients use the same executable path in JSON
 
 Restart the client after configuration changes.
 
+For a read-only check, replace `<client-config-path>` with the path to your client’s TOML or JSON file and run this in PowerShell from the repository root:
+
+~~~powershell
+./native/rust/target/debug/windows-control-dev.exe client-config-check --config-path '<client-config-path>' --strict
+~~~
+
+The check recognizes `windows-control-mcp-native.exe` in this project’s `native/rust/target/debug` or `native/rust/target/release` directory. For a custom location, append `--entrypoint-path '<path-to-exe>'` with the full path to the server executable. `--strict` returns exit code 1 if the check finds issues.
+
 ## Capture and observe
 
 1. Call window.list with {"evidenceLevel":"standard"} and keep the target windowHandleHash. Resolve it again if the application recreates the window.

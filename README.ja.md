@@ -59,6 +59,14 @@ Claude Desktop などの mcpServers クライアントは JSON で同じ実行�
 
 設定を変更したらクライアントを再起動します。
 
+`<client-config-path>` をクライアントの TOML または JSON 設定ファイルのパスに置き換え、リポジトリのルートから PowerShell で読み取り専用のチェックを実行します。
+
+~~~powershell
+./native/rust/target/debug/windows-control-dev.exe client-config-check --config-path '<client-config-path>' --strict
+~~~
+
+このチェックでは、プロジェクト内の `native/rust/target/debug` または `native/rust/target/release` にある `windows-control-mcp-native.exe` を自動認識します。別の場所にある場合は、`--entrypoint-path '<path-to-exe>'` を追加し、サーバーの実行ファイルのフルパスを指定します。`--strict` を指定すると、問題が見つかった場合に終了コード 1 を返します。
+
 ## 画像取得と観測
 
 1. window.list に {"evidenceLevel":"standard"} を渡し、対象の windowHandleHash を保持します。アプリがウィンドウを作り直した場合は再取得します。
