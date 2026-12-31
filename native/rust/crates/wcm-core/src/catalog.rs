@@ -1143,7 +1143,11 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                                 },
                                 "sessionFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,
-                                    "description": "For observe.snapshot, observe.events, observe.waitFor, observe.stop or target.resolve: use the session from an earlier observe.start without requestKey (zero-based index). Omit arguments.sessionId. A bound target.resolve requires a non-DOM kind and the start's explicit window scope. A bound observe.waitFor requires includeUiaEvents=true and uia_present, uia_absent or uia_toggle_state on the same window. Plan retries use the workflow idempotencyKey. Preview shows sessionBindings. Stop explicitly; a failure skips subsequent steps. Inspect observationSessionIds for cleanup."
+                                    "description": "For observe.snapshot, observe.events, observe.waitFor, observe.stop or target.resolve: use the session from an earlier observe.start without requestKey (zero-based index). Omit arguments.sessionId. A bound target.resolve requires a non-DOM kind and the start's explicit window scope. A bound observe.waitFor requires includeUiaEvents=true and uia_present, uia_absent or uia_toggle_state on the same window. Plan retries use the workflow idempotencyKey. Preview shows sessionBindings. Stop explicitly; failure skips later steps by default. Inspect observationSessionIds for cleanup."
+                                },
+                                "alwaysRun": {
+                                    "type": "boolean",
+                                    "description": "Only on observe.stop with sessionFromStep. When true, also attempt this stop after an earlier step fails, only if its start succeeded in this run. Preview shows alwaysRunStops. Inspect observationStops by stop index for releasedBuffers and nativeHandlerRemovalAcknowledged where applicable. Retry an unconfirmed stop separately with observationSessionIds[source]. Replays never run cleanup."
                                 }
                             },
                             "required": ["tool"],

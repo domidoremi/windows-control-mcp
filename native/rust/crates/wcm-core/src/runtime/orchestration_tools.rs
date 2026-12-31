@@ -1224,6 +1224,13 @@ impl Runtime {
             if !bindings.is_empty() {
                 data.insert("sessionBindings".into(), Value::Object(bindings));
             }
+            let stops: JsonObject = plan.steps.iter().enumerate()
+                .filter(|(_, step)| step.always_run)
+                .map(|(index, step)| (index.to_string(), json!(step.session_from_step)))
+                .collect();
+            if !stops.is_empty() {
+                data.insert("alwaysRunStops".into(), Value::Object(stops));
+            }
             let windows: JsonObject = plan.steps.iter().enumerate().filter_map(|(index, step)| {
                 step.window_from_step.map(|source| (index.to_string(), json!(source)))
             }).collect();
@@ -1327,6 +1334,9 @@ impl Runtime {
             }
             if let Some(source) = step.session_from_step {
                 receipt["sessionFromStep"] = json!(source);
+                if step.always_run {
+                    record_marked_stop(&mut resource_ids, idx, source, false, &step_res);
+                }
                 // Keep the cursor for subsequent reads, without copying full event/window arrays.
                 if let Some(data) = step_res.get("data") {
                     for key in ["eventCursor", "nextCursor", "totalEvents", "missedEvents"] {
@@ -1343,6 +1353,9 @@ impl Runtime {
                 "ok": ok,
             }));
             if !ok || binding_failed {
+                run_failure_stops(idx + 1, pending, &mut resource_ids, &mut step_receipts, |args| {
+                    self.run_tool("observe.stop", &Value::Object(args))
+                });
                 let step_error = step_res.get("error");
                 let code = step_error
                     .and_then(|e| e.get("code"))
@@ -1400,7 +1413,7 @@ impl Runtime {
                     started_at,
                     code,
                     if binding_failed {
-                        format!("windowFromStep requires one confirmed match at window.list step {idx}. No later steps ran.")
+                        format!("windowFromStep requires one confirmed match at window.list step {idx}.")
                     } else {
                         format!("workflow.run failed at step {idx} ({}).", step.tool)
                     },
@@ -1570,6 +1583,43 @@ fn record_workflow_resource(ids: &mut JsonObject, index: usize, tool: &str, resu
         _ => return,
     };
     ids.entry(field).or_insert_with(|| json!({}))[index.to_string()] = id.clone();
+}
+
+// Only successful starts populate observationSessionIds. A failed registration's
+// cleanup lease is separate and must never be substituted for a bound session.
+fn run_failure_stops(
+    offset: usize, pending: impl Iterator<Item = WorkflowStep>, resources: &mut JsonObject,
+    receipts: &mut JsonObject, mut stop: impl FnMut(JsonObject) -> JsonObject,
+) {
+    for (index, mut step) in (offset..).zip(pending) {
+        if !step.always_run { continue; }
+        let Some(source) = step.session_from_step else { continue };
+        if bind_observation_session(&mut step, resources).is_err() { continue; }
+        let result = stop(step.arguments);
+        record_marked_stop(resources, index, source, true, &result);
+        let mut receipt = workflow_step_receipt(index, &step.tool, &result);
+        receipt["sessionFromStep"] = json!(source);
+        receipt["afterFailure"] = json!(true);
+        receipts.insert(index.to_string(), receipt);
+    }
+}
+
+// The audit and refused retries retain only the outcome, not the native status or message.
+fn record_marked_stop(
+    resources: &mut JsonObject, index: usize, source: usize, after_failure: bool, result: &JsonObject,
+) {
+    let mut summary = json!({
+        "sessionFromStep":source, "afterFailure":after_failure, "ok":result["ok"],
+    });
+    for key in ["releasedBuffers", "nativeHandlerRemovalAcknowledged"] {
+        if let Some(value) = result.get("evidence").and_then(|ev| ev[key].as_bool()) {
+            summary[key] = json!(value);
+        }
+    }
+    if let Some(code) = result.get("error").and_then(|err| err["code"].as_str()) {
+        summary["errorCode"] = json!(code);
+    }
+    resources.entry("observationStops").or_insert_with(|| json!({}))[index.to_string()] = summary;
 }
 
 fn workflow_step_receipt(index: usize, tool: &str, result: &JsonObject) -> Value {
@@ -1974,7 +2024,7 @@ mod tests {
     fn workflow_window_binding_requires_the_unique_hash_and_updates_only_its_consumers() {
         let start = |source| WorkflowStep {
             tool: "observe.start".into(), arguments: JsonObject::new(),
-            session_from_step: None, window_from_step: Some(source),
+            session_from_step: None, window_from_step: Some(source), always_run: false,
         };
         let mut pending = [start(0), start(1), start(0)];
         let page = json!({"windows":[{"windowHandleHash":"first"}],"truncated":true});
@@ -2028,7 +2078,7 @@ mod tests {
     fn workflow_native_wait_binds_only_the_requested_start_receipt() {
         let mut step = WorkflowStep {
             tool: "observe.waitFor".to_string(), arguments: JsonObject::new(), session_from_step: Some(1),
-            window_from_step: None,
+            window_from_step: None, always_run: false,
         };
         let mut ids = JsonObject::new();
         assert_eq!(bind_observation_session(&mut step, &ids), Err(1));
@@ -2149,6 +2199,76 @@ mod tests {
         assert!(state.in_flight_plans.is_empty());
         assert!(state.cached_plans.is_empty());
         assert!(!dir.path().exists());
+    }
+
+    #[test]
+    fn workflow_always_run_preview_and_replay_describe_the_normal_stop() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-always-run");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let runtime = Runtime::new(env);
+        let mut args = json!({"dryRun":true, "idempotencyKey":"normal-stop", "steps":[
+            {"tool":"observe.start", "arguments":{"includeWindowSummary":false}},
+            {"tool":"observe.stop", "sessionFromStep":0}
+        ]});
+        let original = runtime.run_tool("workflow.run", &args);
+        assert!(original["data"].get("alwaysRunStops").is_none());
+        args["steps"][1]["alwaysRun"] = json!(true);
+        let preview = runtime.run_tool("workflow.run", &args);
+        assert_eq!(preview["data"]["alwaysRunStops"], json!({"1":0}));
+        assert_eq!(preview["data"]["sessionBindings"], json!({"1":0}));
+        args["dryRun"] = json!(false);
+        args["expectedPlanId"] = original["data"]["planId"].clone();
+        let changed = runtime.run_tool("workflow.run", &args);
+        assert_eq!(changed["error"]["code"], "validation_failed");
+        assert_eq!(changed["evidence"]["stepsRun"], 0);
+        assert!(!dir.path().exists());
+        args["expectedPlanId"] = preview["data"]["planId"].clone();
+        let first = runtime.run_tool("workflow.run", &args);
+        let stops = json!({"1":{"sessionFromStep":0,"afterFailure":false,"ok":true,"releasedBuffers":true}});
+        assert_eq!(first["data"]["observationStops"], stops);
+        assert_eq!(first["data"]["stepsRun"], 2);
+        assert!(runtime.state.read().unwrap().sessions.is_empty());
+        args["replayOnly"] = json!(true);
+        let replay = runtime.run_tool("workflow.run", &args);
+        assert_eq!(replay["evidence"]["stepsRun"], 0);
+        assert_eq!(replay["data"]["observationStops"], stops);
+        assert_eq!(replay["data"]["observationSessionIds"], first["data"]["observationSessionIds"]);
+    }
+
+    #[test]
+    fn workflow_failure_stops_continue_after_removal_error_and_skip_cleanup_leases() {
+        let mut resources = json!({
+            "observationSessionIds":{"0":"first", "1":"second"}, "observationCleanupSessionId":"lease"
+        }).as_object().unwrap().clone();
+        let mut receipts = JsonObject::new();
+        let pending = [0, 2, 1].into_iter().map(|source| WorkflowStep {
+            tool: "observe.stop".into(), arguments: JsonObject::new(),
+            session_from_step: Some(source), window_from_step: None, always_run: true,
+        });
+        let mut stopped = Vec::new();
+        run_failure_stops(3, pending, &mut resources, &mut receipts, |args| {
+            stopped.push(args["sessionId"].clone());
+            let result = if stopped.len() == 1 {
+                json!({"ok":false,"error":{"code":"provider_unavailable","message":"private"},
+                    "evidence":{"releasedBuffers":false,"nativeHandlerRemovalAcknowledged":false}})
+            } else {
+                json!({"ok":true,"data":{"stopped":true},"evidence":{"releasedBuffers":true,
+                    "nativeHandlerRemovalAcknowledged":true,"nativeUiaEvents":{"status":"private"}}})
+            };
+            result.as_object().unwrap().clone()
+        });
+        assert_eq!(stopped, [json!("first"), json!("second")]);
+        assert_eq!(resources["observationStops"], json!({
+            "3":{"sessionFromStep":0,"afterFailure":true,"ok":false,"releasedBuffers":false,
+                "nativeHandlerRemovalAcknowledged":false,"errorCode":"provider_unavailable"},
+            "5":{"sessionFromStep":1,"afterFailure":true,"ok":true,"releasedBuffers":true,
+                "nativeHandlerRemovalAcknowledged":true}
+        }));
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(receipts["3"]["result"]["ok"], false);
+        assert!(receipts["5"]["result"].get("data").is_none());
     }
 
     #[test]

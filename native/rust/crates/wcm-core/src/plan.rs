@@ -956,6 +956,7 @@ pub struct WorkflowStep {
     pub arguments: JsonObject,
     pub session_from_step: Option<usize>,
     pub window_from_step: Option<usize>,
+    pub always_run: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1040,7 +1041,7 @@ pub fn build_workflow_plan_checked(
             ));
         };
         for key in obj.keys() {
-            if !matches!(key.as_str(), "tool" | "arguments" | "sessionFromStep" | "windowFromStep") {
+            if !matches!(key.as_str(), "tool" | "arguments" | "sessionFromStep" | "windowFromStep" | "alwaysRun") {
                 return Err(WorkflowPlanError::new(
                     format!("$.steps[{step_idx}].{key}"),
                     format!("Unsupported workflow step field '{key}'."),
@@ -1102,7 +1103,15 @@ pub fn build_workflow_plan_checked(
                 Some(index as usize)
             }
         };
-        steps.push(WorkflowStep { tool, arguments, session_from_step, window_from_step });
+        let always_run = match obj.get("alwaysRun") {
+            None => false,
+            Some(Value::Bool(flag)) if tool == "observe.stop" && session_from_step.is_some() => *flag,
+            Some(_) => return Err(WorkflowPlanError::new(
+                format!("$.steps[{step_idx}].alwaysRun"),
+                "alwaysRun must be a boolean on an observe.stop step with sessionFromStep.",
+            )),
+        };
+        steps.push(WorkflowStep { tool, arguments, session_from_step, window_from_step, always_run });
     }
 
     let mut applied_patch_count = 0usize;
@@ -1246,6 +1255,9 @@ pub fn build_workflow_plan_checked(
             }
             if let Some(source) = s.window_from_step {
                 item["windowFromStep"] = json!(source);
+            }
+            if s.always_run {
+                item["alwaysRun"] = json!(true);
             }
             item
         })
@@ -1520,6 +1532,37 @@ mod tests {
         ] {
             let err = plan(json!({"steps":steps})).unwrap_err();
             assert_eq!(err.input_path, format!("$.steps[{index}].sessionFromStep"), "{steps}");
+        }
+    }
+
+    #[test]
+    fn workflow_always_run_is_opt_in_and_cannot_redirect_cleanup() {
+        let plan = |args: Value| build_workflow_plan_checked(args.as_object().unwrap());
+        let start = json!({"tool":"observe.start"});
+        let stop = json!({"tool":"observe.stop", "sessionFromStep":0, "alwaysRun":true});
+        let mut args = json!({"steps":[start, stop]});
+        let marked = plan(args.clone()).unwrap().current_plan_id;
+        args["steps"][1]["alwaysRun"] = json!(false);
+        let disabled = plan(args.clone()).unwrap().current_plan_id;
+        args["steps"][1].as_object_mut().unwrap().remove("alwaysRun");
+        assert_eq!(plan(args).unwrap().current_plan_id, disabled);
+        assert_ne!(marked, disabled);
+        for step in [
+            json!({"tool":"observe.stop", "sessionFromStep":0, "alwaysRun":"true"}),
+            json!({"tool":"observe.stop", "sessionFromStep":0, "alwaysRun":null}),
+            json!({"tool":"observe.stop", "arguments":{"sessionId":"other"}, "alwaysRun":true}),
+            json!({"tool":"observe.events", "sessionFromStep":0, "alwaysRun":true}),
+            json!({"tool":"health", "alwaysRun":false}),
+        ] {
+            let error = plan(json!({"steps":[start, step]})).unwrap_err();
+            assert_eq!(error.input_path, "$.steps[1].alwaysRun");
+        }
+        for (patch, path) in [
+            (json!({"stepIndex":0,"arguments":{"requestKey":"existing"}}), "$.steps[1].sessionFromStep"),
+            (json!({"stepIndex":1,"arguments":{"sessionId":"other"}}), "$.steps[1].arguments.sessionId"),
+        ] {
+            let err = plan(json!({"steps":[start, stop],"recoveryPatches":[patch]})).unwrap_err();
+            assert_eq!(err.input_path, path);
         }
     }
 

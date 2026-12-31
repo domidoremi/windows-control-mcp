@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.26.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.27.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -120,12 +120,16 @@ With `workflow.run` enabled (off by default), set `sessionFromStep` to the zero-
     {"tool": "observe.start", "arguments": {"includeWindowSummary": false}},
     {"tool": "observe.snapshot", "sessionFromStep": 0, "arguments": {"cachedOnly": true}},
     {"tool": "observe.events", "sessionFromStep": 0, "arguments": {"cachedOnly": true}},
-    {"tool": "observe.stop", "sessionFromStep": 0}
+    {"tool": "observe.stop", "sessionFromStep": 0, "alwaysRun": true}
   ]
 }
 ```
 
-`dryRun: true` previews `data.sessionBindings`. On execution, `evidence.stepReceipts` includes read cursors (`eventCursor` or `nextCursor`), not the full event list. Schedule `observe.stop` explicitly. A failure skips later steps, including stop. Use `evidence.observationSessionIds` (or `evidence.priorFailure.observationSessionIds` on a refused retry) to stop any remaining sessions. IDs are historical; replay does not reopen sessions.
+Only `observe.stop` with `sessionFromStep` accepts the boolean `alwaysRun` (default `false`). Setting it to `true` changes the `planId`. With `dryRun: true`, `data.sessionBindings` shows all session references and `data.alwaysRunStops` maps marked stops to their starts (`{"3":0}` here).
+
+After a failure, only pending marked stops whose starts succeeded in this run are attempted, once each. The original failure stands. If step 1 fails here, step 2 is skipped and step 3 still runs: `stepsRun` is 3. `evidence.stepReceipts` keeps the original indices and read cursors (`eventCursor` or `nextCursor`), not the full event list.
+
+Check `observationStops` by stop index in `data` on success, `evidence` on failure, the audit `summary`, or `evidence.priorFailure` on a refused retry. Each attempted marked stop records `afterFailure` and its outcome. If release is unconfirmed, check `releasedBuffers` and, when present, `nativeHandlerRemovalAcknowledged`. Retry only `observe.stop` with `observationSessionIds[source]` from the start index. A failed start’s `observationCleanupSessionId` requires separate cleanup. Idempotent replay never reopens sessions or repeats stops.
 
 Preflight checks the steps after recovery patches, before any step runs. Do not combine `cachedOnly: true` with `refresh: true` or `includeFrameDiff: true`. A frame comparison using `sessionFromStep` requires a `windowHandleHash` on the snapshot or its referenced start (including `hints.windowHandleHash`), or `windowFromStep` on the start. Only frame comparisons allow `background_wake`.
 
