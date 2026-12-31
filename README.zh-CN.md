@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.31.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.31.2](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -148,6 +148,8 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 只有带 `sessionFromStep` 的 `observe.stop` 步骤可指定布尔值 `alwaysRun`（默认 `false`）。设为 `true` 会改变 `planId`。使用 `dryRun: true` 时，`data.sessionBindings` 显示全部会话引用，`data.alwaysRunStops` 将标记的停止步骤索引映射到启动步骤索引（本例为 `{"3":0}`）。
 
 中途失败后，仅当引用的会话在本次运行中启动成功，才会尝试尚未执行的 `alwaysRun: true` 停止步骤。每步只尝试一次，原始失败不变。本例中，若步骤 1 失败，则跳过步骤 2，仍执行步骤 3，`stepsRun` 为 3。`evidence.stepReceipts` 保留原始索引和读取游标（`eventCursor` 或 `nextCursor`），不含完整事件列表。
+
+读取已有会话时，用 `arguments.sessionId` 代替 `sessionFromStep`。摘要和标准响应的 `evidence.stepReceipts` 均保留相同的游标。续读 `observe.events` 时，将 `nextCursor` 作为下一次的 `cursor`。若 `missedEvents` 大于 0，请刷新快照后再依赖增量变化。
 
 按停止步骤索引查看 `observationStops`：成功时在 `data`，失败时在 `evidence`，审计中在 `summary`，重试被拒时在 `evidence.priorFailure`。每个已尝试的标记步骤都记录 `afterFailure` 和停止结果。检查 `releasedBuffers` 和可用时的 `nativeHandlerRemovalAcknowledged`；若未确认释放，按启动步骤索引取 `observationSessionIds[source]`，仅重试 `observe.stop`。启动失败留下的 `observationCleanupSessionId` 须单独清理。幂等重放不会重新创建会话或再次停止。
 
