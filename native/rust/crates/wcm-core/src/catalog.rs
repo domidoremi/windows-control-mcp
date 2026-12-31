@@ -184,13 +184,23 @@ fn resolve_schema() -> JsonObject {
     schema
 }
 
-// Image templates have separate region semantics. Only constrain OCR queries here.
+// Image templates have separate region semantics.
 fn ocr_region_constraint(field: &str, values: [&str; 2]) -> Value {
     let mut region = CAPTURE_REGION_SCHEMA.clone();
     region.insert("description".into(), json!("OCR only: recognize this rectangle in physical pixels from the captured frame's top left. The full frame is captured first. Out-of-bounds or all-black regions cannot confirm absence. occurrence and matchCount apply within ocrRegion. frameBounds remain relative to the whole frame; bounds use screen coordinates."));
     json!({
         "if":{"required":[field], "properties":{(field):{"enum":values}}},
         "then":{"properties":{"query":{"properties":{"region":region}}}}
+    })
+}
+
+fn wait_region_constraint() -> Value {
+    let mut region = CAPTURE_REGION_SCHEMA.clone();
+    region.insert("description".into(), json!("frame_changed only: compare this rectangle in physical pixels from each captured frame's top left. Capture still covers the full window. Both frames must contain the entire rectangle. diff.sampledPixels is its area; diff.changedBounds stays relative to the full frame. frameRegion reports the selected rectangle."));
+    json!({
+        "if":{"required":["condition"], "properties":{"condition":{"const":"frame_changed"}}},
+        "then":{"properties":{"query":{"properties":{"region":region}}}},
+        "else":ocr_region_constraint("condition", ["text_present", "text_absent"])
     })
 }
 
@@ -503,7 +513,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                         "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 30000, "default": 3000 },
                         "intervalMs": { "type": "integer", "minimum": 50, "maximum": 2000, "default": 200, "description": "Polling interval, or minimum delay between native-triggered condition reads; not the UIA scan budget." },
                         "eventFallbackMs": { "type": "integer", "minimum": 50, "maximum": 10000, "default": 2000, "description": "Periodic condition recheck when sessionId selects native waiting; must be at least intervalMs. Missing UIA signals never prove unchanged state or content absence." },
-                        "minChangeRatio": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "default": 0.01, "description": "Minimum changed pixel fraction for frame_changed. A smaller nonzero fraction still reports visualChangeObserved=true for that sample. A resize qualifies without a pixel diff. visualChangeObservedDuringWait records any change across valid comparisons, or null if none could be compared. Only an omitted field uses 0.01. Invalid types or values outside 0.0001..=1.0 are rejected before capture, wake or native-session admission. Other conditions do not use this threshold, but an explicitly invalid value is still rejected." },
+                        "minChangeRatio": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "default": 0.01, "description": "Minimum changed pixel fraction for frame_changed. A smaller nonzero fraction still reports visualChangeObserved=true for that sample. With query.region the fraction uses only selected pixels and a resize alone does not qualify. Without a region a resize qualifies without a pixel diff. visualChangeObservedDuringWait records any change across valid comparisons, or null if none could be compared. Only an omitted field uses 0.01. Invalid types or values outside 0.0001..=1.0 are rejected before capture, wake or native-session admission. Other conditions do not use this threshold, but an explicitly invalid value is still rejected." },
                         "channelThreshold": { "type": "integer", "minimum": 1, "maximum": 255, "default": 16, "description": "A pixel counts as changed when any RGB channel differs by at least this value. Alpha is ignored. For comparable frames, evidence.diff reports both thresholds and the measured changedRatio." }
                     }),
                     &["condition"],
@@ -545,7 +555,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                                 "properties": {"condition":{"enum":["uia_present", "uia_absent"]}}
                             },
                             "then": {"properties":{"query": &*UIA_QUERY_SCHEMA}},
-                            "else": ocr_region_constraint("condition", ["text_present", "text_absent"])
+                            "else": wait_region_constraint()
                         }
                     }),
                 );

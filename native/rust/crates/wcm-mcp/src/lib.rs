@@ -1970,7 +1970,7 @@ mod tests {
     }
 
     #[test]
-    fn ocr_region_is_checked_in_direct_calls_and_patched_workflows() {
+    fn ocr_and_frame_regions_are_checked_in_direct_calls_and_patched_workflows() {
         let dir = WorkflowAuditDir::new();
         let runtime = Runtime::new(dir.runtime_env());
         let server = Server::new(&runtime);
@@ -1981,6 +1981,7 @@ mod tests {
             ("target.resolve", json!({"kind":"text","query":query}), "query"),
             ("observe.waitFor", json!({"condition":"text_present","query":query}), "query"),
             ("observe.waitFor", json!({"condition":"text_absent","query":query}), "query"),
+            ("observe.waitFor", json!({"condition":"frame_changed","query":query}), "query"),
             ("automation.step", json!({"resolve":{"kind":"ocr","query":query}}), "resolve.query"),
         ] {
             let definition = wcm_core::tool_by_name(tool).unwrap();

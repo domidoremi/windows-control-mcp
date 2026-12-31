@@ -850,7 +850,30 @@ pub fn compute_frame_diff(
         };
     }
 
+    let stride = (width as usize).saturating_mul(4);
+    diff_rows(
+        a_rgba[..max_pixels * 4].chunks(stride).zip(b_rgba[..max_pixels * 4].chunks(stride)),
+        0, 0, channel_threshold,
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn compute_region_diff(
+    a: &crate::providers::screenshot::InMemoryFrame,
+    b: &crate::providers::screenshot::InMemoryFrame,
+    region: crate::providers::screenshot::CaptureRegion,
+    channel_threshold: u8,
+) -> Result<FrameDiff, ProviderError> {
+    let rows = region.rows(a)?.zip(region.rows(b)?);
+    Ok(diff_rows(rows, region.left, region.top, channel_threshold))
+}
+
+fn diff_rows<'a>(
+    rows: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    left: u32, top: u32, channel_threshold: u8,
+) -> FrameDiff {
     let thresh = channel_threshold as u32;
+    let mut sampled = 0u64;
     let mut changed_pixels: u64 = 0;
     let mut total_abs_diff: u64 = 0;
     let mut min_x = u32::MAX;
@@ -858,25 +881,25 @@ pub fn compute_frame_diff(
     let mut max_x = 0u32;
     let mut max_y = 0u32;
 
-    for idx in 0..max_pixels {
-        let off = idx * 4;
-        let dr = (a_rgba[off] as i32 - b_rgba[off] as i32).unsigned_abs();
-        let dg = (a_rgba[off + 1] as i32 - b_rgba[off + 1] as i32).unsigned_abs();
-        let db = (a_rgba[off + 2] as i32 - b_rgba[off + 2] as i32).unsigned_abs();
-        total_abs_diff += (dr + dg + db) as u64;
-        let max_ch = dr.max(dg).max(db);
-        if max_ch >= thresh {
-            changed_pixels += 1;
-            let x = (idx as u32) % width;
-            let y = (idx as u32) / width;
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x);
-            max_y = max_y.max(y);
+    for (row, (a, b)) in rows.enumerate() {
+        let y = top + row as u32;
+        sampled += (a.len() / 4) as u64;
+        for (column, (a, b)) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).enumerate() {
+            let dr = u32::from(a[0].abs_diff(b[0]));
+            let dg = u32::from(a[1].abs_diff(b[1]));
+            let db = u32::from(a[2].abs_diff(b[2]));
+            total_abs_diff += u64::from(dr + dg + db);
+            if dr.max(dg).max(db) >= thresh {
+                changed_pixels += 1;
+                let x = left + column as u32;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
         }
     }
 
-    let sampled = max_pixels as u64;
     let changed_ratio = changed_pixels as f64 / sampled as f64;
     let mean_abs_diff = total_abs_diff as f64 / (sampled as f64 * 3.0);
     let changed_bounds = if changed_pixels > 0 {
@@ -2480,6 +2503,21 @@ mod tests {
         assert!(find_template_in_frame(
             &frame, 80, 50, &template, size, size, 1.0, Some((0, 0, 36, 40)),
         ).unwrap().matched.is_none());
+    }
+
+    #[test]
+    fn compute_frame_diff_counts_only_complete_pixels_across_partial_rows() {
+        let a = [0; 24];
+        let mut b = [0; 19];
+        b[3] = 255;
+        b[12] = 30;
+        b[16] = 255;
+        let diff = compute_frame_diff(&a, &b, 3, 2, 30);
+        assert_eq!(diff.sampled_pixels, 4);
+        assert_eq!(diff.changed_pixels, 1);
+        assert_eq!(diff.changed_bounds, Some((0, 1, 1, 1)));
+        assert_eq!(diff.mean_abs_diff, 2.5);
+        assert_eq!(compute_frame_diff(&a, &b, 0, 2, 1).sampled_pixels, 0);
     }
 
     #[test]

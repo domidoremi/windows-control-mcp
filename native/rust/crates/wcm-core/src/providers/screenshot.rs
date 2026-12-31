@@ -1253,25 +1253,43 @@ mod imp {
             Ok(())
         }
 
-        fn crop(self, frame: NormalizedBounds, rgba: &mut Vec<u8>) -> Result<NormalizedBounds, ProviderError> {
-            let outside = || {
-                let mut payload = JsonObject::new();
-                payload.insert("inputPath".into(), json!("$.region"));
-                payload.insert("degradedReason".into(), json!("capture_region_out_of_bounds"));
-                ProviderError::new("validation_failed", "Region must fit inside the captured window frame.", payload)
-            };
+        fn outside(path: &str) -> ProviderError {
+            let mut payload = JsonObject::new();
+            payload.insert("inputPath".into(), json!(path));
+            payload.insert("degradedReason".into(), json!("capture_region_out_of_bounds"));
+            ProviderError::new("validation_failed", "Region must fit inside the captured window frame.", payload)
+        }
+
+        fn check_frame(self, width: u32, height: u32, len: usize, path: &str) -> Result<(), ProviderError> {
             if self.width == 0 || self.height == 0
-                || self.left.checked_add(self.width).is_none_or(|end| end > frame.width)
-                || self.top.checked_add(self.height).is_none_or(|end| end > frame.height)
+                || self.left.checked_add(self.width).is_none_or(|end| end > width)
+                || self.top.checked_add(self.height).is_none_or(|end| end > height)
             {
-                return Err(outside());
+                return Err(Self::outside(path));
             }
-            let left = frame.left.checked_add_unsigned(self.left).ok_or_else(outside)?;
-            let top = frame.top.checked_add_unsigned(self.top).ok_or_else(outside)?;
-            let pixels = (frame.width as usize).checked_mul(frame.height as usize);
-            if pixels.and_then(|n| n.checked_mul(4)) != Some(rgba.len()) {
+            let pixels = (width as usize).checked_mul(height as usize);
+            if pixels.and_then(|n| n.checked_mul(4)) != Some(len) {
                 return Err(ProviderError::unavailable("Window RGBA length does not match frame dimensions."));
             }
+            Ok(())
+        }
+
+        pub(crate) fn validate_frame(self, frame: &InMemoryFrame) -> Result<(), ProviderError> {
+            self.check_frame(frame.width, frame.height, frame.rgba.len(), "$.query.region")
+        }
+
+        pub(crate) fn rows(self, frame: &InMemoryFrame) -> Result<impl Iterator<Item = &[u8]>, ProviderError> {
+            self.validate_frame(frame)?;
+            let start = self.left as usize * 4;
+            let end = start + self.width as usize * 4;
+            Ok(frame.rgba.chunks_exact(frame.width as usize * 4)
+                .skip(self.top as usize).take(self.height as usize).map(move |row| &row[start..end]))
+        }
+
+        fn crop(self, frame: NormalizedBounds, rgba: &mut Vec<u8>) -> Result<NormalizedBounds, ProviderError> {
+            self.check_frame(frame.width, frame.height, rgba.len(), "$.region")?;
+            let left = frame.left.checked_add_unsigned(self.left).ok_or_else(|| Self::outside("$.region"))?;
+            let top = frame.top.checked_add_unsigned(self.top).ok_or_else(|| Self::outside("$.region"))?;
             // Destination rows never start after their source; compact without a second frame allocation.
             let stride = frame.width as usize * 4;
             let row_bytes = self.width as usize * 4;
