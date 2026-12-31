@@ -616,6 +616,53 @@ mod tests {
     }
 
     #[test]
+    fn cargo_client_requires_the_launch_manifest_before_install_or_repair() -> Result<(), String> {
+        let root = make_temp_dir("client-manifest")?;
+        seed_rust_repo(&root)?;
+        let manifest = root.join("native").join("rust").join("Cargo.toml");
+        let config = root.join("client.json");
+        let backup = root.join("backups");
+        let install = InstallOptions {
+            root: Some(root.clone()), config_path: Some(config.clone()), backup_dir: Some(backup.clone()),
+            ..Default::default()
+        };
+        let check = ClientConfigOptions {
+            root: Some(root.clone()), config_path: Some(config.clone()), strict: true,
+            ..Default::default()
+        };
+        let template = install_client(install.clone())?.template.unwrap().to_string();
+        fs::remove_file(&manifest).map_err(|e| e.to_string())?;
+        let missing = check_client_config(check.clone());
+        assert_eq!(missing.config_status, "missing-config");
+        assert!(missing.next_actions.is_empty());
+        fs::write(&config, &template).map_err(|e| e.to_string())?;
+        for directory in [false, true] {
+            if directory {
+                fs::create_dir(&manifest).map_err(|e| e.to_string())?;
+            }
+            let report = check_client_config(check.clone());
+            assert!(!report.ok && report.server_entry.valid && report.has_windows_control_mcp);
+            assert_eq!(report.config_status, "server-missing");
+            assert!(report.issues.iter().any(|issue| issue.code == "cargo_workspace_missing"));
+            assert!(report.next_actions.is_empty());
+            for apply in [false, true] {
+                let err = install_client(InstallOptions { apply, ..install.clone() }).unwrap_err();
+                assert!(err.contains(&manifest.display().to_string()), "{err}");
+                assert_eq!(fs::read_to_string(&config).map_err(|e| e.to_string())?, template);
+                assert!(!backup.exists());
+            }
+        }
+        let binary = root.join("standalone.exe");
+        fs::write(&binary, b"fixture").map_err(|e| e.to_string())?;
+        let installed = install_client(InstallOptions {
+            apply: true, entrypoint_path: Some(binary.clone()), ..install
+        })?;
+        assert!(installed.changed && installed.args.is_empty());
+        assert!(check_client_config(ClientConfigOptions { entrypoint_path: Some(binary), ..check }).ok);
+        fs::remove_dir_all(root).map_err(|e| e.to_string())
+    }
+
+    #[test]
     fn client_config_accepts_dot_root_for_cargo_and_relative_override() -> Result<(), String> {
         let root = make_temp_dir("dot-root")?;
         seed_rust_repo(&root)?;
@@ -846,6 +893,14 @@ mod tests {
         assert_eq!(checked.expected_entry["env"]["WINDOWS_CONTROL_MCP_PROFILE"], "desktop-auto");
         assert_eq!(checked.automation_profile.as_deref(), Some("desktop-auto"));
         assert_eq!(checked.observed_entry.unwrap()["trustedFullAuto"], true);
+        fs::remove_file(&manifest).map_err(|e| e.to_string())?;
+        let missing = check_client_config(ClientConfigOptions {
+            root: Some(temp.clone()), client: "codex".to_owned(), config_path: Some(toml_path.clone()),
+            strict: true, ..Default::default()
+        });
+        assert!(!missing.ok && missing.has_windows_control_mcp);
+        assert_eq!(missing.config_status, "server-missing");
+        assert!(missing.issues.iter().any(|issue| issue.code == "cargo_workspace_missing"));
         assert_eq!(fs::read_to_string(&toml_path).map_err(|e| e.to_string())?, toml_body);
 
         let _ = fs::remove_dir_all(&temp);

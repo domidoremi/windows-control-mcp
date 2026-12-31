@@ -18,6 +18,12 @@ pub struct EntryPaths {
     pub binary_mode: bool,
 }
 
+impl EntryPaths {
+    pub(crate) fn missing_cargo_manifest(&self) -> bool {
+        !self.binary_mode && !self.manifest_path.is_file()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandSpec {

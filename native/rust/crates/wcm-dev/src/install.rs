@@ -266,6 +266,12 @@ pub fn install_client(options: InstallOptions) -> Result<InstallResult, String> 
         ));
     }
 
+    if entry_paths.missing_cargo_manifest() {
+        return Err(format!(
+            "Cargo launch requires a workspace Cargo.toml file at {}; check --root or specify the server executable with --entrypoint-path",
+            entry_paths.manifest_path.display()
+        ));
+    }
     let spec = command_spec(&entry_paths);
     let entry_value = json!({
         "command": spec.command,
