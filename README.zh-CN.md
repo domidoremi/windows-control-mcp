@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.43.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.44.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -199,6 +199,23 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 ```
 
 单独等待 `window_present` 时，找到一个确定匹配即可成功。使用 `windowFromStep` 时，如果匹配不唯一或搜索不完整，工作流会在等待步骤停止，不会继续轮询到只剩一个窗口。请查看等待回执的 `windowBindingSatisfied` 和 `result.evidence.searchComplete`。仅完整搜索会返回 `result.evidence.windowMatchCount`。
+
+### 截取匹配的窗口
+
+只需截图时，可以让 `screenshot.capture` 直接引用上面的列表或等待步骤，无需启动观察会话。截图步骤及其恢复补丁均不传 `targetId` 和 `windowHandleHash`。
+
+```json
+{
+  "dryRun": true,
+  "evidenceLevel": "standard",
+  "steps": [
+    {"tool":"window.list","arguments":{"processId":42,"titleExact":"Report"}},
+    {"tool":"screenshot.capture","windowFromStep":0}
+  ]
+}
+```
+
+替换筛选条件后，将 `dryRun` 改为 `false` 即可保存 PNG。工作流返回文件回执，不内嵌图片。请查看 `data.savedScreenshots["1"].fileName`、`captureReliable` 和 `pngPlaceholder`。默认的 `report_only` 不唤醒最小化窗口，此时保存的可能是占位图。
 
 ### 等待会话窗口中的控件
 

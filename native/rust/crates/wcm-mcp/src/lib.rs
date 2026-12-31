@@ -2608,6 +2608,52 @@ mod tests {
     }
 
     #[test]
+    fn workflow_window_capture_preflights_effective_selectors_before_any_dispatch() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let check = |args: &Value| {
+            let params = json!({"name":"workflow.run", "arguments":args});
+            let mut response = server.handle(json!(1), "tools/call", &params);
+            let result = response["result"]["structuredContent"].take();
+            assert_eq!(result["evidence"]["stepsRun"], 0, "{result}");
+            assert_eq!(result["evidence"]["dispatched"], false);
+            result
+        };
+        let mut args = json!({"dryRun":true, "evidenceLevel":"standard", "steps":[
+            {"tool":"window.list", "arguments":{"titleExact":"Report"}},
+            {"tool":"screenshot.capture", "windowFromStep":0, "arguments":{
+                "region":{"left":0,"top":0,"width":48,"height":16}
+            }}
+        ]});
+        let list = check(&args);
+        assert_eq!(list["data"]["windowBindings"], json!({"1":0}), "{list}");
+        args["steps"][0] = json!({"tool":"observe.waitFor", "arguments":{
+            "condition":"window_present", "query":{"className":"Report"}
+        }});
+        let wait = check(&args);
+        assert_eq!(wait["data"]["windowBindings"], json!({"1":0}), "{wait}");
+        for field in ["targetId", "windowHandleHash"] {
+            let mut conflict = args.clone();
+            conflict["recoveryPatches"] = json!([{"stepIndex":1,"arguments":{(field):"other"}}]);
+            let path = format!("$.steps[1].arguments.{field}");
+            assert_eq!(check(&conflict)["evidence"]["inputPath"], path);
+            conflict["steps"][1]["arguments"][field] = json!("other");
+            conflict.as_object_mut().unwrap().remove("recoveryPatches");
+            assert_eq!(check(&conflict)["evidence"]["inputPath"], path);
+        }
+        args["steps"][0] = json!({"tool":"health"});
+        args["steps"][1] = json!({"tool":"screenshot.capture"});
+        assert_eq!(check(&args)["evidence"]["inputPath"], "$.steps[1].arguments.windowHandleHash");
+        for field in ["targetId", "windowHandleHash"] {
+            args["steps"][1]["arguments"] = json!({(field):"fixture"});
+            assert_eq!(check(&args)["ok"], true);
+            args["steps"][1]["arguments"][field] = json!("  ");
+            assert_eq!(check(&args)["evidence"]["inputPath"], format!("$.steps[1].arguments.{field}"));
+        }
+    }
+
+    #[test]
     fn workflow_previews_filtered_window_bindings_and_rejects_conflicting_scopes() {
         let audit_dir = WorkflowAuditDir::new();
         let runtime = Runtime::new(audit_dir.runtime_env());

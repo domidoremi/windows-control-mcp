@@ -1105,8 +1105,8 @@ pub fn build_workflow_plan_checked(
             None => None,
             Some(value) => {
                 let path = format!("$.steps[{step_idx}].windowFromStep");
-                if tool != "observe.start" {
-                    return Err(WorkflowPlanError::new(path, "Only observe.start accepts windowFromStep."));
+                if !matches!(tool.as_str(), "observe.start" | "screenshot.capture") {
+                    return Err(WorkflowPlanError::new(path, "Only observe.start and screenshot.capture accept windowFromStep."));
                 }
                 let Some(index) = integral_json_i64(value, 0..=(step_idx as i64 - 1)) else {
                     return Err(WorkflowPlanError::new(
@@ -1215,6 +1215,12 @@ pub fn build_workflow_plan_checked(
                     "Reference an earlier filtered window.list or observe.waitFor with condition=window_present.",
                 ));
             }
+            if step.tool == "screenshot.capture" && step.arguments.contains_key("targetId") {
+                return Err(WorkflowPlanError::new(
+                    format!("$.steps[{index}].arguments.targetId"),
+                    "Omit targetId when windowFromStep selects the capture window.",
+                ));
+            }
             if step.arguments.contains_key("requestKey") {
                 return Err(WorkflowPlanError::new(
                     format!("$.steps[{index}].arguments.requestKey"),
@@ -1233,7 +1239,7 @@ pub fn build_workflow_plan_checked(
                 if value.is_some() {
                     return Err(WorkflowPlanError::new(
                         format!("$.steps[{index}].arguments.{field}"),
-                        "Omit window hashes when the observation window comes from windowFromStep.",
+                        "Omit window hashes when windowFromStep selects the window.",
                     ));
                 }
             }
