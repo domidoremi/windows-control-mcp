@@ -2901,6 +2901,46 @@ mod tests {
     }
 
     #[test]
+    fn target_list_and_resolve_preserve_unknown_uia_states_through_cached_preview() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let list = crate::catalog::tool_by_name("target.list").unwrap();
+        let resolve = crate::catalog::tool_by_name("target.resolve").unwrap();
+        let window = json!({"windowHandleHash":"fixture"});
+        for (rid, (listed_enabled, listed_offscreen), (resolved_enabled, resolved_offscreen)) in [
+            ("a", (None, Some(false)), (Some(false), None)),
+            ("b", (Some(false), None), (None, Some(false))),
+        ] {
+            let listed = runtime.target_list(&list, crate::result::now_ms(), &window, |_, _, _, _, _| {
+                let row = json!({"runtimeIdHash":rid, "isEnabled":listed_enabled, "isOffscreen":listed_offscreen});
+                Ok((vec![row], JsonObject::new()))
+            });
+            let row = &listed["data"]["controls"][0];
+            assert_eq!(row.get("isEnabled"), Some(&json!(listed_enabled)));
+            assert_eq!(row.get("isOffscreen"), Some(&json!(listed_offscreen)));
+            let id = format!("uia:{rid}");
+            assert!(runtime.get_target(&id).is_none());
+
+            // The live read can differ from discovery. Only the resolved snapshot is cached.
+            let args = json!({"kind":"uia", "windowHandleHash":"fixture", "query":{"runtimeIdHash":row["runtimeIdHash"]}});
+            let resolved = runtime.target_resolve_with_uia_provider(
+                &resolve, crate::result::now_ms(), args.as_object().unwrap(), |query, _| {
+                    assert_eq!(query["runtimeIdHash"], rid);
+                    Ok(json!({"target":{"targetId":id, "runtimeIdHash":rid,
+                        "isEnabled":resolved_enabled, "isOffscreen":resolved_offscreen}}).as_object().unwrap().clone())
+                },
+            );
+            assert_eq!(resolved["ok"], true, "{resolved:?}");
+            let target = &resolved["data"]["target"];
+            assert_eq!(target.get("isEnabled"), Some(&json!(resolved_enabled)));
+            assert_eq!(target.get("isOffscreen"), Some(&json!(resolved_offscreen)));
+            let stored_at = runtime.cached_target(&id).unwrap().stored_at;
+            let preview = runtime.run_tool("target.preview", &json!({"targetId":id}));
+            assert_eq!(&preview["data"]["target"], target);
+            assert_eq!(runtime.cached_target(&id).unwrap().stored_at, stored_at);
+        }
+    }
+
+    #[test]
     fn target_list_next_offset_survives_summary_without_control_labels() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let tool = crate::catalog::tool_by_name("target.list").unwrap();
