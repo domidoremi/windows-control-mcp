@@ -127,6 +127,8 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 2. `target.list` — `{"windowHandleHash":"<windowHandleHash>","controlType":"Button","evidenceLevel":"standard"}`。从 `data.controls` 选择控件。
 3. `target.resolve` — 如果该控件有 `runtimeIdHash`，在同一窗口内用它定位：`{"kind":"uia","windowHandleHash":"<windowHandleHash>","query":{"runtimeIdHash":"<runtimeIdHash>"},"evidenceLevel":"standard"}`。
 
+按 `runtimeIdHash` 定位且省略 `index` 或设为 `0` 时，`target.resolve` 会跳过无法读取标识的控件。之后命中指定标识时，标准模式的 `evidence` 返回 `searchComplete=false` 和 `providerReadError`。未命中时不能据此判定目标不存在。`index` 非零时，遇到无法读取标识的候选项即停止，以免选错序号。
+
 如果 `target.resolve` 返回 `stale_target` 且 `uiaFailureStage="target_readback"`，表示搜索命中后，回读时某个筛选条件已不匹配或无法确认。用 `evidenceLevel="standard"` 查看 `evidence.mismatchedSelector`。重新调用同一窗口的 `target.list`，确认控件后再定位。
 
 `target.list` 必须显式指定窗口，只列出其后代控件，不读取 UIA `Value`、不执行动作、不缓存目标或生成 `targetId`。可选的 `controlType` 按完整名称匹配，忽略 ASCII 大小写。`limit` 范围为 1–50（默认 20），`timeoutMs` 范围为 50–5000（默认 1000）。
