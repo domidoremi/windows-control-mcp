@@ -242,17 +242,18 @@ mod imp {
             .unwrap_or_default();
         let ctrl_type = unsafe { el.CurrentControlType() }
             .map(control_type_name)
-            .unwrap_or("Control");
+            .ok();
+        query.check_properties(&automation_id, ctrl_type, &class_name)?;
         let rect = unsafe { el.CurrentBoundingRectangle() }.unwrap_or_default();
         let is_enabled = unsafe { el.CurrentIsEnabled() }.is_ok_and(|b| b.as_bool());
         let is_offscreen = unsafe { el.CurrentIsOffscreen() }.is_ok_and(|b| b.as_bool());
         let runtime_id_hash = element_runtime_id_hash(el)?;
-        let patterns = supported_patterns(el);
 
         let mut target = JsonObject::new();
         query.bind_identity(&mut target, &runtime_id_hash, &name)?;
+        let patterns = supported_patterns(el);
         target.insert("automationId".to_string(), json!(automation_id));
-        target.insert("controlType".to_string(), json!(ctrl_type));
+        target.insert("controlType".to_string(), json!(ctrl_type.unwrap_or("Control")));
         target.insert("className".to_string(), json!(class_name));
         target.insert(
             "windowHandleHash".to_string(),
@@ -414,17 +415,36 @@ mod imp {
                 || self.runtime_id_hash.is_some()
         }
 
+        // UIA reads after traversal can observe a different control. Recheck the
+        // requested fields before binding the returned values to a cached target.
+        fn check_properties(
+            &self, automation_id: &str, control_type: Option<&str>, class_name: &str,
+        ) -> Result<(), ProviderError> {
+            for (field, requested, actual) in [
+                ("automationId", self.automation_id, Some(automation_id)),
+                ("controlType", self.control_type, control_type),
+                ("className", self.class_name, Some(class_name)),
+            ] {
+                if let Some(expected) = requested
+                    && actual.is_none_or(|value| !value.eq_ignore_ascii_case(expected))
+                {
+                    return Err(stale_selector(field));
+                }
+            }
+            Ok(())
+        }
+
         fn bind_identity(
             &self, target: &mut JsonObject, runtime_id_hash: &str, name: &str,
         ) -> Result<(), ProviderError> {
+            if self.runtime_id_hash.is_some_and(|expected| !runtime_id_hash.eq_ignore_ascii_case(expected)) {
+                return Err(stale_selector("runtimeIdHash"));
+            }
+            if !self.matches_name(name) {
+                return Err(stale_selector(if self.exact_name { "nameExact" } else { "name" }));
+            }
             let mut id = format!("uia:{runtime_id_hash}");
             if self.exact_name {
-                // CurrentName is read again after traversal. Never bind a renamed element.
-                if !self.matches_name(name) {
-                    return Err(uia_error(
-                        "stale_target", "UIA name changed or became unavailable during lookup.", "find",
-                    ));
-                }
                 // A later lookup on the same runtime ID must not replace this name constraint.
                 id.push_str(":exact:");
                 id.push_str(&hash_text_16(name));
@@ -498,6 +518,15 @@ mod imp {
             }
             Ok(true)
         }
+    }
+
+    fn stale_selector(field: &str) -> ProviderError {
+        let mut error = uia_error(
+            "stale_target", format!("UIA {field} changed or became unavailable during lookup."), "find",
+        );
+        error.payload.insert("targetResolved".into(), json!(false));
+        error.payload.insert("mismatchedSelector".into(), json!(field));
+        error
     }
 
     struct TraversalBudget<F> {
@@ -2626,6 +2655,56 @@ mod imp {
             let query = UiaQuery::selection_item("選択 中文").unwrap();
             assert!(query.matches_name("選択 中文"));
             assert!(!query.matches_name("選択 中文 suffix"));
+        }
+
+        #[test]
+        fn uia_query_rejects_runtime_id_drift_even_when_the_exact_label_is_unchanged() {
+            for input in [json!({"runtimeIdHash":"A"}), json!({"runtimeIdHash":"A", "nameExact":"Save"})] {
+                let query = UiaQuery::from_object(input.as_object().unwrap()).unwrap();
+                let mut target = JsonObject::new();
+                let err = query.bind_identity(&mut target, "B", "Save").unwrap_err();
+                assert_eq!(err.code, "stale_target");
+                assert_eq!(err.payload["mismatchedSelector"], "runtimeIdHash");
+                assert!(target.is_empty());
+                query.bind_identity(&mut target, "a", "Save").unwrap();
+                assert_eq!(target["runtimeIdHash"], "a");
+                let action = target_to_action_query(&target);
+                let refind = UiaQuery::from_object(&action).unwrap();
+                assert_eq!(refind.runtime_id_hash, Some("a"));
+                let err = refind.bind_identity(&mut JsonObject::new(), "B", "Save").unwrap_err();
+                assert_eq!(err.code, "stale_target");
+            }
+        }
+
+        #[test]
+        fn uia_query_checks_readback_before_using_fallbacks_or_binding_a_name() {
+            let input = json!({
+                "automationId":"ID", "className":"WinButton", "controlType":"Button", "name":"save",
+            });
+            let query = UiaQuery::from_object(input.as_object().unwrap()).unwrap();
+            query.check_properties("id", Some("BUTTON"), "winbutton").unwrap();
+            for (id, kind, class, field) in [
+                ("Other", Some("Button"), "WinButton", "automationId"),
+                ("ID", Some("Edit"), "WinButton", "controlType"),
+                ("ID", Some("Button"), "", "className"),
+            ] {
+                let err = query.check_properties(id, kind, class).unwrap_err();
+                assert_eq!(err.code, "stale_target");
+                assert_eq!(err.payload["mismatchedSelector"], field);
+                assert_eq!(err.payload["targetResolved"], false);
+            }
+            let mut target = JsonObject::new();
+            let err = query.bind_identity(&mut target, "rid", "Cancel").unwrap_err();
+            assert_eq!(err.payload["mismatchedSelector"], "name");
+            assert!(target.is_empty());
+            query.bind_identity(&mut target, "rid", "Save as").unwrap();
+            assert_eq!(target["name"], "Save as");
+
+            // A failed CurrentControlType read is not a match for the display fallback.
+            let generic = UiaQuery { control_type: Some("Control"), ..Default::default() };
+            assert_eq!(generic.check_properties("", None, "").unwrap_err().code, "stale_target");
+            generic.check_properties("", Some("Control"), "").unwrap();
+            UiaQuery::default().check_properties("", None, "").unwrap();
         }
 
         #[test]

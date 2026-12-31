@@ -370,6 +370,8 @@ impl Runtime {
                             } else {
                                 "No controls were searched. Check window responsiveness and uiaSearchTiming. timeoutMs is already at its maximum (5000)."
                             }
+                        } else if err.code == "stale_target" {
+                            "The control changed during lookup. Inspect mismatchedSelector, refresh target.list in the same window and resolve the intended control again."
                         } else {
                             "Verify the UIA selector or target windowHandleHash and retry."
                         };
@@ -3040,6 +3042,27 @@ mod tests {
             assert_eq!(result["evidence"]["timeoutScope"], "uia_search");
             assert!(runtime.state.read().unwrap().targets.is_empty());
         }
+    }
+
+    #[test]
+    fn target_resolve_exposes_stale_readback_without_caching_a_replacement() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("target.resolve").unwrap();
+        let args = json!({"kind":"uia", "query":{"runtimeIdHash":"A"}});
+        let result = runtime.target_resolve_with_uia_provider(
+            &tool, crate::result::now_ms(), args.as_object().unwrap(), |_, _| {
+                Err(ProviderError::new("stale_target", "UIA runtime ID changed.", json!({
+                    "uiaFailureStage":"target_readback", "mismatchedSelector":"runtimeIdHash",
+                    "targetResolved":false, "dispatched":false,
+                }).as_object().unwrap().clone()))
+            },
+        );
+        assert_eq!(result["error"]["code"], "stale_target");
+        assert!(result["error"]["nextAction"].as_str().unwrap().contains("target.list"));
+        assert_eq!(result["evidence"]["mismatchedSelector"], "runtimeIdHash");
+        assert_eq!(result["evidence"]["uiaFailureStage"], "target_readback");
+        assert_eq!(result["evidence"]["dispatched"], false);
+        assert!(runtime.state.read().unwrap().targets.is_empty());
     }
 
     #[test]
