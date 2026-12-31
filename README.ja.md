@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.46.2](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.47.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -209,6 +209,22 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 ```
 
 `window_present` 単独では確実な一致が 1 件あれば成功します。`windowFromStep` で参照した場合、複数一致または検索未完了なら待機ステップで停止し、1 件になるまでポーリングを続けません。待機レシートの `windowBindingSatisfied` と `result.evidence.searchComplete` を確認してください。`result.evidence.windowMatchCount` は検索完了時のみ返されます。
+
+### セッションを作成せずにコントロールを待つ
+
+次の `workflow.run` のプレビューで、最初のステップで見つけたウィンドウを次のステップがポーリングすることを確認できます。プロセス ID、タイトル、自動化 ID を置き換え、`dryRun` を `false` にすると「保存」ボタンが有効になるまで待ちます。
+
+```json
+{
+  "dryRun": true, "evidenceLevel": "standard",
+  "steps": [
+    {"tool":"observe.waitFor","arguments":{"condition":"window_present","query":{"processId":42,"titleExact":"Report"}}},
+    {"tool":"observe.waitFor","windowFromStep":0,"arguments":{"condition":"uia_enabled","query":{"automationId":"save"}}}
+  ]
+}
+```
+
+参照先にはオフセット 0 から始まるフィルター付きの `window.list` または `window_present` の待機を指定します。検索が完了し、一致が 1 件のときだけ次に進みます。ウィンドウを参照する `observe.waitFor` は UIA、テキスト、画像、`frame_changed` に対応します。`windowHandleHash`（`query` 内も含む）、`sessionId`、`sessionFromStep` は省略します。ネイティブイベント通知が必要な場合は上記のセッションを使用します。
 
 ### 一致したウィンドウをキャプチャする
 
