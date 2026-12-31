@@ -10,6 +10,7 @@ pub(crate) fn parse_index(value: &serde_json::Value) -> Result<usize, &'static s
 #[derive(Default)]
 pub(crate) struct ControlFilter<'a> {
     pub control_type: Option<&'a str>,
+    pub automation_id: Option<&'a str>,
     pub name: Option<&'a str>,
     pub exact_name: bool,
     pub is_enabled: Option<bool>,
@@ -1171,7 +1172,8 @@ mod imp {
             &mut self, kind: &str, budget: &mut TraversalBudget<F>,
             mut flag: impl FnMut(UIA_PROPERTY_ID) -> Option<bool>,
             read_name: impl FnOnce(&mut TraversalBudget<F>) -> Result<Option<ValueSample>, ProviderError>,
-            read: impl FnOnce(&mut TraversalBudget<F>, Option<BSTR>) -> Result<Option<JsonObject>, ProviderError>,
+            read_automation_id: impl FnOnce(&mut TraversalBudget<F>) -> Result<Option<ValueSample>, ProviderError>,
+            read: impl FnOnce(&mut TraversalBudget<F>, Option<BSTR>, Option<BSTR>) -> Result<Option<JsonObject>, ProviderError>,
         ) -> Result<bool, ProviderError> {
             if self.filter.control_type.is_some_and(|expected| !kind.eq_ignore_ascii_case(expected)) {
                 return Ok(false);
@@ -1201,6 +1203,20 @@ mod imp {
                     }
                 }
             }
+            let mut matched_automation_id = None;
+            if let Some(expected) = self.filter.automation_id {
+                match read_automation_id(budget)? {
+                    None => return Ok(false), // deadline
+                    Some(Err("protected_control")) => return Ok(false),
+                    Some(Err(_)) => { unknown.get_or_insert("automationId"); }
+                    Some(Ok(id)) => {
+                        if !id.to_string().eq_ignore_ascii_case(expected) {
+                            return Ok(false);
+                        }
+                        matched_automation_id = Some(id);
+                    }
+                }
+            }
             if unknown.is_some() {
                 self.unknown_filter = unknown;
                 return Ok(true);
@@ -1212,7 +1228,7 @@ mod imp {
             if self.controls.len() == self.limit {
                 return Ok(true);
             }
-            if let Some(mut row) = read(budget, matched_name)? {
+            if let Some(mut row) = read(budget, matched_name, matched_automation_id)? {
                 // A matched state is already known; resampling could contradict the filter.
                 for ((key, property), matched) in CONTROL_FLAGS.into_iter().zip(filters) {
                     let value = match matched {
@@ -1236,6 +1252,8 @@ mod imp {
                 out.insert("truncated".into(), json!(true));
                 if self.unknown_filter == Some("name") {
                     out.insert("truncationReason".into(), json!("name_unavailable"));
+                } else if self.unknown_filter == Some("automationId") {
+                    out.insert("truncationReason".into(), json!("automation_id_unavailable"));
                 } else if let Some(key) = self.unknown_filter {
                     out.insert("truncationReason".into(), json!("state_unknown"));
                     out.insert("unknownState".into(), json!(key));
@@ -1249,18 +1267,25 @@ mod imp {
     fn read_control_name(
         el: &IUIAutomationElement, budget: &mut TraversalBudget<impl Fn() -> Instant>,
     ) -> Result<Option<ValueSample>, ProviderError> {
+        read_control_label(el, budget, "CurrentName", || unsafe { el.CurrentName() })
+    }
+
+    fn read_control_label(
+        el: &IUIAutomationElement, budget: &mut TraversalBudget<impl Fn() -> Instant>, property: &'static str,
+        read: impl FnOnce() -> windows::core::Result<BSTR>,
+    ) -> Result<Option<ValueSample>, ProviderError> {
         let Some(protection) = budget.read("IsPassword", || Ok(unsafe {
             el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true)
         }.ok()))? else { return Ok(None) };
         if let Err(reason) = require_unprotected(protection) {
             return Ok(Some(Err(reason)));
         }
-        budget.read("CurrentName", || Ok(unsafe { el.CurrentName() }.map_err(|_| "read_failed")))
+        budget.read(property, || Ok(read().map_err(|_| "read_failed")))
     }
 
     fn read_control(
         el: &IUIAutomationElement, kind: &str, budget: &mut TraversalBudget<impl Fn() -> Instant>,
-        matched_name: Option<BSTR>,
+        matched_name: Option<BSTR>, matched_automation_id: Option<BSTR>,
     ) -> Result<Option<JsonObject>, ProviderError> {
         let mut row = JsonObject::new();
         row.insert("controlType".into(), json!(kind));
@@ -1288,8 +1313,14 @@ mod imp {
                 return Ok(Some(row));
             }
         }
-        let Some(id) = budget.read("CurrentAutomationId", || Ok(unsafe { el.CurrentAutomationId() }))?
-        else { return Ok(None) };
+        let id = match matched_automation_id {
+            Some(id) => Ok(id),
+            None => {
+                let Some(id) = budget.read("CurrentAutomationId", || Ok(unsafe { el.CurrentAutomationId() }))?
+                else { return Ok(None) };
+                id
+            }
+        };
         match id {
             Ok(value) => bounded_control_text(&mut row, "automationId", value),
             Err(_) => { row.insert("automationIdUnavailable".into(), json!(true)); }
@@ -1315,7 +1346,8 @@ mod imp {
                     else { return Ok(false) };
                     page.visit(kind, budget, |property| control_flag(node, property),
                         |budget| read_control_name(node, budget),
-                        |budget, name| read_control(node, kind, budget, name))
+                        |budget| read_control_label(node, budget, "CurrentAutomationId", || unsafe { node.CurrentAutomationId() }),
+                        |budget, name, id| read_control(node, kind, budget, name, id))
                 },
             )?;
             let mut out = JsonObject::new();
@@ -3433,7 +3465,8 @@ mod imp {
                     0usize, UiaSearchScope::Descendants, 0, budget,
                     |node, budget| {
                         let kind = if node % 2 == 0 { "Button" } else { "Text" };
-                        page.visit(kind, budget, |_| { flags += 1; None }, |_| panic!("unfiltered name"), |_, _| {
+                        page.visit(kind, budget, |_| { flags += 1; None }, |_| panic!("unfiltered name"),
+                            |_| panic!("unfiltered automation ID"), |_, _, _| {
                             reads.push(*node);
                             let label = if *node == 102 { "Export" } else { "Open" };
                             Ok(Some(JsonObject::from_iter([("name".into(), json!(label))])))
@@ -3468,7 +3501,7 @@ mod imp {
                 };
                 for (i, name) in ["Open", "Save 文档 copy", &long, "Other", &long].into_iter().enumerate() {
                     let done = page.visit("Button", &mut budget, |_| None, |_| Ok(Some(Ok(BSTR::from(name)))),
-                        |_, sample| {
+                        |_| panic!("unfiltered automation ID"), |_, sample, _| {
                             assert_eq!(i, 2);
                             let mut row = JsonObject::new();
                             bounded_control_text(&mut row, "name", sample.unwrap());
@@ -3481,6 +3514,79 @@ mod imp {
                 assert_eq!(page.controls[0]["namePreview"], "中".repeat(128));
                 assert!(page.controls[0].get("name").is_none());
                 assert!(page.unknown_filter.is_none());
+            }
+        }
+
+        #[test]
+        fn uia_list_matches_full_automation_ids_before_paging_and_reuses_the_sample() {
+            let long = format!("{}Save", "中".repeat(130));
+            let query = format!("{}sAvE", "中".repeat(130));
+            let now = Instant::now();
+            let mut budget = TraversalBudget::new(now + Duration::from_secs(1), || now);
+            let mut page = ControlPage {
+                filter: ControlFilter { automation_id: Some(&query), ..Default::default() },
+                unknown_filter: None, skip: 1, limit: 1, controls: Vec::new(),
+            };
+            for (i, id) in ["Save".to_string(), format!("{long} copy"), long.clone(), long.clone(), format!(" {long}"), long].iter().enumerate() {
+                let done = page.visit("Button", &mut budget, |_| None, |_| panic!("unfiltered name"),
+                    |_| Ok(Some(Ok(BSTR::from(id.as_str())))), |_, name, sample| {
+                        assert_eq!(i, 3);
+                        assert!(name.is_none());
+                        let mut row = JsonObject::new();
+                        bounded_control_text(&mut row, "automationId", sample.unwrap());
+                        Ok(Some(row))
+                    }).unwrap();
+                assert_eq!(done, i == 5);
+            }
+            assert_eq!(page.skip, 0);
+            assert_eq!(page.controls.len(), 1);
+            assert_eq!(page.controls[0]["automationIdPreview"], "中".repeat(128));
+            assert!(page.controls[0].get("automationId").is_none());
+            assert!(page.unknown_filter.is_none());
+
+            let mut page = ControlPage {
+                filter: ControlFilter { automation_id: Some("é"), ..Default::default() },
+                unknown_filter: None, skip: 0, limit: 1, controls: Vec::new(),
+            };
+            assert!(!page.visit("Button", &mut budget, |_| None, |_| panic!("unfiltered name"),
+                |_| Ok(Some(Ok(BSTR::from("É")))), |_, _, _| panic!("non-ASCII case must not match")).unwrap());
+            assert!(page.controls.is_empty());
+        }
+
+        #[test]
+        fn uia_list_automation_id_filter_preserves_protection_and_stops_on_unknown_labels() {
+            for reason in ["protection_unknown", "read_failed"] {
+                let now = Instant::now();
+                let mut page = ControlPage {
+                    filter: ControlFilter {
+                        automation_id: Some("Save"), name: Some("Save"), is_enabled: Some(true), ..Default::default()
+                    },
+                    unknown_filter: None, skip: 1, limit: 1, controls: Vec::new(),
+                };
+                let outcome = walk_breadth_first(
+                    0, UiaSearchScope::Descendants, 0, TraversalBudget::new(now + Duration::from_secs(1), || now),
+                    |node, budget| page.visit("Button", budget,
+                        |_| match node { 1 => None, 2 => Some(false), _ => Some(true) },
+                        |_| Ok(Some(if *node == 1 { Err("read_failed") } else { Ok(BSTR::from("Save")) })),
+                        |_| Ok(Some(match node {
+                            1 => Ok(BSTR::from("Other")), // a known ID mismatch rules out unknown name and state
+                            3 => Err("protected_control"),
+                            4 => Err(reason),
+                            _ => panic!("unexpected automation ID read"),
+                        })),
+                        |_, _, _| panic!("unexpected row read")),
+                    |node, step| Ok(match (*node, step) {
+                        (0, WalkStep::FirstChild) => Some(1),
+                        (1..=3, WalkStep::NextSibling) => Some(*node + 1),
+                        _ => None,
+                    }),
+                );
+                let mut evidence = JsonObject::new();
+                page.insert_evidence(&outcome, &mut evidence);
+                assert_eq!(evidence["searchComplete"], false);
+                assert_eq!(evidence["truncationReason"], "automation_id_unavailable");
+                assert_eq!(page.skip, 1);
+                assert!(page.controls.is_empty());
             }
         }
 
@@ -3502,7 +3608,7 @@ mod imp {
                             4 => Err(reason),
                             _ => panic!("unexpected name read"),
                         })),
-                        |_, _| panic!("unexpected row read")),
+                        |_| panic!("unfiltered automation ID"), |_, _, _| panic!("unexpected row read")),
                     |node, step| Ok(match (*node, step) {
                         (0, WalkStep::FirstChild) => Some(1),
                         (1..=3, WalkStep::NextSibling) => Some(*node + 1),
@@ -3541,7 +3647,7 @@ mod imp {
                             let is_enabled = property == UIA_IsEnabledPropertyId;
                             samples.push((*node, is_enabled));
                             if is_enabled { enabled } else { offscreen }
-                        }, |_| panic!("unfiltered name"), |_, _| {
+                        }, |_| panic!("unfiltered name"), |_| panic!("unfiltered automation ID"), |_, _, _| {
                             assert_eq!(*node, 4);
                             Ok(Some(JsonObject::new()))
                         })
@@ -3574,7 +3680,8 @@ mod imp {
             assert!(page.visit("Button", &mut budget, |property| {
                 assert_eq!(property, UIA_IsOffscreenPropertyId);
                 None
-            }, |_| panic!("unfiltered name"), |_, _| panic!("unexpected row read")).unwrap());
+            }, |_| panic!("unfiltered name"), |_| panic!("unfiltered automation ID"),
+                |_, _, _| panic!("unexpected row read")).unwrap());
             assert_eq!(page.skip, 1);
             assert_eq!(page.unknown_filter, Some("isOffscreen"));
         }

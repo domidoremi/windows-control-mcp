@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.49.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.50.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -146,6 +146,8 @@ If `target.resolve` returns `stale_target` with `uiaFailureStage="target_readbac
 `{"windowHandleHash":"<windowHandleHash>","name":"save","controlType":"Button","evidenceLevel":"standard"}` finds buttons such as “Save” and “Save a copy”. Use `"nameExact":"Save"` instead for only the full label, including case and surrounding spaces. `name` trims the query and ignores ASCII case. Use one name filter at a time. Matching uses the full UIA name before preview truncation and pagination.
 
 Name filters exclude protected controls. If the protection state or name cannot be read and the row might match, the page ends with `truncationReason="name_unavailable"`, `searchComplete=false` and no `nextOffset`. Remove the name filter to inspect the available fields.
+
+To inspect controls by a stable ID, add `"automationId":"SaveCommand"`. This matches the entire AutomationId, ignoring ASCII case and trimming the requested ID, as in `target.resolve`. Combine it with name, type and state filters; all filters apply before pagination. Matching uses the full ID, not `automationIdPreview`. Protected controls are excluded. An unreadable protection state or ID on a possible match ends the page with `truncationReason="automation_id_unavailable"`, `searchComplete=false` and no `nextOffset`; omit this filter to inspect available fields. Combined filters report the first unknown condition, so `state_unknown` or `name_unavailable` can take precedence.
 
 Check `isEnabled` and `isOffscreen` in each `target.list` row or resolved UIA target. `null` means the property could not be read as a boolean. These are snapshots: `target.preview` returns cached values. To wait for an enabled control, use `observe.waitFor` with `condition="uia_enabled"`.
 
