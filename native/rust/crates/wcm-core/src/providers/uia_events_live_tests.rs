@@ -716,6 +716,7 @@ fn native_target_read_observes_state_and_opt_in_value_without_mutating_the_contr
         assert!(!value["evidence"].to_string().contains("A😀中"));
         let summary = runtime.run_tool("target.read", &json!({"targetId":id,"includeValue":true,"timeoutMs":3000}));
         assert_eq!(summary["ok"], true, "{summary:?}");
+        let summary = crate::result::apply_evidence_level(summary, None, None);
         assert_eq!(summary["summary"]["valuesCount"], 1);
         assert!(!serde_json::to_string(&summary).unwrap().contains("A😀中"));
         *fixture.state.value.lock().unwrap() = String::new();
