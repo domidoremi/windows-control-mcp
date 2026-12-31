@@ -619,7 +619,7 @@ mod tests {
     fn cargo_client_requires_the_launch_manifest_before_install_or_repair() -> Result<(), String> {
         let root = make_temp_dir("client-manifest")?;
         seed_rust_repo(&root)?;
-        let manifest = root.join("native/rust/Cargo.toml");
+        let manifest = root.join("native").join("rust").join("Cargo.toml");
         let config = root.join("client.json");
         let backup = root.join("backups");
         let install = InstallOptions {
