@@ -52,6 +52,7 @@ struct ProviderState {
     offscreen: AtomicBool,
     offscreen_reads: AtomicUsize,
     value: Mutex<String>,
+    value_reads: AtomicUsize,
     value_writes: AtomicUsize,
     ignore_write: AtomicBool,
     toggle_state: AtomicI32,
@@ -131,6 +132,7 @@ impl IValueProvider_Impl for FixtureProvider_Impl {
     }
 
     fn Value(&self) -> windows::core::Result<BSTR> {
+        self.state.value_reads.fetch_add(1, Ordering::Release);
         let value = self
             .state
             .value
@@ -405,6 +407,7 @@ impl Fixture {
             offscreen: AtomicBool::new(false),
             offscreen_reads: AtomicUsize::new(0),
             value: Mutex::new("initial".to_string()),
+            value_reads: AtomicUsize::new(0),
             value_writes: AtomicUsize::new(0),
             ignore_write: AtomicBool::new(false),
             toggle_state: AtomicI32::new(ToggleState_Off.0),
@@ -675,6 +678,67 @@ fn quiet_session_before_fixture() -> (SessionSnapshot, u32) {
         }
     }
     panic!("no stable foreground, cursor and input samples before starting UIA fixture");
+}
+
+#[test]
+fn native_target_read_observes_state_and_opt_in_value_without_mutating_the_control() {
+    let (before, _) = quiet_session_before_fixture();
+    let mut fixture = Fixture::start();
+    let hash = hash_handle_from_hwnd(fixture.hwnd);
+    let runtime = Runtime::new(RuntimeEnv::new());
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let resolved = runtime.run_tool("target.resolve", &json!({
+            "kind":"uia", "windowHandleHash":hash, "timeoutMs":3000,
+            "query":{"windowHandleHash":hash,"name":"uia-event-initial"}
+        }));
+        assert_eq!(resolved["ok"], true, "{resolved:?}");
+        let id = resolved["data"]["targetId"].as_str().unwrap().to_string();
+        *fixture.state.value.lock().unwrap() = "A😀中文".into();
+        let reads = fixture.state.value_reads.load(Ordering::Acquire);
+        let state = runtime.run_tool("target.read", &json!({"targetId":id,"timeoutMs":3000,"evidenceLevel":"standard"}));
+        assert_eq!(state["ok"], true, "{state:?}");
+        assert_eq!(fixture.state.value_reads.load(Ordering::Acquire), reads);
+        for (key, expected) in [("isEnabled",json!(true)),("isOffscreen",json!(false)),
+            ("isReadOnly",json!(false)),("isSelected",Value::Null),("toggleState",json!("off")),
+            ("valueObservation",json!("not_requested")),("valueReadAttempted",json!(false))] {
+            assert_eq!(state["data"][key], expected, "{state:?}");
+        }
+        assert!(state["data"].get("values").is_none());
+        let value = runtime.run_tool("target.read", &json!({
+            "targetId":id,"includeValue":true,"maxChars":3,"timeoutMs":3000,"evidenceLevel":"standard"
+        }));
+        assert_eq!(value["ok"], true, "{value:?}");
+        assert!(fixture.state.value_reads.load(Ordering::Acquire) > reads);
+        assert_eq!(value["data"]["values"], json!([{"text":"A😀中"}]));
+        assert_eq!(value["data"]["valueLength"], 4);
+        assert_eq!(value["data"]["valueTruncated"], true);
+        assert_eq!(value["data"]["uiaReadIdentityMatched"], true);
+        assert!(!value["evidence"].to_string().contains("A😀中"));
+        let summary = runtime.run_tool("target.read", &json!({"targetId":id,"includeValue":true,"timeoutMs":3000}));
+        assert_eq!(summary["ok"], true, "{summary:?}");
+        let summary = crate::result::apply_evidence_level(summary, None, None);
+        assert_eq!(summary["summary"]["valuesCount"], 1);
+        assert!(!serde_json::to_string(&summary).unwrap().contains("A😀中"));
+        *fixture.state.value.lock().unwrap() = String::new();
+        let empty = runtime.run_tool("target.read", &json!({
+            "targetId":id,"includeValue":true,"timeoutMs":3000,"evidenceLevel":"standard"
+        }));
+        assert_eq!(empty["ok"], true, "{empty:?}");
+        assert_eq!(empty["data"]["valueObservation"], "observed");
+        assert_eq!(empty["data"]["values"], json!([{"text":""}]));
+        assert_eq!(fixture.state.value_writes.load(Ordering::Acquire), 0);
+        assert_eq!(fixture.state.toggle_calls.load(Ordering::Acquire), 0);
+        let session = SessionSnapshot::capture().observation_since(before);
+        assert_eq!(session.foreground_preserved, Some(true));
+        assert_eq!(session.cursor_preserved, Some(true));
+        id
+    }));
+    let id = complete_acceptance_after_cleanup(outcome, || fixture.finish());
+    assert_eq!(fixture.state.hwnd.load(Ordering::Acquire), 0);
+    let stale = runtime.run_tool("target.read", &json!({"targetId":id,"includeValue":true,"evidenceLevel":"standard"}));
+    assert_eq!(stale["error"]["code"], "stale_target", "{stale:?}");
+    assert_eq!(stale["evidence"]["valueReadAttempted"], false);
+    assert!(!serde_json::to_string(&stale).unwrap().contains("A😀中"));
 }
 
 #[test]

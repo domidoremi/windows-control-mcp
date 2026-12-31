@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.51.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.52.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -160,6 +160,14 @@ Filter by `isEnabled`, `isOffscreen`, or both. For example, `{"windowHandleHash"
 Each call rescans the live UIA tree, so rows can repeat or be missed if the UI changes. Skipped controls still count toward time and traversal limits. `data.searchComplete` describes this scan, not the skipped rows. If it is false, a missing row does not establish absence, even when there is no `nextOffset`.
 
 For protected controls or unknown protection status, `labelsOmitted` explains why `name` and `automationId` are absent. Labels longer than 128 characters appear as `namePreview` or `automationIdPreview`; do not use these prefixes as exact selectors.
+
+## Read a control before changing it
+
+After `target.resolve` returns a window-scoped UIA `targetId`, call `target.read` with `{"targetId":"<targetId>"}` to sample `isEnabled`, `isOffscreen`, `isReadOnly`, `isSelected` and `toggleState`. Unsupported or unreadable properties are `null`, not `false`. This is a live read; `target.preview` still reads only cached metadata. Point, image, OCR, DOM and desktop-wide targets are not supported by `target.read`.
+
+To read an input value, explicitly pass `{"targetId":"<targetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}`. Only a confirmed non-password control may return ValuePattern text in `data.values[0].text`. Check `valueObservation`, `valueLength` (Unicode scalar count) and `valueTruncated`; an observed empty string differs from an unavailable value. Default summaries and workflow receipts omit the text. `maxChars` accepts 1–16384 and defaults to 4096.
+
+The read re-finds the control and checks its window and runtime identity before and after sampling; identity loss discards the samples. It does not update the cached target, click, focus, write, wake, capture or fall back to OCR/clipboard. `timeoutMs` (50–5000, default 1000) bounds target search, not a hard deadline for COM calls. State is sampled, not a guarantee that it remains unchanged before a later action.
 
 ## Recover observation session IDs
 

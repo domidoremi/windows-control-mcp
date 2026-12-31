@@ -26,6 +26,7 @@ pub const DEFAULT_TOOL_NAMES: &[&str] = &[
     "automation.step",
     "target.list",
     "target.resolve",
+    "target.read",
     "target.preview",
     "action.click",
     "action.scroll",
@@ -798,6 +799,22 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             default_visible: true,
             enable_env: None,
             input_schema: resolve_schema(),
+        },
+        ToolDefinition {
+            name: "target.read",
+            title: "Read UIA Control State",
+            description: "Read current state of one cached, window-scoped UIA target without clicking, focusing, writing, waking or capturing. Re-finds the control and checks its identity. Unknown or unsupported properties return null. includeValue is false by default; explicit true reads ValuePattern only after a confirmed non-password check. Value text is returned only in data.values with evidenceLevel standard/debug, never summaries or workflow receipts. No OCR or clipboard fallback. timeoutMs bounds target search, not a hard COM-call deadline.",
+            capability: "target.read",
+            provider: "resolver",
+            risk: ToolRisk::Read,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(json!({
+                "targetId":{"type":"string","minLength":1,"pattern":"\\S"},
+                "includeValue":{"type":"boolean","default":false},
+                "maxChars":{"type":"integer","minimum":1,"maximum":16384,"default":4096},
+                "timeoutMs":{"type":"integer","minimum":50,"maximum":5000,"default":1000}
+            }), &["targetId"]),
         },
         ToolDefinition {
             name: "target.preview",
@@ -1882,10 +1899,10 @@ mod tests {
         let env = RuntimeEnv::new();
         let visible = list_visible_tool_definitions(&env);
         let mcp = list_mcp_tool_definitions(&env);
-        assert_eq!(tool_catalog().len(), 38);
-        assert_eq!(DEFAULT_TOOL_NAMES.len(), 22);
-        assert_eq!(visible.len(), 22);
-        assert_eq!(mcp.len(), 22);
+        assert_eq!(tool_catalog().len(), 39);
+        assert_eq!(DEFAULT_TOOL_NAMES.len(), 23);
+        assert_eq!(visible.len(), 23);
+        assert_eq!(mcp.len(), 23);
         let names: Vec<&str> = mcp.iter().map(|tool| tool.name).collect();
         assert_eq!(names.as_slice(), DEFAULT_TOOL_NAMES);
         for &(name, path) in VISUAL_QUERY_PATHS {

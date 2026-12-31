@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.51.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.52.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -160,6 +160,14 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 呼び出しごとに現在の UIA ツリーを再走査するため、画面が変わるとページ間で重複や抜けが生じることがあります。スキップしたコントロールにも時間と走査件数の制限が適用されます。`data.searchComplete` は今回の走査が完了したかを示し、スキップした項目まで返したことを意味しません。`false` の場合、`nextOffset` がなくても、一覧にないコントロールが存在しないとは判断できません。
 
 保護されたコントロールや保護状態が不明な場合は、`labelsOmitted` に `name` と `automationId` を省略した理由が入ります。128 文字を超えるラベルは `namePreview` または `automationIdPreview` として先頭部分だけを返すため、完全一致のセレクターには使えません。
+
+## 変更前にコントロールの状態を読む
+
+`target.resolve` がウィンドウ範囲の UIA `targetId` を返した後、`target.read` に `{"targetId":"<targetId>"}` を渡すと、`isEnabled`、`isOffscreen`、`isReadOnly`、`isSelected`、`toggleState` を取得できます。未対応または読み取り不能な属性は `false` ではなく `null` です。これは現在の状態の読み取りです。`target.preview` は引き続きキャッシュのみを読みます。座標、画像、OCR、DOM、デスクトップ全体の対象は非対応です。
+
+入力値を読む場合は `{"targetId":"<targetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}` を明示します。非パスワードと確認できた場合のみ ValuePattern の本文を `data.values[0].text` に返します。`valueObservation`、`valueLength`（Unicode スカラー数）、`valueTruncated` を確認してください。空文字の取得成功と値の取得不能は区別されます。既定の要約とワークフローのレシートは本文を含みません。`maxChars` は 1–16384、既定値は 4096 です。
+
+対象を再検索し、読み取り前後にウィンドウと RuntimeId の同一性を確認します。同一性を確認できなくなった場合はサンプルを破棄します。キャッシュ更新、クリック、フォーカス、書き込み、復帰、画像取得、OCR・クリップボードへのフォールバックは行いません。`timeoutMs`（50–5000、既定値 1000）は対象検索の予算であり、COM 呼び出しの厳密な期限ではありません。後続操作時にも同じ状態であることは保証しません。
 
 ## 観測セッション ID を確認する
 

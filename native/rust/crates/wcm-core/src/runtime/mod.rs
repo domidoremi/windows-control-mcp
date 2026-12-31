@@ -811,6 +811,7 @@ impl Runtime {
             ),
             "target.resolve" => self.target_resolve(tool, started_at, &args),
             "target.preview" => self.target_preview(tool, started_at, &args),
+            "target.read" => self.target_read(tool, started_at, &Value::Object(args.into_owned()), crate::providers::uia::uia_read),
             "action.click" => self.action_click(tool, started_at, &args),
             "action.scroll" => self.action_scroll(tool, started_at, &args),
             "action.interact" => self.action_interact(tool, started_at, &args),
@@ -1348,6 +1349,9 @@ pub fn populate_pre_dispatch_validation_evidence(
     }
     if tool.name == "target.preview" {
         target_tools::mark_cached_preview(evidence);
+    }
+    if tool.name == "target.read" {
+        target_tools::mark_target_read_not_attempted(evidence);
     }
     if tool.name == "target.list" {
         evidence.insert("route".into(), json!("none"));
