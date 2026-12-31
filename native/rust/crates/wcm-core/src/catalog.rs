@@ -255,15 +255,26 @@ pub(crate) static CAPTURE_REGION_SCHEMA: LazyLock<JsonObject> = LazyLock::new(||
     schema
 });
 
+fn window_selector_schema(mut properties: Value) -> JsonObject {
+    properties["titleExact"] = json!({
+        "type": "string", "minLength": 1, "pattern": "\\S",
+        "description": "Match the complete, readable window title. Case and surrounding spaces are significant. Cannot be combined with titleContains."
+    });
+    let mut schema = object_schema(properties, &[]);
+    schema.insert("if".into(), json!({"required":["titleContains"]}));
+    schema.insert("then".into(), json!({"not":{"required":["titleExact"]}}));
+    schema
+}
+
 pub(crate) static WINDOW_QUERY_SCHEMA: LazyLock<JsonObject> = LazyLock::new(|| {
     let selector = json!({"type":"string", "minLength":1, "pattern":"\\S"});
-    object_schema(json!({
+    window_selector_schema(json!({
         "windowHandleHash": selector,
         "titleContains": selector,
         "className": selector,
         "processName": selector,
         "processId": process_id_schema("Windows can reuse process IDs after exit.")
-    }), &[])
+    }))
 });
 
 pub(crate) static EXPECTED_WINDOW_SCHEMA: LazyLock<JsonObject> = LazyLock::new(|| {
@@ -459,7 +470,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             input_schema: {
                 let mut query = visual_query_schema();
                 query["properties"]["processId"] = process_id_schema(
-                    "Only for window_present and window_absent. Match the processId from window.list alone or together with titleContains, className, processName or windowHandleHash. Windows can reuse process IDs after exit.",
+                    "Only for window_present and window_absent. Match the processId from window.list alone or together with a title filter, className, processName or windowHandleHash. Windows can reuse process IDs after exit.",
                 );
                 let mut schema = object_schema(
                     json!({
@@ -808,18 +819,18 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "window.list",
             title: "List Windows",
-            description: "List visible top-level windows through the Rust Win32 provider. Combine processId, titleContains and className before applying limit. An unreadable or possibly truncated title has titleReadComplete=false. When a possible match needs that title, titleFilterComplete=false and observationCompleted=false independently of the result limit.",
+            description: "List visible top-level windows through the Rust Win32 provider. Combine processId, titleContains or titleExact, and className before applying limit. An unreadable or possibly truncated title has titleReadComplete=false. When a possible match needs that title, titleFilterComplete=false and observationCompleted=false independently of the result limit.",
             capability: "window.read",
             provider: "windows-rust",
             risk: ToolRisk::Read,
             default_visible: true,
             enable_env: None,
-            input_schema: object_schema(
+            input_schema: window_selector_schema(
                 json!({
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
                     "includeUntitled": { "type": "boolean", "default": false },
                     "processId": process_id_schema(
-                        "Return only windows owned by this process. Combine with titleContains and includeUntitled before applying limit. A complete search with exactly one match returns summary.windowHandleHash. An unreadable process ID on a possible match sets processIdFilterComplete=false and observationCompleted=false. Windows can reuse process IDs after exit."
+                        "Return only windows owned by this process. Combine with a title filter and includeUntitled before applying limit. A complete search with exactly one match returns summary.windowHandleHash. An unreadable process ID on a possible match sets processIdFilterComplete=false and observationCompleted=false. Windows can reuse process IDs after exit."
                     ),
                     "className": {
                         "type": "string", "minLength": 1, "pattern": "\\S",
@@ -830,7 +841,6 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                         "description": "Match a non-blank literal substring before applying limit. ASCII letters ignore case. Spaces are significant. Only readable matching titles qualify, even with includeUntitled=true. A complete search with exactly one match returns summary.windowHandleHash. Use standard evidence for the full rows."
                     }
                 }),
-                &[],
             ),
         },
         ToolDefinition {
@@ -1139,7 +1149,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                                 "arguments": { "type": "object" },
                                 "windowFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,
-                                    "description": "For observe.start: use an earlier window.list filtered by processId, titleContains or className (zero-based index). Execution stops at that list unless the search is complete with exactly one match. Omit requestKey and window hashes on the start and window hashes on its sessionFromStep consumers. Preview shows windowBindings without selecting a window."
+                                    "description": "For observe.start: use an earlier window.list filtered by processId, titleContains, titleExact or className (zero-based index). Execution stops at that list unless the search is complete with exactly one match. Omit requestKey and window hashes on the start and window hashes on its sessionFromStep consumers. Preview shows windowBindings without selecting a window."
                                 },
                                 "sessionFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,

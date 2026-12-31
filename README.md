@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.27.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.28.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -62,10 +62,10 @@ Restart the client after configuration changes.
 ## Capture and observe
 
 1. Call window.list with {"evidenceLevel":"standard"} and keep the target windowHandleHash. Resolve it again if the application recreates the window.
-   Add {"titleContains":"Report"} to match a title substring before applying limit (ASCII case-insensitive). If titleFilterComplete=false, some titles could not be read reliably and an empty list does not establish absence.
-   Use {"className":"#32770"} for an exact Win32 class name (case and spaces matter). Combine it with processId and titleContains. Only windows matching all filters count toward limit. An unreadable class on a possible match sets classNameFilterComplete=false and observationCompleted=false.
+   In window.list, use {"titleContains":"Report"} for a substring (ASCII case-insensitive) or {"titleExact":"Report"} for the entire title (case-sensitive, including leading and trailing spaces). Both filters reject blank strings. Specify at most one. Filtering precedes limit. If titleFilterComplete=false, an unreadable or incomplete title is not a confirmed mismatch; an empty list does not establish absence.
+   Use {"className":"#32770"} for an exact Win32 class name (case and spaces matter). Combine it with processId and either title filter. Only windows matching all filters count toward limit. An unreadable class on a possible match sets classNameFilterComplete=false and observationCompleted=false.
    With any of these filters, a complete search with exactly one match returns summary.windowHandleHash even at the default evidence level. A truncated page with one row is not a unique match. Windows can reuse process IDs after exit.
-   For observe.waitFor with window_present or window_absent, query accepts only titleContains, processId, className, processName and windowHandleHash. Unknown fields return validation_failed. Without a handle, known title, process ID or class mismatches do not count toward the 200 candidates. An unreadable title prevents confirming absence unless another selector rules out that window.
+   For observe.waitFor with window_present or window_absent, query accepts only titleExact, titleContains, processId, className, processName and windowHandleHash. Unknown fields return validation_failed. Without a handle, known title, process ID or class mismatches do not count toward the 200 candidates. An unreadable title prevents confirming absence unless another selector rules out that window.
 2. Call screenshot.capture with the hash, usually using minimizedStrategy: "report_only" first. Check ok, error and frame reliability before using the result. The default summary keeps the full saved PNG path in summary.path. If inline readback fails after saving, inspect evidence.path and pngReadError.
    By default, window and DOM captures in the same runtime share a one-second cooldown starting at capture completion. On budget_exceeded, wait at least evidence.retryAfterMs milliseconds before retrying just the screenshot. If evidence.degradedReason is screenshot_in_progress, the previous capture is still running and the remaining wait is unknown.
 
@@ -135,7 +135,7 @@ Preflight checks the steps after recovery patches, before any step runs. Do not 
 
 ### Select one window before starting
 
-Use `windowFromStep` instead of a literal window hash to scope frames, UIA waits and target resolution. Replace `42` and `Report` with the process ID and title fragment of your window. Filter by `processId`, `titleContains`, `className` or a combination.
+Use `windowFromStep` instead of a literal window hash to scope frames, UIA waits and target resolution. Replace `42` and `Report` with the process ID and title fragment of your window. The source `window.list` can use `titleExact` alone or instead of `titleContains` alongside `processId` or `className`.
 
 ```json
 {
@@ -182,14 +182,14 @@ Preview reads the cache only (`cacheOnly: true`, `liveReadAttempted: false`). `c
 
 ## Check a window after an action
 
-Set `verify.expected` on `automation.step` to wait for a visible top-level window to match (`window_present`) or for no matching window to remain (`window_absent`). Supply at least one of `titleContains`, `className`, `processName`, `processId`, `windowHandleHash` inside `query`. All supplied fields must match.
+Set `verify.expected` on `automation.step` to wait for a visible top-level window to match (`window_present`) or for no matching window to remain (`window_absent`). Supply at least one of `titleExact`, `titleContains`, `className`, `processName`, `processId`, `windowHandleHash` inside `query`. All supplied fields must match. As in `window.list`, use at most one title filter.
 
 ```json
 {
   "verify": {
     "expected": {
       "condition": "window_present",
-      "query": { "titleContains": "Save As", "className": "#32770" },
+      "query": { "titleExact": "Save As", "className": "#32770" },
       "timeoutMs": 3000
     }
   }

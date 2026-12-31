@@ -1859,7 +1859,7 @@ impl Runtime {
             {
                 return self.wait_validation_failure(
                     tool, started_at, &issue.path, "window_selector_invalid",
-                    "Use only windowHandleHash, titleContains, className, processName or processId for window conditions. String selectors must be non-blank.",
+                    "Use windowHandleHash, titleContains or titleExact (never both), className, processName or processId. String selectors must be non-blank.",
                 );
             }
         }
@@ -3291,7 +3291,7 @@ fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::provide
     let list = match query.get("windowHandleHash").and_then(Value::as_str) {
         Some(hash) => window::window_list_by_hash(hash),
         None => window::window_wait_candidates(
-            query.get("titleContains").and_then(Value::as_str), process_id, query.get("className").and_then(Value::as_str),
+            window::TitleFilter::from_query(query), process_id, query.get("className").and_then(Value::as_str),
         ),
     }.map_err(|mut error| {
         mark_window_wait_read(&mut error.payload);
@@ -3307,10 +3307,7 @@ fn match_window_list(query: &JsonObject, list: &JsonObject) -> Result<JsonObject
     let target_hash = query.get("windowHandleHash").and_then(Value::as_str).map(|hash| hash.trim().to_ascii_lowercase());
     let windows = list.get("windows").and_then(Value::as_array).ok_or_else(||
         crate::providers::ProviderError::unavailable("Window list did not contain an array of windows."))?;
-    let title_contains = query
-        .get("titleContains")
-        .and_then(Value::as_str)
-        .map(|s| s.to_ascii_lowercase());
+    let title_filter = window::TitleFilter::from_query(query);
     let class_name = query.get("className").and_then(Value::as_str);
     let process_name = query.get("processName").and_then(Value::as_str);
     let process_id = query.get("processId").and_then(window_process_id);
@@ -3333,10 +3330,10 @@ fn match_window_list(query: &JsonObject, list: &JsonObject) -> Result<JsonObject
         }
         // Only retain an unknown selector when no other field rules out this candidate.
         let mut missing = None;
-        if let Some(ref needle) = title_contains {
+        if let Some(ref filter) = title_filter {
             match obj.get("title").and_then(Value::as_str)
                 .filter(|_| obj.get("titleReadComplete") != Some(&Value::Bool(false))) {
-                Some(title) if !title.to_ascii_lowercase().contains(needle) => continue,
+                Some(title) if !filter.matches(title) => continue,
                 None => missing = Some(("window_title_unavailable", "title")),
                 _ => {}
             }
@@ -6687,6 +6684,24 @@ mod tests {
     }
 
     #[test]
+    fn window_wait_checks_exact_title_even_with_a_window_hash() {
+        let query = json!({"windowHandleHash":"abc", "titleExact":" 报告 A ", "processId":42});
+        let observe = |title: &str, complete: bool, pid: u32| {
+            let list = json!({"observationCompleted":true, "windows":[{
+                "windowHandleHash":"abc", "title":title, "titleReadComplete":complete, "processId":pid
+            }]});
+            match_window_list(query.as_object().unwrap(), list.as_object().unwrap())
+        };
+        assert!(evaluate_presence_observation("window_present", observe(" 报告 A ", true, 42)).unwrap().0);
+        for title in ["报告 A", " 报告 a ", " 报告 A - Copy"] {
+            assert!(evaluate_presence_observation("window_absent", observe(title, true, 42)).unwrap().0);
+        }
+        let missing = evaluate_presence_observation("window_absent", observe(" 报告 A ", false, 42)).unwrap_err();
+        assert_eq!(missing.payload["degradedReason"], "window_title_unavailable");
+        assert!(evaluate_presence_observation("window_absent", observe(" 报告 A ", false, 43)).unwrap().0);
+    }
+
+    #[test]
     fn window_wait_incomplete_title_or_class_is_not_a_negative_match() {
         let query = json!({"titleContains":"KEY", "className":"Editor", "processName":"editor"});
         let known = json!({"title":"Longer KEY", "className":"Editor", "processName":"editor"});
@@ -6770,6 +6785,8 @@ mod tests {
                 (json!({"query":{"processId":42,"titleContain":"wrong"}}), "$.query.titleContain"),
                 (json!({"windowHandleHash":"fixture","query":{"name":"wrong"}}), "$.query.name"),
                 (json!({"query":{"titleContains":"  "}}), "$.query.titleContains"),
+                (json!({"query":{"titleExact":"  "}}), "$.query.titleExact"),
+                (json!({"query":{"titleExact":"A", "titleContains":"A"}}), "$.query.titleExact"),
                 (json!({"query":{}}), "$.query"),
                 (json!({}), "$.query"),
             ] {

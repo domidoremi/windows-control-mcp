@@ -2156,6 +2156,12 @@ mod tests {
         let stop = json!({"tool":"observe.stop"});
         for (step, patch, field) in [
             (&stop, json!({"sessionId":"  "}), "sessionId"),
+            (&json!({"tool":"window.list", "arguments":{"titleContains":"A"}}),
+                json!({"titleExact":"A"}), "titleExact"),
+            (&json!({"tool":"observe.waitFor", "arguments":{"condition":"window_present"}}),
+                json!({"query":{"titleExact":"A","titleContains":"A"}}), "query.titleExact"),
+            (&json!({"tool":"observe.waitFor", "arguments":{"condition":"window_absent"}}),
+                json!({"query":{"titleExact":"A","titleContains":"A"}}), "query.titleExact"),
             (&snapshot, json!({"refresh":true,"cachedOnly":true}), "cachedOnly"),
             (&events, json!({"refresh":true,"cachedOnly":true}), "cachedOnly"),
             (&snapshot, json!({"cachedOnly":true,"includeFrameDiff":true}), "cachedOnly"),
@@ -2394,6 +2400,8 @@ mod tests {
         let region = json!({"left":0,"top":0,"width":2,"height":3});
         for (updates, field, code) in [
             (json!({"verify":{"region":region}}), "verify.region", "validation_failed"),
+            (json!({"verify":{"expected":{"condition":"window_present","query":{"titleExact":"A","titleContains":"A"}}}}),
+                "verify.expected.query.titleExact", "validation_failed"),
             (json!({"resolve":{"kind":"dom"},"verify":{"screenshot":true,"region":region}}),
                 "verify.region", "validation_failed"),
             (json!({"verify":{"screenshot":true,"region":{"left":0,"top":0,"width":0,"height":3}}}),

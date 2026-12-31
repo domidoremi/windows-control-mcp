@@ -2,6 +2,34 @@ use serde_json::json;
 
 use crate::types::JsonObject;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TitleFilter {
+    Contains(String),
+    Exact(String),
+}
+
+impl TitleFilter {
+    fn contains(text: &str) -> Self {
+        Self::Contains(text.to_ascii_lowercase())
+    }
+
+    // Callers reject blank and conflicting selectors before enumeration.
+    pub(crate) fn from_query(query: &JsonObject) -> Option<Self> {
+        if let Some(text) = query.get("titleExact").and_then(|v| v.as_str()) {
+            return Some(Self::Exact(text.to_owned()));
+        }
+        query.get("titleContains").and_then(|v| v.as_str())
+            .map(Self::contains)
+    }
+
+    pub(crate) fn matches(&self, title: &str) -> bool {
+        match self {
+            Self::Contains(needle) => title.to_ascii_lowercase().contains(needle),
+            Self::Exact(expected) => title == expected,
+        }
+    }
+}
+
 /// Endpoint observations of the user's session. Missing samples are not proof of preservation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct SessionSnapshot {
@@ -214,7 +242,7 @@ mod imp {
     use crate::providers::{action_evidence, dpi, isolation};
     use crate::providers::{ProviderError, bounds_object, hash_handle};
     use crate::types::JsonObject;
-    use super::{BackgroundWakeOutcome, SessionObservation, SessionSnapshot, WakeIdentityPhase};
+    use super::{BackgroundWakeOutcome, SessionObservation, SessionSnapshot, TitleFilter, WakeIdentityPhase};
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) struct TargetIdentity {
@@ -735,10 +763,10 @@ mod imp {
     }
 
     pub(crate) fn window_list_filtered(
-        limit: usize, include_untitled: bool, title_contains: Option<&str>, process_id: Option<u32>,
+        limit: usize, include_untitled: bool, title_filter: Option<TitleFilter>, process_id: Option<u32>,
         class_name: Option<&str>,
     ) -> Result<JsonObject, ProviderError> {
-        window_list_selected(WindowListPage::new(limit, include_untitled, title_contains, process_id, class_name), None)
+        window_list_selected(WindowListPage::new(limit, include_untitled, title_filter, process_id, class_name), None)
     }
 
     pub fn window_list_by_hash(window_handle_hash: &str) -> Result<JsonObject, ProviderError> {
@@ -746,15 +774,15 @@ mod imp {
     }
 
     pub(crate) fn window_wait_candidates(
-        title_contains: Option<&str>, process_id: Option<u32>, class_name: Option<&str>,
+        title_filter: Option<TitleFilter>, process_id: Option<u32>, class_name: Option<&str>,
     ) -> Result<JsonObject, ProviderError> {
-        window_list_selected(WindowListPage::for_wait(title_contains, process_id, class_name), None)
+        window_list_selected(WindowListPage::for_wait(title_filter, process_id, class_name), None)
     }
 
     struct WindowListPage {
         limit: usize,
         include_untitled: bool,
-        title_contains: Option<String>,
+        title_filter: Option<TitleFilter>,
         process_id: Option<u32>,
         class_name: Option<String>,
         wait_candidates: bool,
@@ -766,18 +794,18 @@ mod imp {
     }
 
     impl WindowListPage {
-        fn for_wait(title_contains: Option<&str>, process_id: Option<u32>, class_name: Option<&str>) -> Self {
-            Self { wait_candidates: true, ..Self::new(200, true, title_contains, process_id, class_name) }
+        fn for_wait(title_filter: Option<TitleFilter>, process_id: Option<u32>, class_name: Option<&str>) -> Self {
+            Self { wait_candidates: true, ..Self::new(200, true, title_filter, process_id, class_name) }
         }
 
         fn new(
-            limit: usize, include_untitled: bool, title_contains: Option<&str>, process_id: Option<u32>,
+            limit: usize, include_untitled: bool, title_filter: Option<TitleFilter>, process_id: Option<u32>,
             class_name: Option<&str>,
         ) -> Self {
             Self {
                 limit: limit.clamp(1, 200),
                 include_untitled,
-                title_contains: title_contains.map(str::to_ascii_lowercase),
+                title_filter,
                 process_id,
                 class_name: class_name.map(str::to_owned),
                 wait_candidates: false,
@@ -807,11 +835,11 @@ mod imp {
                 None
             };
             let title = read_title();
-            let title_matches = match (&self.title_contains, title.as_deref()) {
+            let title_matches = match (&self.title_filter, title.as_deref()) {
                 (None, _) if self.include_untitled => Some(true),
                 (_, None) => None,
                 (None, Some(text)) => Some(!text.trim().is_empty()),
-                (Some(needle), Some(text)) => Some(text.to_ascii_lowercase().contains(needle)),
+                (Some(filter), Some(text)) => Some(filter.matches(text)),
             };
             if title_matches == Some(false) {
                 return true;
@@ -854,7 +882,7 @@ mod imp {
     ) -> Result<JsonObject, ProviderError> {
         let selected_hash = window_handle_hash.map(|hash| hash.trim().to_ascii_lowercase());
         let route = if selected_hash.is_some() { "win32-window-query" } else { "win32-window-list" };
-        let enumeration_scope = match (page.process_id, &page.class_name, &page.title_contains) {
+        let enumeration_scope = match (page.process_id, &page.class_name, &page.title_filter) {
             (Some(_), _, _) if page.wait_candidates => "visible_process_candidates",
             (Some(_), _, _) => "visible_process_matches",
             (_, Some(_), _) if page.wait_candidates => "visible_class_candidates",
@@ -1403,7 +1431,7 @@ mod imp {
 
         #[test]
         fn window_list_only_marks_unreadable_selectors_on_possible_class_matches() {
-            let mut page = WindowListPage::new(1, false, Some("Report"), Some(42), Some("Editor"));
+            let mut page = WindowListPage::new(1, false, Some(TitleFilter::contains("Report")), Some(42), Some("Editor"));
             assert!(page.visit_visible(|| 41, || panic!(), || panic!(), |_, _, _| panic!()));
             assert!(page.visit_visible(|| 0, || Some("other".into()), || panic!(), |_, _, _| panic!()));
             assert!(page.visit_visible(|| 0, || None, || "Other".into(), |_, _, _| panic!()));
@@ -1436,7 +1464,7 @@ mod imp {
 
         #[test]
         fn window_wait_filters_processes_before_title_reads_and_the_candidate_limit() {
-            let mut page = WindowListPage::for_wait(Some("report"), Some(42), None);
+            let mut page = WindowListPage::for_wait(Some(TitleFilter::contains("report")), Some(42), None);
             for _ in 0..201 {
                 assert!(page.visit_visible(|| 41, || panic!("wrong process"), String::new, |_, _, _| panic!()));
             }
@@ -1451,13 +1479,13 @@ mod imp {
             assert!(!page.truncated);
             assert_eq!(page.windows, [json!({"processId": 0}), json!({"processId": 42})]);
 
-            let mut list = WindowListPage::new(1, true, Some("report"), None, None);
+            let mut list = WindowListPage::new(1, true, Some(TitleFilter::contains("report")), None, None);
             assert!(list.visit_visible(|| panic!("unused PID"), || Some("other".into()), String::new, |_, _, _| panic!()));
         }
 
         #[test]
         fn window_list_counts_only_confirmed_process_and_title_matches_toward_the_limit() {
-            let mut page = WindowListPage::new(1, false, Some("Report"), Some(42), None);
+            let mut page = WindowListPage::new(1, false, Some(TitleFilter::contains("Report")), Some(42), None);
             assert!(page.visit_visible(|| 41, || panic!("wrong owner"), String::new, |_, _, _| panic!()));
             for pid in [0, 42] {
                 assert!(page.visit_visible(|| pid, || Some("Other".into()), String::new, |_, _, _| panic!()));
@@ -1488,8 +1516,30 @@ mod imp {
         }
 
         #[test]
+        fn window_list_and_wait_apply_the_complete_title_before_limits() {
+            let exact = || Some(TitleFilter::Exact(" Save ".into()));
+            let mut list = WindowListPage::new(1, true, exact(), None, None);
+            let mut wait = WindowListPage::for_wait(exact(), None, None);
+            for page in [&mut list, &mut wait] {
+                for title in ["Save", " save ", " Save As "].into_iter().cycle().take(201) {
+                    assert!(page.visit(Some(title.into()), |_| panic!("nonmatching title")));
+                }
+                assert!(page.visit(Some(" Save ".into()), |_| JsonObject::new()));
+                assert_eq!(page.windows.len(), 1);
+                assert!(page.observation_completed());
+            }
+            assert!(list.visit(None, |_| panic!("unknown title")));
+            assert!(!list.title_filter_complete);
+            assert!(!list.truncated);
+            assert!(!list.visit(Some(" Save ".into()), |_| panic!("beyond limit")));
+            assert!(list.truncated);
+            assert!(wait.visit(None, |_| JsonObject::new()));
+            assert_eq!(wait.windows.len(), 2);
+        }
+
+        #[test]
         fn window_wait_filters_unrelated_titles_before_the_candidate_limit() {
-            let mut page = WindowListPage::for_wait(Some("报告 Key"), None, None);
+            let mut page = WindowListPage::for_wait(Some(TitleFilter::contains("报告 Key")), None, None);
             for _ in 0..200 {
                 assert!(page.visit(Some("other".into()), |_| panic!("unrelated window")));
             }
@@ -1505,7 +1555,7 @@ mod imp {
 
         #[test]
         fn window_wait_keeps_unreadable_title_candidates_for_other_selectors() {
-            let mut page = WindowListPage::for_wait(Some("key"), None, None);
+            let mut page = WindowListPage::for_wait(Some(TitleFilter::contains("key")), None, None);
             assert!(page.visit(None, |title| {
                 JsonObject::from_iter([("titleReadComplete".into(), json!(title.is_some()))])
             }));
@@ -1522,7 +1572,7 @@ mod imp {
 
         #[test]
         fn window_list_filters_before_limit_and_reads_metadata_only_for_returned_matches() {
-            let mut page = WindowListPage::new(1, true, Some("文档 KEY"), None, None);
+            let mut page = WindowListPage::new(1, true, Some(TitleFilter::contains("文档 KEY")), None, None);
             for title in ["", "unrelated", "文档key", "key"] {
                 assert!(page.visit(Some(title.into()), |_| panic!("unmatched window")));
             }
@@ -1541,7 +1591,7 @@ mod imp {
         #[test]
         fn window_list_unknown_title_is_not_a_negative_match_or_a_truncation() {
             for include_untitled in [true, false] {
-                let mut page = WindowListPage::new(1, include_untitled, Some("key"), None, None);
+                let mut page = WindowListPage::new(1, include_untitled, Some(TitleFilter::contains("key")), None, None);
                 assert!(page.visit(None, |_| panic!("unknown title")));
                 assert!(page.windows.is_empty());
                 assert!(!page.title_filter_complete);
@@ -1651,7 +1701,7 @@ pub fn window_list(
 
 #[cfg(not(windows))]
 pub(crate) fn window_list_filtered(
-    limit: usize, include_untitled: bool, _title_contains: Option<&str>, _process_id: Option<u32>,
+    limit: usize, include_untitled: bool, _title_filter: Option<TitleFilter>, _process_id: Option<u32>,
     _class_name: Option<&str>,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     window_list(limit, include_untitled)
@@ -1659,7 +1709,7 @@ pub(crate) fn window_list_filtered(
 
 #[cfg(not(windows))]
 pub(crate) fn window_wait_candidates(
-    _title_contains: Option<&str>, _process_id: Option<u32>,
+    _title_filter: Option<TitleFilter>, _process_id: Option<u32>,
     _class_name: Option<&str>,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     window_list(200, true)
