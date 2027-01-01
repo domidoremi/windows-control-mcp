@@ -1,9 +1,10 @@
+use std::collections::VecDeque;
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,46 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CLEANUP_RECHECK: Duration = Duration::from_secs(1);
 const EXIT_GRACE: Duration = Duration::from_millis(250);
+const MAX_STDERR_BYTES: usize = 8 * 1024;
+
+#[derive(Default)]
+struct StderrTail {
+    bytes: VecDeque<u8>,
+    observed: u64,
+    complete: bool,
+    read_error: Option<String>,
+}
+
+impl StderrTail {
+    fn append(&mut self, bytes: &[u8]) {
+        self.observed = self.observed.saturating_add(bytes.len() as u64);
+        let excess = (self.bytes.len() + bytes.len()).saturating_sub(MAX_STDERR_BYTES);
+        self.bytes.drain(..excess.min(self.bytes.len()));
+        self.bytes.extend(bytes.iter().rev().take(MAX_STDERR_BYTES).rev().copied());
+    }
+
+    fn snapshot(&self) -> Value {
+        let bytes: Vec<_> = self.bytes.iter().copied().collect();
+        json!({
+            "tail":String::from_utf8_lossy(&bytes), "bytesObserved":self.observed,
+            "bytesRetained":bytes.len(), "maxBytes":MAX_STDERR_BYTES,
+            "truncated":self.observed > bytes.len() as u64,
+            "readComplete":self.complete, "readError":self.read_error,
+        })
+    }
+}
+
+fn drain_stderr(mut stderr: impl Read, capture: &Mutex<StderrTail>) {
+    let mut buffer = [0; 4096];
+    loop {
+        match stderr.read(&mut buffer) {
+            Ok(0) => { capture.lock().unwrap().complete = true; return; }
+            Ok(count) => capture.lock().unwrap().append(&buffer[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => { capture.lock().unwrap().read_error = Some(error.to_string()); return; }
+        }
+    }
+}
 
 enum IoCommand {
     Request(IoRequest),
@@ -37,6 +78,7 @@ pub struct McpStdioClient {
     child: Child,
     sender: Option<mpsc::SyncSender<IoCommand>>,
     io_thread: Option<thread::JoinHandle<()>>,
+    stderr: Arc<Mutex<StderrTail>>,
     cleanup: StdioCleanup,
     response_timeout: Duration,
     next_id: u64,
@@ -70,7 +112,7 @@ impl McpStdioClient {
 
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         for (key, value) in env_vars {
             cmd.env(key, value);
         }
@@ -82,6 +124,7 @@ impl McpStdioClient {
             child,
             sender: None,
             io_thread: None,
+            stderr: Arc::default(),
             cleanup: StdioCleanup::default(),
             response_timeout,
             next_id: 1,
@@ -105,12 +148,31 @@ impl McpStdioClient {
             .stdout
             .take()
             .ok_or_else(|| "MCP server stdout pipe unavailable".to_owned())?;
+        let stderr = self.child.stderr.take()
+            .ok_or_else(|| "MCP server stderr pipe unavailable".to_owned())?;
+        let capture = Arc::clone(&self.stderr);
         let (sender, receive) = mpsc::sync_channel(1);
         self.io_thread = Some(
             thread::Builder::new()
                 .name("wcm-smoke-stdio".to_string())
                 .stack_size(256 * 1024)
-                .spawn(move || run_io(stdin, stdout, receive))
+                .spawn(move || {
+                    let reader_capture = Arc::clone(&capture);
+                    let reader = thread::Builder::new().name("wcm-smoke-stderr".into())
+                        .stack_size(256 * 1024)
+                        .spawn(move || drain_stderr(stderr, &reader_capture));
+                    let reader = match reader {
+                        Ok(reader) => reader,
+                        Err(error) => {
+                            capture.lock().unwrap().read_error = Some(format!("start stderr reader: {error}"));
+                            return;
+                        }
+                    };
+                    run_io(stdin, stdout, receive);
+                    // The existing bounded cleanup owns this supervisor. An inherited
+                    // stderr pipe cannot turn its bounded join into an unbounded wait.
+                    reader.join().expect("MCP stderr reader panicked");
+                })
                 .map_err(|error| format!("start MCP server I/O thread: {error}"))?,
         );
         self.sender = Some(sender);
@@ -295,7 +357,15 @@ impl McpStdioClient {
     }
 
     pub fn finish(&mut self) -> Result<Value, String> {
-        let report = self.finish_report();
+        self.finish_checked(false)
+    }
+
+    pub(crate) fn finish_checked(&mut self, check_failed: bool) -> Result<Value, String> {
+        let mut report = self.finish_report();
+        if check_failed && report.get("serverStderr").is_none() {
+            report["serverStderr"] = self.stderr.lock().unwrap().snapshot();
+            self.cleanup.initial = Some(report.clone());
+        }
         if cleanup_complete(&report) {
             Ok(report)
         } else {
@@ -320,6 +390,11 @@ impl McpStdioClient {
             if force { Duration::ZERO } else { EXIT_GRACE },
         );
         report["cleanupCompleted"] = json!(cleanup_complete(&report));
+        if force || !cleanup_complete(&report) || report["serverExitCode"] != 0
+            || report["serverTerminationAttempted"] == true
+        {
+            report["serverStderr"] = self.stderr.lock().unwrap().snapshot();
+        }
         self.cleanup.initial = Some(report.clone());
         report
     }
@@ -695,6 +770,41 @@ mod tests {
     }
 
     #[test]
+    fn stderr_tail_retains_only_the_bounded_suffix_and_counts_all_bytes() {
+        let mut capture = StderrTail::default();
+        capture.append(b"discarded");
+        capture.append(&vec![b'x'; MAX_STDERR_BYTES + 10]);
+        capture.append(b"end");
+        let report = capture.snapshot();
+        assert_eq!(report["bytesRetained"], MAX_STDERR_BYTES);
+        assert_eq!(report["bytesObserved"], MAX_STDERR_BYTES + 22);
+        assert_eq!(report["tail"], format!("{}end", "x".repeat(MAX_STDERR_BYTES - 3)));
+        assert_eq!(report["truncated"], true);
+        assert_eq!(report["readComplete"], false);
+    }
+
+    #[test]
+    fn stderr_reader_reports_empty_eof_and_read_failure_without_fabricating_completion() {
+        let capture = Mutex::new(StderrTail::default());
+        drain_stderr(io::empty(), &capture);
+        let report = capture.lock().unwrap().snapshot();
+        assert_eq!(report["tail"], "");
+        assert_eq!(report["truncated"], false);
+        assert_eq!(report["readComplete"], true);
+        struct FailedRead;
+        impl Read for FailedRead {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("controlled stderr failure"))
+            }
+        }
+        let capture = Mutex::new(StderrTail::default());
+        drain_stderr(FailedRead, &capture);
+        let report = capture.lock().unwrap().snapshot();
+        assert_eq!(report["readError"], "controlled stderr failure");
+        assert_eq!(report["readComplete"], false);
+    }
+
+    #[test]
     fn expired_queued_request_never_reaches_the_server() {
         let (send, receive) = mpsc::sync_channel(1);
         let (reply, result) = mpsc::sync_channel(1);
@@ -780,6 +890,7 @@ mod tests {
         assert!(thread.is_some());
         let mut client = McpStdioClient {
             child: exited_child(), sender: None, io_thread: thread,
+            stderr: Arc::default(),
             cleanup: StdioCleanup {
                 initial: Some(json!({"serverExitObserved":true,"serverExitCode":0,"cleanupCompleted":false,
                     "ioThreadReleased":false,"ioThreadPanicked":false})),

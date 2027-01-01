@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.65.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.65.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -93,6 +93,8 @@ After building, check the executable independently of client configuration:
 The handshake requires an explicit, already-built `--server-bin`; it never builds through Cargo. It starts a child in the `manual` profile with audit disabled, checks `initialize`, `notifications/initialized`, `ping` and `tools/list`, then closes stdin. Success requires four passing report steps and normal server exit code 0 without forced termination. The report includes the server version, negotiated protocol, tool count and cleanup state. Each protocol request has a five-second deadline; this is not a five-second total runtime limit.
 
 This check does not call tools, inspect windows, create observation sessions or modify client configuration. It does not verify that a third-party client can launch this executable or that an application action works. The same command is available directly as `windows-control-smoke.exe handshake --server-bin <path-to-exe>`.
+
+For failed stdio requests or abnormal shutdown, smoke diagnostics include serverStderr: the last 8 KiB of bytes from this child process, observed/retained byte counts, truncation and read-completion state. Non-UTF-8 bytes use replacement characters. A dedicated reader drains stderr without mixing it into stdout or extending the request/cleanup deadlines. Successful normal runs omit the logs. This includes Cargo fallback diagnostics in core mode. Child stderr can contain application output; review and redact it before sharing a failed report.
 
 ## Capture and observe
 
