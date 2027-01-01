@@ -1303,6 +1303,16 @@ pub fn build_workflow_plan_checked(
                     ));
                 }
             }
+            if step.tool == "action.interact" && step.arguments.get("action").and_then(Value::as_str) == Some("setToggleState") {
+                let scoped = resolve.window_from_step.is_some() || resolve.session_from_step.is_some()
+                    || resolve_window_hash("uia", &resolve.arguments).ok().flatten().is_some();
+                if resolve.arguments.get("kind").and_then(Value::as_str) != Some("uia") || !scoped {
+                    return Err(WorkflowPlanError::new(
+                        format!("$.steps[{index}].targetFromStep"),
+                        "setToggleState requires a window-scoped UIA target.resolve source.",
+                    ));
+                }
+            }
             if step.tool == "target.read" {
                 let scoped = resolve.window_from_step.is_some() || resolve.session_from_step.is_some()
                     || resolve_window_hash("uia", &resolve.arguments).ok().flatten().is_some();
@@ -1697,6 +1707,27 @@ mod tests {
         let patched = plan(json!({"steps":[resolve,{"tool":"target.read","targetFromStep":0}],
             "recoveryPatches":[{"stepIndex":0,"arguments":{"kind":"point"}}]})).unwrap_err();
         assert_eq!(patched.input_path, "$.steps[1].targetFromStep");
+    }
+
+    #[test]
+    fn workflow_set_toggle_state_requires_scoped_uia_after_recovery_patches() {
+        let base = json!({"steps":[
+            {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture"}},
+            {"tool":"action.interact","targetFromStep":0,"arguments":{"action":"setToggleState","toggleState":"on"}}
+        ]});
+        assert!(build_workflow_plan_checked(base.as_object().unwrap()).is_ok());
+        for arguments in [json!({"kind":"dom"}), json!({"kind":"point"}), json!({"kind":"uia"})] {
+            let mut args = base.clone();
+            args["steps"][0]["arguments"] = arguments;
+            assert_eq!(build_workflow_plan_checked(args.as_object().unwrap()).unwrap_err().input_path, "$.steps[1].targetFromStep");
+        }
+        let mut patched = base.clone();
+        patched["recoveryPatches"] = json!([{"stepIndex":0,"arguments":{"kind":"dom"}}]);
+        assert_eq!(build_workflow_plan_checked(patched.as_object().unwrap()).unwrap_err().input_path, "$.steps[1].targetFromStep");
+        patched["steps"][1]["arguments"] = json!({"action":"click"});
+        patched["recoveryPatches"] = json!([{"stepIndex":0,"arguments":{"kind":"dom"}},
+            {"stepIndex":1,"arguments":{"action":"setToggleState","toggleState":"off"}}]);
+        assert_eq!(build_workflow_plan_checked(patched.as_object().unwrap()).unwrap_err().input_path, "$.steps[1].targetFromStep");
     }
 
     #[test]

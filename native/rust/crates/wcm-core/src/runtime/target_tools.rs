@@ -1361,6 +1361,7 @@ impl Runtime {
                     | "deltaY"
                     | "text"
                     | "rangeValue"
+                    | "toggleState"
                     | "key"
                     | "keys"
                     | "combo"
@@ -1394,6 +1395,7 @@ impl Runtime {
                         | "scroll"
                         | "scrollIntoView"
                         | "setRangeValue"
+                        | "setToggleState"
                         | "expand"
                         | "collapse"
                         | "typeText"
@@ -1408,7 +1410,7 @@ impl Runtime {
                     tool,
                     started_at,
                     Some("$.action"),
-                    "action.interact.action must be one of click, doubleClick, rightClick, longPress, drag, hover, scroll, scrollIntoView, setRangeValue, expand, collapse, typeText, pressKey, or hotkey.",
+                    "action.interact.action must be one of click, doubleClick, rightClick, longPress, drag, hover, scroll, scrollIntoView, setRangeValue, setToggleState, expand, collapse, typeText, pressKey, or hotkey.",
                 );
             }
         };
@@ -1425,6 +1427,24 @@ impl Runtime {
                 return self.action_interact_validation_failure(
                     tool, started_at, Some("$.rangeValue"),
                     "rangeValue is only accepted for setRangeValue.",
+                );
+            }
+            None
+        };
+        let toggle_state = if action == "setToggleState" {
+            match args.get("toggleState").and_then(Value::as_str) {
+                Some("on") => Some(true),
+                Some("off") => Some(false),
+                _ => return self.action_interact_validation_failure(
+                    tool, started_at, Some("$.toggleState"),
+                    "setToggleState requires toggleState on or off.",
+                ),
+            }
+        } else {
+            if args.contains_key("toggleState") {
+                return self.action_interact_validation_failure(
+                    tool, started_at, Some("$.toggleState"),
+                    "toggleState is only accepted for setToggleState.",
                 );
             }
             None
@@ -1536,7 +1556,7 @@ impl Runtime {
             .and_then(Value::as_str)
             .unwrap_or("");
 
-        if matches!(action, "scrollIntoView" | "setRangeValue" | "expand" | "collapse")
+        if matches!(action, "scrollIntoView" | "setRangeValue" | "setToggleState" | "expand" | "collapse")
             && (!matches!(execution_mode, "auto" | "semantic") || target_route != "uia")
         {
             return self.action_interact_validation_failure(
@@ -1613,6 +1633,7 @@ impl Runtime {
             let semantic_res = match action {
                 "scrollIntoView" => Some((uia_ops.scroll_into_view)(t, timeout_ms)),
                 "setRangeValue" => range_value.map(|value| (uia_ops.set_range_value)(t, value, timeout_ms)),
+                "setToggleState" => toggle_state.map(|on| (uia_ops.set_toggle_state)(t, on, timeout_ms)),
                 "expand" | "collapse" => Some((uia_ops.set_expansion)(t, action == "expand", timeout_ms)),
                 "click" => match parse_interact_button(action, args) {
                     Ok(bg_input::MouseButton::Left) => Some((uia_ops.invoke)(t, timeout_ms)),
@@ -2358,6 +2379,7 @@ impl LegacySemanticUiaOps<'static> {
 struct UiaSemanticOps<'a> {
     invoke: UiaInvokeFn<'a>,
     set_expansion: &'a dyn Fn(&JsonObject, bool, u64) -> Result<JsonObject, ProviderError>,
+    set_toggle_state: &'a dyn Fn(&JsonObject, bool, u64) -> Result<JsonObject, ProviderError>,
     set_range_value: UiaSetRangeValueFn<'a>,
     set_value: UiaSetValueFn<'a>,
     scroll: UiaScrollFn<'a>,
@@ -2369,6 +2391,7 @@ impl UiaSemanticOps<'static> {
         Self {
             invoke: &uia::uia_invoke,
             set_expansion: &uia::uia_set_expansion,
+            set_toggle_state: &uia::uia_set_toggle_state,
             set_range_value: &uia::uia_set_range_value,
             set_value: &uia::uia_set_value,
             scroll: &uia::uia_scroll,
@@ -5146,6 +5169,99 @@ mod tests {
                 }
                 assert!(!Value::Object(view).to_string().contains("fixture text"));
             }
+        }
+    }
+
+    #[test]
+    fn set_toggle_state_routes_explicit_states_and_preserves_receipts() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("action.interact").unwrap();
+        runtime.set_target("switch", json!({"route":"uia","windowHandleHash":"fixture","runtimeIdHash":"switch-id"}).as_object().unwrap().clone());
+        let calls = std::cell::Cell::new(0);
+        let set = |_: &JsonObject, on: bool, timeout: u64| {
+            calls.set(calls.get()+1);
+            assert_eq!(timeout, 250);
+            let state = if on { "on" } else { "off" };
+            Ok(json!({"toggleStateBefore":state,"toggleStateAfter":state,"expectedToggleState":state,
+                "toggleAlreadySatisfied":true,"toggleSetAcknowledged":false,"toggleStateVerified":false,
+                "noOp":true,"dispatched":false,"dispatchPrimitiveAttempts":0,"verified":false
+            }).as_object().unwrap().clone())
+        };
+        let ops = UiaSemanticOps { set_toggle_state: &set, ..UiaSemanticOps::live() };
+        for state in ["on", "off"] {
+            for mode in ["auto", "semantic"] {
+                let args = json!({"action":"setToggleState","targetId":"switch","toggleState":state,"executionMode":mode,"timeoutMs":250});
+                let result = runtime.action_interact_dispatch_with_uia(&tool, 0, args.as_object().unwrap(), &mut None, &ops);
+                assert_eq!(result["ok"], true, "{result:?}");
+                for level in ["standard", "summary"] {
+                    let view = crate::result::apply_evidence_level(result.clone(), Some(level), None);
+                    for section in ["evidence", if level == "standard" { "data" } else { "summary" }] {
+                        assert_eq!(view[section]["toggleStateAfter"], state);
+                        assert_eq!(view[section]["expectedToggleState"], state);
+                        assert_eq!(view[section]["toggleAlreadySatisfied"], true);
+                        assert_eq!(view[section]["toggleStateVerified"], false);
+                    }
+                }
+            }
+        }
+        assert_eq!(calls.get(), 4);
+    }
+
+    #[test]
+    fn set_toggle_state_failure_preserves_uncertain_dispatch_without_safe_retry() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("action.interact").unwrap();
+        runtime.set_target("switch", json!({"route":"uia"}).as_object().unwrap().clone());
+        for acknowledged in [false, true] {
+            let set = |_: &JsonObject, _: bool, _: u64| Err(ProviderError::new(
+                "stale_target", "fixture identity loss", json!({"dispatched":null,
+                    "dispatchPrimitiveAttempts":1,"dispatchPrimitiveAcknowledgements":usize::from(acknowledged),
+                    "partialDispatchPossible":true,"expectedToggleState":"on","toggleStateBefore":null,
+                    "toggleStateAfter":null,"toggleSetAcknowledged":acknowledged,"toggleStateVerified":false,
+                    "toggleAlreadySatisfied":false,"fallbackAttempted":false
+                }).as_object().unwrap().clone()));
+            let ops = UiaSemanticOps { set_toggle_state: &set, ..UiaSemanticOps::live() };
+            let result = runtime.action_interact_dispatch_with_uia(&tool, 0,
+                json!({"action":"setToggleState","targetId":"switch","toggleState":"on"}).as_object().unwrap(), &mut None, &ops);
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["evidence"]["dispatchPrimitiveAttempts"], 1);
+            assert_eq!(result["evidence"]["toggleSetAcknowledged"], acknowledged);
+            assert_eq!(result["evidence"]["toggleStateAfter"], Value::Null);
+            assert_eq!(result["evidence"]["toggleStateVerified"], false);
+            assert_eq!(result["error"]["recoverable"], false);
+        }
+    }
+
+    #[test]
+    fn set_toggle_state_rejects_invalid_fields_modes_and_routes_without_provider_calls() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("action.interact").unwrap();
+        runtime.set_target("switch", json!({"route":"uia","windowHandleHash":"fixture"}).as_object().unwrap().clone());
+        let set = |_: &JsonObject, _: bool, _: u64| -> Result<JsonObject, ProviderError> { panic!("invalid request reached provider") };
+        let ops = UiaSemanticOps { set_toggle_state: &set, ..UiaSemanticOps::live() };
+        for args in [
+            json!({"action":"setToggleState","targetId":"switch"}),
+            json!({"action":"setToggleState","targetId":"switch","toggleState":true}),
+            json!({"action":"setToggleState","targetId":"switch","toggleState":" on"}),
+            json!({"action":"setToggleState","targetId":"switch","toggleState":"indeterminate"}),
+            json!({"action":"click","targetId":"switch","toggleState":"on"}),
+            json!({"action":"setToggleState","toggleState":"on"}),
+            json!({"action":"setToggleState","targetId":"switch","toggleState":"on","rangeValue":0}),
+            json!({"action":"setToggleState","targetId":"switch","toggleState":"off","executionMode":"background"}),
+            json!({"action":"setToggleState","targetId":"switch","toggleState":"on","executionMode":"intrusive"}),
+            json!({"action":"setToggleState","targetId":"switch","toggleState":"on","windowHandleHash":"other"}),
+        ] {
+            let mut wake = None;
+            let result = runtime.action_interact_dispatch_with_uia(&tool, 0, args.as_object().unwrap(), &mut wake, &ops);
+            assert_eq!(result["ok"], false, "{result:?}");
+            assert_eq!(result["evidence"]["dispatched"], false);
+            assert!(wake.is_none());
+        }
+        for route in ["dom", "point", "ocr", "image"] {
+            runtime.set_target("other", json!({"route":route}).as_object().unwrap().clone());
+            let result = runtime.action_interact_dispatch_with_uia(&tool, 0,
+                json!({"action":"setToggleState","targetId":"other","toggleState":"on"}).as_object().unwrap(), &mut None, &ops);
+            assert_eq!(result["error"]["code"], "validation_failed");
         }
     }
 

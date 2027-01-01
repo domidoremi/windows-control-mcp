@@ -681,6 +681,75 @@ mod tests {
     }
 
     #[test]
+    fn set_toggle_state_stdio_schema_and_workflow_preflight_validate_before_dispatch() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let list = server.handle(json!(0), "tools/list", &json!({}));
+        let tool = list["result"]["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["name"] == "action.interact").unwrap();
+        assert!(tool["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap().contains(&json!("setToggleState")));
+        assert_eq!(tool["inputSchema"]["properties"]["toggleState"]["enum"], json!(["on","off"]));
+        for (args, code) in [
+            (json!({"action":"setToggleState","targetId":"missing"}), "validation_failed"),
+            (json!({"action":"setToggleState","toggleState":"on"}), "validation_failed"),
+            (json!({"action":"setToggleState","targetId":"missing","toggleState":true}), "validation_failed"),
+            (json!({"action":"setToggleState","targetId":"missing","toggleState":"indeterminate"}), "validation_failed"),
+            (json!({"action":"click","targetId":"missing","toggleState":"on"}), "validation_failed"),
+            (json!({"action":"setRangeValue","targetId":"missing","rangeValue":1,"toggleState":"on"}), "validation_failed"),
+            (json!({"action":"setToggleState","targetId":"missing","toggleState":"on","executionMode":"background"}), "validation_failed"),
+            (json!({"action":"setToggleState","targetId":"missing","toggleState":"on"}), "target_not_found"),
+        ] {
+            let response = server.handle(json!(1), "tools/call", &json!({"name":"action.interact","arguments":args}));
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["error"]["code"], code, "{result}");
+            assert_eq!(result["evidence"]["dispatched"], false);
+        }
+        for (arguments, valid) in [
+            (json!({"action":"setToggleState","toggleState":"on"}), true),
+            (json!({"action":"setToggleState","toggleState":"off","executionMode":"semantic"}), true),
+            (json!({"action":"setToggleState"}), false),
+            (json!({"action":"setToggleState","toggleState":"ON"}), false),
+            (json!({"action":"setToggleState","toggleState":"on","executionMode":"intrusive"}), false),
+            (json!({"action":"expand","toggleState":"on"}), false),
+        ] {
+            let response = server.handle(json!(2), "tools/call", &json!({"name":"workflow.run",
+                "arguments":{"dryRun":true,"steps":[
+                    {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture"}},
+                    {"tool":"action.interact","targetFromStep":0,"arguments":arguments}
+                ]}}));
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["ok"], valid, "{result}");
+            assert_eq!(result["evidence"]["stepsRun"], 0);
+            assert_eq!(result["evidence"]["dispatched"], false);
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
+    fn set_toggle_state_workflow_rejects_invalid_recovery_patches_before_execution() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        for patch in [json!({"toggleState":null}), json!({"toggleState":"indeterminate"}),
+            json!({"executionMode":"background"}), json!({"executionMode":"intrusive"}),
+            json!({"action":"click"}), json!({"rangeValue":0})] {
+            for dry in [false, true] {
+                let response = server.handle(json!(1), "tools/call", &json!({"name":"workflow.run",
+                    "arguments":{"dryRun":dry,"steps":[
+                        {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture"}},
+                        {"tool":"action.interact","targetFromStep":0,"arguments":{"action":"setToggleState","toggleState":"on"}}
+                    ],"recoveryPatches":[{"stepIndex":1,"arguments":patch}]}}));
+                let result = &response["result"]["structuredContent"];
+                assert_eq!(result["error"]["code"], "validation_failed", "{result}");
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert_eq!(result["evidence"]["dispatched"], false);
+            }
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
     fn expansion_stdio_schema_and_workflow_preflight_require_semantic_targets() {
         let audit_dir = WorkflowAuditDir::new();
         let runtime = Runtime::new(audit_dir.runtime_env());

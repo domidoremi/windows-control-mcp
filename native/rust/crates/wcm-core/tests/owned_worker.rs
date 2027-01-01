@@ -52,6 +52,10 @@ fn main() {
             assert_eq!(args.len(), 1);
             windows_test::scroll_state_fixture();
         }
+        Some("--set-toggle-state-fixture") => {
+            assert_eq!(args.len(), 1);
+            windows_test::set_toggle_state_fixture();
+        }
         Some("--physical-cursor-fixture") => windows_test::cursor_fixture(),
         Some("--frame-comparison-fixture") => {
             assert_eq!(args.len(), 1);
@@ -2036,23 +2040,31 @@ $window.Add_ContentRendered({
     $script:initialDocumentFocus = [System.Windows.Input.Keyboard]::FocusedElement
     $script:selectionChangedDuringRead = $false
     $script:focusChangedDuringRead = $false
+    $script:firstSelectionChange = $null
     function script:Update-DocumentReadProbe {
+        param([string]$source)
         if ($script:documentBox.SelectionStart -ne $script:selectionStart -or
             $script:documentBox.SelectionLength -ne $script:selectionLength -or
             $script:emptyDocumentBox.SelectionStart -ne 0 -or
             $script:emptyDocumentBox.SelectionLength -ne 0) {
             $script:selectionChangedDuringRead = $true
+            if ($null -eq $script:firstSelectionChange) {
+                $script:firstSelectionChange = 'source={0},document={1}/{2},expected={3}/{4},empty={5}/{6}' -f $source, $script:documentBox.SelectionStart, $script:documentBox.SelectionLength, $script:selectionStart, $script:selectionLength, $script:emptyDocumentBox.SelectionStart, $script:emptyDocumentBox.SelectionLength
+            }
         }
         if (-not [object]::ReferenceEquals([System.Windows.Input.Keyboard]::FocusedElement, $script:initialDocumentFocus)) {
             $script:focusChangedDuringRead = $true
         }
         $script:readProbe.Text = 'selectionChanged={0};focusChanged={1}' -f $script:selectionChangedDuringRead, $script:focusChangedDuringRead
+        if ($null -ne $script:firstSelectionChange) {
+            $script:readProbe.Text += ';firstSelectionChange=' + $script:firstSelectionChange
+        }
     }
-    $script:documentBox.Add_SelectionChanged({ Update-DocumentReadProbe })
-    $script:emptyDocumentBox.Add_SelectionChanged({ Update-DocumentReadProbe })
-    $window.Add_GotKeyboardFocus({ Update-DocumentReadProbe })
-    $window.Add_LostKeyboardFocus({ Update-DocumentReadProbe })
-    Update-DocumentReadProbe
+    $script:documentBox.Add_SelectionChanged({ Update-DocumentReadProbe 'document_selection' })
+    $script:emptyDocumentBox.Add_SelectionChanged({ Update-DocumentReadProbe 'empty_selection' })
+    $window.Add_GotKeyboardFocus({ Update-DocumentReadProbe 'focus_gained' })
+    $window.Add_LostKeyboardFocus({ Update-DocumentReadProbe 'focus_lost' })
+    Update-DocumentReadProbe 'initial_check'
     $window.Title = 'Wcm owned worker fixture ready'
 })
 [void]$window.ShowDialog()
@@ -2087,14 +2099,14 @@ $window.Add_ContentRendered({
             let document = resolve(DOCUMENT_ID);
             let empty = resolve(EMPTY_DOCUMENT_ID);
             let read_probe = resolve(89);
-            let assert_read_probe_unchanged = || {
+            let assert_read_probe_unchanged = |stage: &str| {
                 let probe = runtime.run_tool("target.read", &json!({"targetId":read_probe,
-                    "includeValue":true,"maxChars":100,"evidenceLevel":"standard"}));
-                assert_eq!(probe["ok"], true, "{probe:?}");
+                    "includeValue":true,"maxChars":1024,"evidenceLevel":"standard"}));
+                assert_eq!(probe["ok"], true, "stage={stage} {probe:?}");
                 assert_eq!(probe["data"]["values"][0]["text"],
-                    "selectionChanged=False;focusChanged=False", "{probe:?}");
+                    "selectionChanged=False;focusChanged=False", "stage={stage} {probe:?}");
             };
-            assert_read_probe_unchanged();
+            assert_read_probe_unchanged("after_initial_resolve");
             let mut selection_cases = 0;
             for (max, expected, truncated) in [
                 (3, "sec", true),
@@ -2127,6 +2139,7 @@ $window.Add_ContentRendered({
                     assert!(summary[section].get("textsPreview").is_none());
                 }
                 assert!(!serde_json::to_string(&summary).unwrap().contains(expected));
+                assert_read_probe_unchanged(&format!("after_selection_read_max_{max}"));
                 selection_cases += 1;
             }
             let caret = runtime.run_tool("target.read", &json!({"targetId":empty,
@@ -2139,12 +2152,14 @@ $window.Add_ContentRendered({
             assert_eq!(caret["data"]["selectionCollapsedRanges"], 1);
             assert_eq!(caret["data"]["textReturnedChars"], 0);
             assert_eq!(caret["data"]["textTruncated"], false);
+            assert_read_probe_unchanged("after_empty_selection_read");
             selection_cases += 1;
             let default_document = runtime.run_tool("target.read", &json!({"targetId":document,
                 "includeText":true,"maxChars":3,"evidenceLevel":"standard"}));
             assert_eq!(default_document["ok"], true, "{default_document:?}");
             assert_eq!(default_document["data"]["texts"], json!([{"text":"A😀中"}]));
             assert_eq!(default_document["data"]["textTruncated"], true);
+            assert_read_probe_unchanged("after_document_read");
             let selection_workflow = json!({"idempotencyKey":"owned-text-selection-read","steps":[
                 {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":hash,"query":{"automationId":"83"}}},
                 {"tool":"target.read","targetFromStep":0,"arguments":{"includeText":true,"textScope":"selection","maxChars":8}}
@@ -2154,12 +2169,13 @@ $window.Add_ContentRendered({
             assert_eq!(selected_workflow["evidence"]["stepsRun"], 2);
             assert!(!serde_json::to_string(&selected_workflow).unwrap().contains(SELECTED_DOCUMENT_TEXT));
             assert!(!serde_json::to_string(&selected_workflow["evidence"]["stepReceipts"]).unwrap().contains("\"texts\""));
+            assert_read_probe_unchanged("after_selection_workflow");
             let selection_replay = runtime.run_tool("workflow.run", &selection_workflow);
             assert_eq!(selection_replay["ok"], true, "{selection_replay:?}");
             assert_eq!(selection_replay["data"]["replayed"], true);
             assert_eq!(selection_replay["evidence"]["stepsRun"], 0);
             assert!(!serde_json::to_string(&selection_replay).unwrap().contains(SELECTED_DOCUMENT_TEXT));
-            assert_read_probe_unchanged();
+            assert_read_probe_unchanged("after_selection_workflow_replay");
             let slider = resolve(85);
             let progress = resolve(86);
             let parent = resolve(87);
@@ -2795,6 +2811,90 @@ $window.Add_ContentRendered({
         assert_eq!(endpoints, (Some(true), Some(true)));
     }
 
+    pub(super) fn set_toggle_state_fixture() {
+        let before = SessionEndpoint::capture();
+        let OwnedFixture { runtime, id, hash, desktop, fixture_pid, hwnd, .. } =
+            start_owned_fixture_with_args(&["--owned-control-fixture", "--checkbox"]);
+        let session = owned_session_guard(&runtime, &id);
+        let raw_desktop = desktop.0.0 as isize;
+        let raw_checkbox = desktop.child(hwnd, fixture_pid, CHECKBOX_ID).0 as isize;
+        let reader = thread::spawn(move || {
+            let desk = HDESK(raw_desktop as *mut _);
+            unsafe { SetThreadDesktop(desk) }.unwrap();
+            assert_eq!(unsafe { GetThreadDesktop(GetCurrentThreadId()) }.unwrap(), desk);
+            let mut env = RuntimeEnv::new();
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT".into(), "0".into());
+            let runtime = Runtime::new(env);
+            let found = runtime.run_tool("target.resolve", &json!({"kind":"uia","windowHandleHash":hash,
+                "query":{"controlType":"CheckBox","automationId":CHECKBOX_ID.to_string()}}));
+            assert_eq!(found["ok"], true, "{found:?}");
+            let target = found["data"]["targetId"].as_str().unwrap();
+            let checkbox = HWND(raw_checkbox as *mut _);
+            // Independent BM_GETCHECK reads the fixture state without invoking
+            // the UIA observation path. The controller retains the desktop.
+            let state = || read_message(checkbox, BM_GETCHECK, WPARAM(0), LPARAM(0));
+            assert_eq!(state(), 0);
+            for (requested, dispatch, expected) in [("off",false,0), ("on",true,1), ("on",false,1), ("off",true,0)] {
+                let action_before = SessionEndpoint::capture();
+                let result = runtime.run_tool("action.interact", &json!({"action":"setToggleState",
+                    "targetId":target,"toggleState":requested,"executionMode":"semantic","evidenceLevel":"standard"}));
+                let action_after = SessionEndpoint::capture();
+                assert_eq!(result["ok"], true, "{result:?}");
+                assert_eq!(state(), expected);
+                for section in ["data","evidence"] {
+                    let receipt = &result[section];
+                    assert_eq!(receipt["dispatchPrimitiveAttempts"], usize::from(dispatch));
+                    assert_eq!(receipt["dispatched"], dispatch);
+                    assert_eq!(receipt["toggleSetAcknowledged"], dispatch);
+                    assert_eq!(receipt["toggleStateVerified"], dispatch);
+                    assert_eq!(receipt["toggleAlreadySatisfied"], !dispatch);
+                    assert_eq!(receipt["toggleStateAfter"], requested);
+                    assert_eq!(receipt["targetIdentityMatched"], true, "section={section} requested={requested} result={result:?}");
+                    assert_eq!(receipt["verified"], false);
+                    // The reader is attached to the private desktop, where the
+                    // input desktop's foreground/cursor may be unavailable.
+                    // Require explicit, truthful samples instead of treating
+                    // unknown as preserved. The controller below independently
+                    // requires unchanged input-desktop endpoints for the fixture.
+                    for (key, observed) in [
+                        ("foregroundPreserved", action_before.foreground.zip(action_after.foreground).map(|(a,b)| a == b)),
+                        ("cursorPreserved", action_before.cursor.zip(action_after.cursor).map(|(a,b)| a == b)),
+                    ] {
+                        assert_eq!(receipt.get(key), Some(&json!(observed)),
+                            "section={section} requested={requested} field={key} result={result:?}");
+                    }
+                }
+            }
+            let workflow = json!({"idempotencyKey":"owned-set-toggle-state","steps":[
+                {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":hash,"query":{"automationId":CHECKBOX_ID.to_string()}}},
+                {"tool":"action.interact","targetFromStep":0,"arguments":{"action":"setToggleState","toggleState":"on"}}
+            ]});
+            let fresh = runtime.run_tool("workflow.run", &workflow);
+            assert_eq!(fresh["ok"], true, "{fresh:?}");
+            assert_eq!(state(), 1);
+            let changed = runtime.run_tool("action.interact", &json!({"action":"setToggleState","targetId":target,"toggleState":"off"}));
+            assert_eq!(changed["ok"], true, "{changed:?}");
+            assert_eq!(state(), 0);
+            let replay = runtime.run_tool("workflow.run", &workflow);
+            assert_eq!(replay["ok"], true, "{replay:?}");
+            assert_eq!(replay["data"]["replayed"], true);
+            assert_eq!(replay["evidence"]["stepsRun"], 0);
+            assert_eq!(state(), 0);
+        });
+        let outcome = reader.join();
+        desktop.close();
+        let closed = session.close();
+        let after = SessionEndpoint::capture();
+        outcome.unwrap();
+        assert_eq!(closed["data"]["processCleanupVerified"], true);
+        assert_eq!(closed["data"]["workerCleanup"]["workerExitObserved"], true);
+        assert_eq!(closed["data"]["workerCleanup"]["workerIoReleased"], true);
+        assert_eq!(before.foreground.zip(after.foreground).map(|(a,b)| a == b), Some(true));
+        assert_eq!(before.cursor.zip(after.cursor).map(|(a,b)| a == b), Some(true));
+        println!("set-toggle-state={}", json!({"stateCasesPassed":4,"workflowReplaySkippedMutation":true,"cleanupVerified":true}));
+    }
+
     pub(super) fn toggle_readback_fixture() {
         let before = SessionEndpoint::capture();
         let OwnedFixture { runtime, id, hash, desktop, fixture_pid, hwnd, .. } =
@@ -3135,6 +3235,7 @@ $window.Add_ContentRendered({
 
     pub(super) fn acceptance() {
         document_readback_fixture();
+        set_toggle_state_fixture();
         scroll_state_fixture();
         scroll_into_view_fixture();
         let foreground_before = unsafe { GetForegroundWindow() }.0 as isize;

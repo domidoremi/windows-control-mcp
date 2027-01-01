@@ -32,6 +32,21 @@ fn attach_scroll_item_readback(
 
 type RangeValueSample = Result<f64, &'static str>;
 
+fn attach_set_toggle_readback(
+    out: &mut crate::types::JsonObject, before: Option<&str>, after: Option<&str>,
+    on: bool, acknowledged: bool, already_satisfied: bool,
+) {
+    use serde_json::json;
+    let expected = if on { "on" } else { "off" };
+    out.insert("toggleStateBefore".into(), json!(before));
+    out.insert("toggleStateAfter".into(), json!(after));
+    out.insert("expectedToggleState".into(), json!(expected));
+    out.insert("toggleChangeObserved".into(), json!(before.zip(after).map(|(a, b)| a != b)));
+    out.insert("toggleSetAcknowledged".into(), json!(acknowledged));
+    out.insert("toggleStateVerified".into(), json!(acknowledged && after == Some(expected)));
+    out.insert("toggleAlreadySatisfied".into(), json!(already_satisfied && after == Some(expected)));
+}
+
 fn attach_range_value_readback(
     out: &mut crate::types::JsonObject, before: &RangeValueSample, after: &RangeValueSample,
     expected: f64, acknowledged: bool,
@@ -56,7 +71,7 @@ fn attach_range_value_readback(
 #[cfg(windows)]
 mod imp {
     use super::{ControlFilter, MAX_TRAVERSAL_NODES, StateProperty, RangeValueSample,
-        attach_range_value_readback, attach_scroll_item_readback};
+        attach_range_value_readback, attach_scroll_item_readback, attach_set_toggle_readback};
     use std::collections::VecDeque;
     use std::time::{Duration, Instant};
 
@@ -93,7 +108,7 @@ mod imp {
         UIA_PROPERTY_ID, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
         UIA_ScrollPatternId, UIA_ScrollItemPatternId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
         UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
-        UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
+        UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
         UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_ValueValuePropertyId, UIA_RangeValuePatternId, UIA_RangeValueValuePropertyId,
         UIA_RangeValueMinimumPropertyId, UIA_RangeValueMaximumPropertyId,
         UIA_RangeValueSmallChangePropertyId, UIA_RangeValueLargeChangePropertyId,
@@ -2017,6 +2032,105 @@ mod imp {
         out.insert("expansionChangeObserved".into(), json!(before.zip(after).map(|(a, b)| a != b)));
         out.insert("expansionVerified".into(), json!(acknowledged && after.is_some() && after == expected));
         result
+    }
+
+    fn strict_toggle_state(value: &VARIANT) -> Option<ToggleState> {
+        strict_i32(value).map(ToggleState).filter(|state| toggle_state_name(*state).is_some())
+    }
+
+    fn set_toggle_with_identity(
+        dispatch: &mut DispatchProgress, on: bool, mut matches: impl FnMut() -> bool,
+        mut sample: impl FnMut() -> Option<ToggleState>,
+        operation: impl FnOnce() -> Result<(), ProviderError>,
+    ) -> Result<JsonObject, ProviderError> {
+        let matched = matches();
+        let before = if matched { sample() } else { None };
+        if !matched || !matches() {
+            let mut error = stale_window_read(Ok(JsonObject::new()), "setToggleState");
+            attach_set_toggle_readback(&mut error.payload, None, None, on, false, false);
+            error.payload.insert("targetIdentityMatched".into(), json!(false));
+            error.payload.insert("targetIdentityCheckPhase".into(), json!("before_dispatch"));
+            return Err(error);
+        }
+        if before != Some(ToggleState_Off) && before != Some(ToggleState_On) {
+            let mut error = uia_error(
+                if before == Some(ToggleState_Indeterminate) { "unsupported_target" } else { "provider_unavailable" },
+                "Setting toggle state requires a known on/off state; indeterminate and unknown states are not cycled.",
+                "setToggleState",
+            );
+            attach_set_toggle_readback(&mut error.payload, before.and_then(toggle_state_name), None, on, false, false);
+            return Err(error);
+        }
+        let expected = if on { ToggleState_On } else { ToggleState_Off };
+        let already_satisfied = before == Some(expected);
+        let mut result = if already_satisfied {
+            Ok(JsonObject::new())
+        } else {
+            dispatch.call("TogglePattern.Toggle", true, operation).map(|()| JsonObject::new())
+        };
+        let acknowledged = !already_satisfied && result.is_ok();
+        let after = sample();
+        let matched = matches();
+        if !matched { result = Err(stale_window_read(result, "setToggleState")); }
+        let out = match &mut result { Ok(out) => out, Err(error) => &mut error.payload };
+        attach_set_toggle_readback(out, before.filter(|_| matched).and_then(toggle_state_name),
+            after.filter(|_| matched).and_then(toggle_state_name), on, acknowledged, already_satisfied && matched);
+        if already_satisfied {
+            out.insert("noOp".into(), json!(true));
+            out.insert("noOpReason".into(), json!("toggle_already_satisfied_at_precheck"));
+        }
+        out.insert("targetIdentityMatched".into(), json!(matched));
+        out.insert("targetIdentityCheckPhase".into(), json!(if already_satisfied { "after_read" } else { "after_dispatch" }));
+        result
+    }
+
+    fn toggle_search_failure(error: ProviderError) -> ProviderError {
+        let mut error = target_read_search_failure(error);
+        error.message = "The UIA target could not be revalidated for setting its toggle state.".into();
+        error.payload.insert("message".into(), json!(error.message));
+        error.payload.insert("action".into(), json!("setToggleState"));
+        error
+    }
+
+    pub fn uia_set_toggle_state(
+        target: &JsonObject, on: bool, timeout_ms: u64,
+    ) -> Result<JsonObject, ProviderError> {
+        observe_action(target, "uia-semantic", "uia_toggle_readback", |dispatch| {
+            let mut result: Result<JsonObject, ProviderError> = (|| {
+                let required = |key: &str| target.get(key).and_then(Value::as_str).filter(|value| !value.trim().is_empty());
+                let hash = required("windowHandleHash").ok_or_else(|| uia_error(
+                    "unsupported_target", "Setting toggle state requires a window-scoped UIA target.", "setToggleState"))?;
+                let runtime_id = required("runtimeIdHash").ok_or_else(|| uia_error(
+                    "unsupported_target", "Setting toggle state requires a resolved UIA runtime identity.", "setToggleState"))?;
+                let original = visual_target_by_hash(hash).ok_or_else(|| uia_error(
+                    "stale_target", "The original UIA window is unavailable.", "setToggleState"))?;
+                let _com = ComGuard::init()?;
+                let automation = create_automation()?;
+                let ResolvedElement { element: el, .. } = refind_or_stale(&automation, target, "setToggleState", timeout_ms)
+                    .map_err(toggle_search_failure)?;
+                let pattern = unsafe { el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
+                    .map_err(|_| uia_error("unsupported_target", "The UIA target does not expose TogglePattern.", "setToggleState"))?;
+                let mut out = set_toggle_with_identity(dispatch, on, || {
+                    TargetIdentity::capture(original.0) == Some(original.1)
+                        && visual_target_by_hash(hash) == Some(original)
+                        && element_runtime_id_hash(&el).ok().is_some_and(|id| id.eq_ignore_ascii_case(runtime_id))
+                }, || unsafe { el.GetCurrentPropertyValueEx(UIA_ToggleToggleStatePropertyId, true) }.ok()
+                    .as_ref().and_then(strict_toggle_state), || unsafe { pattern.Toggle() }
+                    .map_err(|error| uia_error("provider_unavailable",
+                        format!("TogglePattern.Toggle failed (HRESULT 0x{:08X}).", error.code().0 as u32), "setToggleState")))?;
+                out.insert("ok".into(), json!(true));
+                out.insert("provider".into(), json!("windows-rust"));
+                out.insert("mode".into(), json!("rust-uia"));
+                out.insert("action".into(), json!("setToggleState"));
+                out.insert("pattern".into(), json!("TogglePattern"));
+                Ok(out)
+            })();
+            let out = match &mut result { Ok(out) => out, Err(error) => &mut error.payload };
+            if !out.contains_key("toggleStateAfter") {
+                attach_set_toggle_readback(out, None, None, on, false, false);
+            }
+            result
+        })
     }
 
     pub fn uia_set_expansion(
@@ -4445,6 +4559,111 @@ mod imp {
         }
 
         #[test]
+        fn set_toggle_state_requires_strict_known_integer_states() {
+            for state in [ToggleState_Off, ToggleState_On, ToggleState_Indeterminate] {
+                assert_eq!(strict_toggle_state(&VARIANT::from(state.0)), Some(state));
+            }
+            for value in [VARIANT::default(), VARIANT::from(false), VARIANT::from(1_f64),
+                VARIANT::from(1_i64), VARIANT::from(99_i32), VARIANT::from("1")] {
+                assert_eq!(strict_toggle_state(&value), None);
+            }
+        }
+
+        #[test]
+        fn set_toggle_state_skips_matches_and_dispatches_one_change() {
+            for on in [false, true] {
+                let expected = if on { ToggleState_On } else { ToggleState_Off };
+                let opposite = if on { ToggleState_Off } else { ToggleState_On };
+                for no_op in [false, true] {
+                    let mut samples = [Some(if no_op { expected } else { opposite }), Some(expected)].into_iter();
+                    let calls = std::cell::Cell::new(0);
+                    let out = observe_action(&JsonObject::new(), "uia-semantic", "uia_toggle_readback", |dispatch| {
+                        set_toggle_with_identity(dispatch, on, || true, || samples.next().unwrap(), || {
+                            calls.set(calls.get() + 1); Ok(())
+                        })
+                    }).unwrap();
+                    assert_eq!(calls.get(), usize::from(!no_op));
+                    assert_eq!(out["dispatchPrimitiveAttempts"], usize::from(!no_op));
+                    assert_eq!(out["dispatched"], !no_op);
+                    assert_eq!(out["toggleAlreadySatisfied"], no_op);
+                    assert_eq!(out["toggleSetAcknowledged"], !no_op);
+                    assert_eq!(out["toggleStateVerified"], !no_op);
+                    assert_eq!(out["toggleStateAfter"], json!(toggle_state_name(expected)));
+                    assert_eq!(out["verified"], false);
+                }
+            }
+        }
+
+        #[test]
+        fn set_toggle_state_rejects_unknown_initial_states_without_dispatch() {
+            for state in [None, Some(ToggleState_Indeterminate), Some(ToggleState(99))] {
+                let error = observe_action(&JsonObject::new(), "uia-semantic", "uia_toggle_readback", |dispatch| {
+                    set_toggle_with_identity(dispatch, true, || true, || state, || panic!("unknown state dispatched"))
+                }).unwrap_err();
+                assert_eq!(error.payload["dispatchPrimitiveAttempts"], 0);
+                assert_eq!(error.payload["toggleStateVerified"], false);
+            }
+        }
+
+        #[test]
+        fn set_toggle_state_does_not_cycle_or_promote_changed_no_op_samples() {
+            for initial in [ToggleState_Off, ToggleState_On] {
+                for after in [None, Some(ToggleState_Off), Some(ToggleState_Indeterminate)] {
+                    let mut samples = [Some(initial), after].into_iter();
+                    let calls = std::cell::Cell::new(0);
+                    let out = observe_action(&JsonObject::new(), "uia-semantic", "uia_toggle_readback", |dispatch| {
+                        set_toggle_with_identity(dispatch, true, || true, || samples.next().unwrap(), || { calls.set(calls.get()+1); Ok(()) })
+                    }).unwrap();
+                    assert_eq!(calls.get(), usize::from(initial == ToggleState_Off));
+                    assert_eq!(out["toggleAlreadySatisfied"], false);
+                    assert_eq!(out["toggleStateVerified"], false);
+                    assert_eq!(out["toggleStateAfter"], json!(after.and_then(toggle_state_name)));
+                }
+            }
+        }
+
+        #[test]
+        fn set_toggle_state_identity_loss_revokes_samples_but_keeps_dispatch() {
+            for states in [[false, false, false], [true, false, false], [true, true, false]] {
+                let mut checks = states.into_iter();
+                let mut samples = [Some(ToggleState_Off), Some(ToggleState_On)].into_iter();
+                let error = observe_action(&JsonObject::new(), "uia-semantic", "uia_toggle_readback", |dispatch| {
+                    set_toggle_with_identity(dispatch, true, || checks.next().unwrap(), || samples.next().unwrap(), || Ok(()))
+                }).unwrap_err();
+                let out = error.payload;
+                assert_eq!(error.code, "stale_target");
+                assert_eq!(out["dispatchPrimitiveAttempts"], usize::from(states[0] && states[1]));
+                assert_eq!(out["toggleSetAcknowledged"], states[0] && states[1]);
+                assert_eq!(out["toggleStateBefore"], Value::Null);
+                assert_eq!(out["toggleStateAfter"], Value::Null);
+                assert_eq!(out["toggleStateVerified"], false);
+            }
+        }
+
+        #[test]
+        fn set_toggle_state_failed_dispatch_is_not_verified_by_matching_readback() {
+            let mut samples = [Some(ToggleState_Off), Some(ToggleState_On)].into_iter();
+            let error = observe_action(&JsonObject::new(), "uia-semantic", "uia_toggle_readback", |dispatch| {
+                set_toggle_with_identity(dispatch, true, || true, || samples.next().unwrap(), ||
+                    Err(uia_error("provider_unavailable", "ack unavailable", "setToggleState")))
+            }).unwrap_err();
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], 1);
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], 0);
+            assert_eq!(error.payload["partialDispatchPossible"], true);
+            assert_eq!(error.payload["toggleStateAfter"], "on");
+            assert_eq!(error.payload["toggleStateVerified"], false);
+        }
+
+        #[test]
+        fn set_toggle_state_requires_scoped_runtime_identity_before_native_calls() {
+            for target in [json!({}), json!({"windowHandleHash":"fixture"})] {
+                let error = uia_set_toggle_state(target.as_object().unwrap(), true, 50).unwrap_err();
+                assert_eq!(error.code, "unsupported_target");
+                assert_eq!(error.payload["dispatchPrimitiveAttempts"], 0);
+            }
+        }
+
+        #[test]
         fn explicit_expansion_skips_an_already_satisfied_state_without_claiming_dispatch() {
             for expand in [false, true] {
                 let expected = if expand { ExpandCollapseState_Expanded } else { ExpandCollapseState_Collapsed };
@@ -6400,7 +6619,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{uia_find, uia_invoke, uia_read, uia_read_with_options, uia_read_with_text_scope, uia_scroll, uia_scroll_into_view, uia_select, uia_set_expansion, uia_set_range_value, uia_set_value};
+pub use imp::{uia_find, uia_invoke, uia_read, uia_read_with_options, uia_read_with_text_scope, uia_scroll, uia_scroll_into_view, uia_select, uia_set_expansion, uia_set_toggle_state, uia_set_range_value, uia_set_value};
 
 #[cfg(windows)]
 pub(crate) use imp::{ComGuard, WaitReader, create_automation, uia_list};
@@ -6602,6 +6821,19 @@ pub fn uia_scroll_into_view(
             "COM IUIAutomation provider is only available on Windows.",
         );
         attach_scroll_item_readback(&mut error.payload, None, None, false);
+        Err(error)
+    })
+}
+
+#[cfg(not(windows))]
+pub fn uia_set_toggle_state(
+    target: &crate::types::JsonObject, on: bool, _timeout_ms: u64,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    super::action_evidence::observe_action(target, "uia-semantic", "uia_toggle_readback", |_| {
+        let mut error = crate::providers::ProviderError::unavailable(
+            "COM IUIAutomation provider is only available on Windows.",
+        );
+        attach_set_toggle_readback(&mut error.payload, None, None, on, false, false);
         Err(error)
     })
 }

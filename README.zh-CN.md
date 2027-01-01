@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.71.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.72.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -268,6 +268,14 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 `rangeValueSetAcknowledged` 表示 setter 确认；`expectedRangeValueObserved` 比较有限后值是否精确等于请求值，`rangeValueChangeObserved` 比较前后值。`rangeValueVerified` 要求 setter 确认、身份匹配且后值精确相等；整体 `verified=false`，不证明应用完成了业务操作。量化后的不同值如实返回不匹配。读回不可用时比较为 null，身份失效会撤销比较并保留派发进度。动作回执不含请求数值、前后样本或上下限；实际数值须显式 `target.read(includeRangeValue=true)`。
 
 重复设同一值仍可能有副作用。需要幂等恢复时使用下述 workflow.run；重放不再次设值。
+
+### 指定复选框或开关状态
+
+对提供 TogglePattern 的已解析窗口限定 UIA 目标，调用 `action.interact` 并传入 `{"action":"setToggleState","targetId":"<targetId>","toggleState":"on","executionMode":"semantic"}`。`toggleState` 必填，仅接受 `on`／`off`；其他动作拒绝该字段。仅支持 auto/semantic。DOM、坐标、OCR、图像目标以及 background/intrusive 模式在派发前停止，不回退到点击、按键、消息或系统输入。现有 `click` 仍执行切换。
+
+初态必须通过禁用 UIA 默认值替代的严格 VT_I4 读取确认为 on/off；未知或 indeterminate 初态不循环切换。初态已匹配时跳过 Toggle，返回 `noOp=true` 和零派发尝试；否则最多调用一次 Toggle，三态控件随后进入 indeterminate 时也不再次切换。无操作分支的 `toggleAlreadySatisfied` 要求独立复读仍匹配。`toggleStateVerified` 要求变更得到确认、窗口及 runtime 身份匹配且后态符合请求；`toggleSetAcknowledged` 单独记录确认。整体 `verified` 保持 false。
+
+采样及身份检查按顺序执行，不是原子操作。身份失效时丢弃状态样本，保留派发进度；读回匹配不弥补失败的调用确认。查找超时不限制同步 COM 调用。派发不确定时先检查再重试。控件状态匹配不证明应用层任务完成。工作流重放只返回历史回执，不重复 Toggle。
 
 ### 展开或折叠控件
 
