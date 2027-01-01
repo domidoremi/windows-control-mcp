@@ -89,6 +89,19 @@ fn observation_start_schema(properties: Value) -> JsonObject {
     schema
 }
 
+fn interaction_schema(properties: Value) -> JsonObject {
+    let mut schema = object_schema(properties, &["action"]);
+    schema.insert("if".into(), json!({
+        "required":["action"], "properties":{"action":{"const":"setRangeValue"}}
+    }));
+    schema.insert("then".into(), json!({
+        "required":["targetId","rangeValue"],
+        "properties":{"executionMode":{"enum":["auto","semantic"]}}
+    }));
+    schema.insert("else".into(), json!({"not":{"required":["rangeValue"]}}));
+    schema
+}
+
 fn observation_session_schema(mut properties: Value) -> JsonObject {
     properties["sessionId"] = json!({
         "type": "string", "minLength": 1, "pattern": "\\S"
@@ -891,7 +904,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             risk: ToolRisk::LowImpact,
             default_visible: true,
             enable_env: None,
-            input_schema: object_schema(
+            input_schema: interaction_schema(
                 json!({
                     "action": {
                         "type": "string",
@@ -905,6 +918,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                             "hover",
                             "scroll",
                             "scrollIntoView",
+                            "setRangeValue",
                             "typeText",
                             "pressKey",
                             "hotkey"
@@ -941,6 +955,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "deltaX": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64, "description": "Positive scrolls right. Omitted means zero. UIA accepts one nonzero axis and uses only its sign to request three small steps. On provider failure, amount is the planned step count. See dispatchPrimitiveAcknowledgements for acknowledged steps. Win32 background wheel messages require -32768 through 32767 on both axes before wake or dispatch." },
                     "deltaY": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64, "description": "Positive scrolls up. Omitted means zero when deltaX is present, otherwise -120. After parsing, CDP receipts retain both planned deltas in tool coordinates even on failure. Only the CDP request reverses deltaY. Win32 background wheel messages require -32768 through 32767 on both axes before wake or dispatch." },
                     "text": { "type": "string", "description": "Win32 background typeText queues one carriage return per CRLF, CR or LF, without Enter key events. Unicode windows receive UTF-16 WM_CHAR units. Use pressKey for a key action. Queue acknowledgement does not verify the resulting text." },
+                    "rangeValue": { "type": "number", "description": "Required only for setRangeValue on a resolved window-scoped UIA target in auto/semantic mode. Calls RangeValuePattern.SetValue once after confirming an unprotected, writable control, finite ordered bounds and an in-range request. No string parsing, clamping, rounding, step quantization or fallback. Readback compares finite values exactly. Receipts include acknowledgement and comparison flags, not numeric samples. Use target.read(includeRangeValue=true) for an explicit sample." },
                     "key": { "type": "string" },
                     "keys": {
                         "type": "array",
@@ -961,7 +976,6 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "expectedImpact": interaction_impact_schema(),
                     "reason": { "type": "string" }
                 }),
-                &["action"],
             ),
         },
         ToolDefinition {

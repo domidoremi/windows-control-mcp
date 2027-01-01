@@ -3651,14 +3651,15 @@ mod tests {
     }
 
     #[test]
-    fn scroll_into_view_workflow_failures_keep_dispatch_side_effect_state() {
-        for (dispatched, possible, expected) in [(Some(false), false, false), (Some(true), false, true), (None, true, true)] {
-            let result = json!({"ok":false, "evidence":{
-                "action":"scrollIntoView", "dispatched":dispatched, "partialDispatchPossible":possible,
-                "dispatchPrimitiveAttempts":usize::from(possible || dispatched == Some(true)),
-                "scrollIntoViewAcknowledged":false, "targetInViewObserved":null
-            }});
-            assert_eq!(workflow_step_may_have_side_effect("action.interact", result.as_object().unwrap()), expected);
+    fn semantic_workflow_failures_keep_dispatch_side_effect_state() {
+        for action in ["scrollIntoView", "setRangeValue"] {
+            for (dispatched, possible, expected) in [(Some(false), false, false), (Some(true), false, true), (None, true, true)] {
+                let result = json!({"ok":false, "evidence":{
+                    "action":action, "dispatched":dispatched, "partialDispatchPossible":possible,
+                    "dispatchPrimitiveAttempts":usize::from(possible || dispatched == Some(true)),
+                }});
+                assert_eq!(workflow_step_may_have_side_effect("action.interact", result.as_object().unwrap()), expected);
+            }
         }
     }
 

@@ -2023,7 +2023,10 @@ $window.Content = $panel
             let desk = HDESK(raw_desktop as *mut _);
             unsafe { SetThreadDesktop(desk) }.unwrap();
             assert_eq!(unsafe { GetThreadDesktop(GetCurrentThreadId()) }.unwrap(), desk);
-            let runtime = Runtime::new(RuntimeEnv::new());
+            let mut env = RuntimeEnv::new();
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT".into(), "0".into());
+            let runtime = Runtime::new(env);
             let resolve = |control_id: i32| {
                 let result = runtime.run_tool("target.resolve", &json!({
                     "kind":"uia", "query":{"windowHandleHash":hash,
@@ -2108,6 +2111,63 @@ $window.Content = $panel
                 assert!(!serialized.contains("second line"));
                 cases += 1;
             }
+            let range_read = |target: &str| {
+                let result = runtime.run_tool("target.read", &json!({"targetId":target,"includeRangeValue":true}));
+                assert_eq!(result["ok"], true, "{result:?}");
+                result["data"]["rangeValues"][0]["value"].as_f64().unwrap()
+            };
+            for value in [-12.5, -40.0, 100.0] {
+                let result = runtime.run_tool("action.interact", &json!({
+                    "action":"setRangeValue","targetId":slider,"rangeValue":value,"executionMode":"semantic"
+                }));
+                assert_eq!(result["ok"], true, "{result:?}");
+                for section in ["data","evidence"] {
+                    assert_eq!(result[section]["rangeValueSetAcknowledged"], true);
+                    assert_eq!(result[section]["rangeValueVerified"], true);
+                    assert_eq!(result[section]["dispatchPrimitiveAttempts"], 1);
+                    assert_eq!(result[section]["dispatchPrimitiveAcknowledgements"], 1);
+                    assert_eq!(result[section]["verified"], false);
+                    assert_eq!(result[section]["fallbackAttempted"], false);
+                    for field in ["rangeValue","rangeValues","value","minimum","maximum"] {
+                        assert!(result[section].get(field).is_none());
+                    }
+                }
+                assert_eq!(range_read(&slider), value);
+            }
+            for (target, value, expected, code) in [
+                (&slider, -40.5, 100.0, "validation_failed"),
+                (&slider, 100.5, 100.0, "validation_failed"),
+                (&progress, 80.0, 72.5, "unsupported_target"),
+            ] {
+                let result = runtime.run_tool("action.interact", &json!({
+                    "action":"setRangeValue","targetId":target,"rangeValue":value
+                }));
+                assert_eq!(result["ok"], false, "{result:?}");
+                assert_eq!(result["error"]["code"], code);
+                assert_eq!(result["evidence"]["dispatched"], false);
+                assert_eq!(result["evidence"]["dispatchPrimitiveAttempts"], 0);
+                assert_eq!(range_read(target), expected);
+            }
+            let workflow = json!({"idempotencyKey":"owned-range-workflow","steps":[
+                {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":hash,"query":{"automationId":"85"}}},
+                {"tool":"action.interact","targetFromStep":0,"arguments":{"action":"setRangeValue","rangeValue":-12.5}},
+                {"tool":"target.read","targetFromStep":0,"arguments":{"includeRangeValue":true}}
+            ]});
+            let result = runtime.run_tool("workflow.run", &workflow);
+            assert_eq!(result["ok"], true, "{result:?}");
+            assert_eq!(result["evidence"]["stepsRun"], 3);
+            assert_eq!(result["evidence"]["stepReceipts"]["1"]["result"]["evidence"]["rangeValueVerified"], true);
+            assert!(!serde_json::to_string(&result["evidence"]["stepReceipts"]).unwrap().contains("rangeValues"));
+            let intervening = runtime.run_tool("action.interact", &json!({
+                "action":"setRangeValue","targetId":slider,"rangeValue":20.25
+            }));
+            assert_eq!(intervening["ok"], true, "{intervening:?}");
+            assert_eq!(range_read(&slider), 20.25);
+            let replay = runtime.run_tool("workflow.run", &workflow);
+            assert_eq!(replay["ok"], true, "{replay:?}");
+            assert_eq!(replay["data"]["replayed"], true);
+            assert_eq!(replay["evidence"]["stepsRun"], 0);
+            assert_eq!(range_read(&slider), 20.25);
             cases
         });
         let outcome = reader.join();
@@ -2119,6 +2179,7 @@ $window.Content = $panel
         assert_eq!(before.foreground.zip(after.foreground).map(|(a,b)| a == b), Some(true));
         assert_eq!(before.cursor.zip(after.cursor).map(|(a,b)| a == b), Some(true));
         println!("document-readback={}", json!({"documentCasesPassed":cases,"rangeValueCasesPassed":3,
+            "rangeValueWriteCasesPassed":9,"rangeValueWorkflowReplaySkippedDispatch":true,
             "cleanupVerified":true, "foregroundPreserved":true, "cursorPreserved":true}));
     }
 

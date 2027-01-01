@@ -1344,6 +1344,7 @@ impl Runtime {
                     | "deltaX"
                     | "deltaY"
                     | "text"
+                    | "rangeValue"
                     | "key"
                     | "keys"
                     | "combo"
@@ -1376,6 +1377,7 @@ impl Runtime {
                         | "hover"
                         | "scroll"
                         | "scrollIntoView"
+                        | "setRangeValue"
                         | "typeText"
                         | "pressKey"
                         | "hotkey"
@@ -1388,9 +1390,26 @@ impl Runtime {
                     tool,
                     started_at,
                     Some("$.action"),
-                    "action.interact.action must be one of click, doubleClick, rightClick, longPress, drag, hover, scroll, scrollIntoView, typeText, pressKey, or hotkey.",
+                    "action.interact.action must be one of click, doubleClick, rightClick, longPress, drag, hover, scroll, scrollIntoView, setRangeValue, typeText, pressKey, or hotkey.",
                 );
             }
+        };
+        let range_value = if action == "setRangeValue" {
+            match args.get("rangeValue").and_then(Value::as_f64).filter(|value| value.is_finite()) {
+                Some(value) => Some(value),
+                None => return self.action_interact_validation_failure(
+                    tool, started_at, Some("$.rangeValue"),
+                    "setRangeValue requires a finite JSON number in rangeValue.",
+                ),
+            }
+        } else {
+            if args.contains_key("rangeValue") {
+                return self.action_interact_validation_failure(
+                    tool, started_at, Some("$.rangeValue"),
+                    "rangeValue is only accepted for setRangeValue.",
+                );
+            }
+            None
         };
         let execution_mode = match args.get("executionMode") {
             None => "auto",
@@ -1499,12 +1518,12 @@ impl Runtime {
             .and_then(Value::as_str)
             .unwrap_or("");
 
-        if action == "scrollIntoView"
+        if matches!(action, "scrollIntoView" | "setRangeValue")
             && (!matches!(execution_mode, "auto" | "semantic") || target_route != "uia")
         {
             return self.action_interact_validation_failure(
                 tool, started_at, Some("$.action"),
-                "scrollIntoView requires a resolved UIA target and executionMode auto or semantic; no fallback is available.",
+                "This action requires a resolved UIA target and executionMode auto or semantic; no fallback is available.",
             );
         }
 
@@ -1575,6 +1594,7 @@ impl Runtime {
         {
             let semantic_res = match action {
                 "scrollIntoView" => Some((uia_ops.scroll_into_view)(t, timeout_ms)),
+                "setRangeValue" => range_value.map(|value| (uia_ops.set_range_value)(t, value, timeout_ms)),
                 "click" => match parse_interact_button(action, args) {
                     Ok(bg_input::MouseButton::Left) => Some((uia_ops.invoke)(t, timeout_ms)),
                     Ok(_) => None,
@@ -2293,6 +2313,7 @@ fn parse_legacy_timeout_ms(
 
 type UiaInvokeFn<'a> = &'a dyn Fn(&JsonObject, u64) -> Result<JsonObject, ProviderError>;
 type UiaSetValueFn<'a> = &'a dyn Fn(&JsonObject, &str, u64) -> Result<JsonObject, ProviderError>;
+type UiaSetRangeValueFn<'a> = &'a dyn Fn(&JsonObject, f64, u64) -> Result<JsonObject, ProviderError>;
 type UiaSelectFn<'a> = &'a dyn Fn(&JsonObject, &str, u64) -> Result<JsonObject, ProviderError>;
 type UiaScrollFn<'a> =
     &'a dyn Fn(&JsonObject, &str, usize, u64) -> Result<JsonObject, ProviderError>;
@@ -2317,6 +2338,7 @@ impl LegacySemanticUiaOps<'static> {
 
 struct UiaSemanticOps<'a> {
     invoke: UiaInvokeFn<'a>,
+    set_range_value: UiaSetRangeValueFn<'a>,
     set_value: UiaSetValueFn<'a>,
     scroll: UiaScrollFn<'a>,
     scroll_into_view: UiaInvokeFn<'a>,
@@ -2326,6 +2348,7 @@ impl UiaSemanticOps<'static> {
     fn live() -> Self {
         Self {
             invoke: &uia::uia_invoke,
+            set_range_value: &uia::uia_set_range_value,
             set_value: &uia::uia_set_value,
             scroll: &uia::uia_scroll,
             scroll_into_view: &uia::uia_scroll_into_view,
@@ -5082,6 +5105,97 @@ mod tests {
                 }
                 assert!(!Value::Object(view).to_string().contains("fixture text"));
             }
+        }
+    }
+
+    #[test]
+    fn set_range_value_routes_numeric_requests_without_fallback_or_sample_receipts() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("action.interact").unwrap();
+        runtime.set_target("slider", json!({"route":"uia","windowHandleHash":"fixture","runtimeIdHash":"range-id"}).as_object().unwrap().clone());
+        let calls = std::cell::Cell::new(0);
+        let write = |_: &JsonObject, value: f64, timeout: u64| {
+            calls.set(calls.get() + 1);
+            assert!([0.0, -23.75, 0.5].contains(&value));
+            assert_eq!(timeout, 250);
+            Ok(json!({"rangeValueSetAcknowledged":true,"rangeValueReadBefore":"observed",
+                "rangeValueReadAfter":"observed","rangeValueChangeObserved":false,
+                "expectedRangeValueObserved":true,"rangeValueVerified":true,
+                "dispatched":true,"verified":false,"verificationMethod":"uia_range_value_readback",
+                "fallbackAttempted":false,"dispatchPrimitiveAttempts":1,"dispatchPrimitiveAcknowledgements":1
+            }).as_object().unwrap().clone())
+        };
+        let ops = UiaSemanticOps { set_range_value: &write, ..UiaSemanticOps::live() };
+        for (mode, value) in [(None, 0.0), (Some("auto"), -23.75), (Some("semantic"), 0.5)] {
+            let mut args = json!({"action":"setRangeValue","targetId":"slider","rangeValue":value,"timeoutMs":250});
+            if let Some(mode) = mode { args["executionMode"] = json!(mode); }
+            let result = runtime.action_interact_dispatch_with_uia(&tool, 0, args.as_object().unwrap(), &mut None, &ops);
+            assert_eq!(result["ok"], true, "{result:?}");
+            for level in ["standard", "summary"] {
+                let view = crate::result::apply_evidence_level(result.clone(), Some(level), None);
+                for section in ["evidence", if level == "standard" { "data" } else { "summary" }] {
+                    assert_eq!(view[section]["rangeValueSetAcknowledged"], true);
+                    assert_eq!(view[section]["rangeValueVerified"], true);
+                    assert_eq!(view[section]["rangeValueChangeObserved"], false);
+                    assert_eq!(view[section]["verified"], false);
+                    for field in ["rangeValue","rangeValues","minimum","maximum"] {
+                        assert!(view[section].get(field).is_none());
+                    }
+                }
+                assert!(!Value::Object(view).to_string().contains("-23.75"));
+            }
+        }
+        assert_eq!(calls.get(), 3);
+        for args in [
+            json!({"action":"setRangeValue","targetId":"slider"}),
+            json!({"action":"setRangeValue","targetId":"slider","rangeValue":"25"}),
+            json!({"action":"setRangeValue","targetId":"slider","rangeValue":null}),
+            json!({"action":"click","targetId":"slider","rangeValue":25}),
+            json!({"action":"setRangeValue","targetId":"slider","rangeValue":25,"executionMode":"background"}),
+            json!({"action":"setRangeValue","targetId":"slider","rangeValue":25,"executionMode":"intrusive"}),
+            json!({"action":"setRangeValue","targetId":"slider","rangeValue":25,"windowHandleHash":"conflict"}),
+            json!({"action":"setRangeValue","rangeValue":25}),
+        ] {
+            let mut wake = None;
+            let result = runtime.action_interact_dispatch_with_uia(&tool, 0, args.as_object().unwrap(), &mut wake, &ops);
+            assert_eq!(result["ok"], false, "{result:?}");
+            assert_eq!(result["evidence"]["dispatched"], false);
+            assert_eq!(result["evidence"]["fallbackAttempted"], false);
+            assert!(wake.is_none());
+        }
+        for route in ["dom", "point", "ocr", "image"] {
+            runtime.set_target("other", json!({"route":route}).as_object().unwrap().clone());
+            let result = runtime.action_interact_dispatch_with_uia(&tool, 0,
+                json!({"action":"setRangeValue","targetId":"other","rangeValue":25}).as_object().unwrap(), &mut None, &ops);
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["evidence"]["dispatched"], false);
+        }
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn set_range_value_failure_retains_acknowledgement_and_uncertain_dispatch() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("action.interact").unwrap();
+        runtime.set_target("slider", json!({"route":"uia"}).as_object().unwrap().clone());
+        for (dispatched, attempted, acknowledged) in [(Some(false), false, false), (None, true, false), (None, true, true)] {
+            let write = |_: &JsonObject, _: f64, _: u64| Err(ProviderError::new(
+                "stale_target", "fixture failure", json!({"dispatched":dispatched,
+                    "dispatchPrimitiveAttempts":usize::from(attempted),
+                    "dispatchPrimitiveAcknowledgements":usize::from(acknowledged),
+                    "partialDispatchPossible":attempted,
+                    "rangeValueSetAcknowledged":acknowledged,
+                    "expectedRangeValueObserved":null,"rangeValueVerified":false,"fallbackAttempted":false
+                }).as_object().unwrap().clone()));
+            let ops = UiaSemanticOps { set_range_value: &write, ..UiaSemanticOps::live() };
+            let result = runtime.action_interact_dispatch_with_uia(&tool, 0,
+                json!({"action":"setRangeValue","targetId":"slider","rangeValue":25}).as_object().unwrap(), &mut None, &ops);
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["evidence"]["dispatched"], json!(dispatched));
+            assert_eq!(result["evidence"]["rangeValueSetAcknowledged"], acknowledged);
+            assert_eq!(result["evidence"]["expectedRangeValueObserved"], Value::Null);
+            assert_eq!(result["evidence"]["rangeValueVerified"], false);
+            if attempted { assert_eq!(result["error"]["recoverable"], false); }
         }
     }
 

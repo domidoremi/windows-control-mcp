@@ -29,9 +29,33 @@ fn attach_scroll_item_readback(
     out.insert("scrollIntoViewVerified".into(), json!(acknowledged && after == Some(false)));
 }
 
+type RangeValueSample = Result<f64, &'static str>;
+
+fn attach_range_value_readback(
+    out: &mut crate::types::JsonObject, before: &RangeValueSample, after: &RangeValueSample,
+    expected: f64, acknowledged: bool,
+) {
+    use serde_json::json;
+    let before_value = before.as_ref().ok().filter(|value| value.is_finite());
+    let after_value = after.as_ref().ok().filter(|value| value.is_finite());
+    let status = |sample: &RangeValueSample| match sample {
+        Ok(value) if value.is_finite() => "observed",
+        Ok(_) => "read_failed",
+        Err(reason) => *reason,
+    };
+    out.insert("rangeValueSetAcknowledged".into(), json!(acknowledged));
+    out.insert("rangeValueReadBefore".into(), json!(status(before)));
+    out.insert("rangeValueReadAfter".into(), json!(status(after)));
+    out.insert("rangeValueChangeObserved".into(), json!(before_value.zip(after_value).map(|(a, b)| a != b)));
+    let matched = after_value.map(|value| expected.is_finite() && *value == expected);
+    out.insert("expectedRangeValueObserved".into(), json!(matched));
+    out.insert("rangeValueVerified".into(), json!(acknowledged && matched == Some(true)));
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::{ControlFilter, MAX_TRAVERSAL_NODES, StateProperty, attach_scroll_item_readback};
+    use super::{ControlFilter, MAX_TRAVERSAL_NODES, StateProperty, RangeValueSample,
+        attach_range_value_readback, attach_scroll_item_readback};
     use std::collections::VecDeque;
     use std::time::{Duration, Instant};
 
@@ -2099,6 +2123,170 @@ mod imp {
         Ok(out)
     }
 
+    pub fn uia_set_range_value(
+        target: &JsonObject, value: f64, timeout_ms: u64,
+    ) -> Result<JsonObject, ProviderError> {
+        observe_action(target, "uia-semantic", "uia_range_value_readback", |dispatch| {
+            let mut result = if value.is_finite() {
+                uia_set_range_value_dispatch(target, value, timeout_ms, dispatch)
+            } else {
+                Err(range_value_input_error("The requested range value must be finite."))
+            };
+            let out = match &mut result {
+                Ok(out) => out,
+                Err(error) => &mut error.payload,
+            };
+            if !out.contains_key("rangeValueSetAcknowledged") {
+                attach_range_value_readback(out, &Err("not_attempted"), &Err("not_attempted"), value, false);
+            }
+            result
+        })
+    }
+
+    fn range_value_input_error(message: &'static str) -> ProviderError {
+        let mut error = uia_error("validation_failed", message, "setRangeValue");
+        error.payload.insert("inputPath".into(), json!("$.rangeValue"));
+        error
+    }
+
+    fn validate_range_value_write(
+        value: f64, read_only: Option<bool>, minimum: Option<f64>, maximum: Option<f64>,
+    ) -> Result<(), ProviderError> {
+        if !value.is_finite() {
+            return Err(range_value_input_error("The requested range value must be finite."));
+        }
+        match read_only {
+            Some(false) => {}
+            Some(true) => return Err(uia_error("unsupported_target", "The UIA range value is read-only.", "setRangeValue")),
+            None => return Err(uia_error("provider_unavailable", "The UIA range read-only state could not be confirmed.", "setRangeValue")),
+        }
+        let Some((minimum, maximum)) = minimum.zip(maximum)
+            .filter(|(minimum, maximum)| minimum.is_finite() && maximum.is_finite() && minimum <= maximum)
+        else {
+            return Err(uia_error("provider_unavailable", "The UIA range bounds are unavailable or invalid.", "setRangeValue"));
+        };
+        if value < minimum || value > maximum {
+            return Err(range_value_input_error("The requested value is outside the current UIA range."));
+        }
+        Ok(())
+    }
+
+    fn prepare_range_value_write(
+        protection: Option<VARIANT>, read: impl FnOnce() -> Result<RangeValueSample, ProviderError>,
+    ) -> Result<RangeValueSample, ProviderError> {
+        require_unprotected(protection).map_err(|reason| uia_error(
+            if reason == "protected_control" { "unsupported_target" } else { "provider_unavailable" },
+            "The UIA control must be confirmed unprotected before setting its range value.", "setRangeValue",
+        ))?;
+        read()
+    }
+
+    fn range_value_number(value: Option<f64>) -> RangeValueSample {
+        value.filter(|value| value.is_finite()).ok_or("read_failed")
+    }
+
+    fn set_range_value_with_identity(
+        dispatch: &mut DispatchProgress, value: f64, mut matches: impl FnMut() -> bool,
+        prepare: impl FnOnce() -> Result<RangeValueSample, ProviderError>,
+        sample_after: impl FnOnce() -> RangeValueSample,
+        operation: impl FnOnce() -> Result<(), ProviderError>,
+    ) -> Result<JsonObject, ProviderError> {
+        if !matches() {
+            let mut error = stale_window_read(Ok(JsonObject::new()), "setRangeValue");
+            attach_range_value_readback(&mut error.payload, &Err("identity_unmatched"), &Err("identity_unmatched"), value, false);
+            error.payload.insert("targetIdentityMatched".into(), json!(false));
+            error.payload.insert("targetIdentityCheckPhase".into(), json!("before_dispatch"));
+            return Err(error);
+        }
+        let before = prepare()?;
+        // All preflight getters can enter the provider. Recheck immediately before SetValue.
+        if !matches() {
+            let mut error = stale_window_read(Ok(JsonObject::new()), "setRangeValue");
+            attach_range_value_readback(&mut error.payload, &Err("identity_unmatched"), &Err("identity_unmatched"), value, false);
+            error.payload.insert("targetIdentityMatched".into(), json!(false));
+            error.payload.insert("targetIdentityCheckPhase".into(), json!("before_dispatch"));
+            return Err(error);
+        }
+        let mut result = dispatch.call("RangeValuePattern.SetValue", true, operation)
+            .map(|()| JsonObject::new());
+        let acknowledged = result.is_ok();
+        let after = sample_after();
+        let matched = matches();
+        if !matched {
+            result = Err(stale_window_read(result, "setRangeValue"));
+        }
+        let out = match &mut result {
+            Ok(out) => out,
+            Err(error) => &mut error.payload,
+        };
+        if matched {
+            attach_range_value_readback(out, &before, &after, value, acknowledged);
+        } else {
+            attach_range_value_readback(out, &Err("identity_unmatched"), &Err("identity_unmatched"), value, acknowledged);
+        }
+        out.insert("targetIdentityMatched".into(), json!(matched));
+        out.insert("targetIdentityCheckPhase".into(), json!("after_dispatch"));
+        result
+    }
+
+    fn uia_set_range_value_dispatch(
+        target: &JsonObject, value: f64, timeout_ms: u64, dispatch: &mut DispatchProgress,
+    ) -> Result<JsonObject, ProviderError> {
+        let required = |key: &str| target.get(key).and_then(Value::as_str).filter(|value| !value.trim().is_empty());
+        let hash = required("windowHandleHash").ok_or_else(|| uia_error(
+            "unsupported_target", "Setting a range value requires a window-scoped UIA target.", "setRangeValue",
+        ))?;
+        let runtime_id = required("runtimeIdHash").ok_or_else(|| uia_error(
+            "unsupported_target", "Setting a range value requires an already resolved UIA runtime identity.", "setRangeValue",
+        ))?;
+        let original = visual_target_by_hash(hash).ok_or_else(|| uia_error(
+            "stale_target", "The original UIA window is unavailable.", "setRangeValue",
+        ))?;
+        let _com = ComGuard::init()?;
+        let automation = create_automation()?;
+        let ResolvedElement { element: el, .. } = refind_or_stale(&automation, target, "setRangeValue", timeout_ms)
+            .map_err(|error| {
+                let mut error = target_read_search_failure(error);
+                error.message = "The UIA target could not be revalidated for range-value writing.".into();
+                error.payload.insert("message".into(), json!(error.message));
+                error.payload.insert("action".into(), json!("setRangeValue"));
+                error
+            })?;
+        let pattern = unsafe {
+            el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+        }.map_err(|_| uia_error(
+            "unsupported_target", "The UIA target does not expose RangeValuePattern.", "setRangeValue",
+        ))?;
+        let mut out = set_range_value_with_identity(dispatch, value, || {
+            TargetIdentity::capture(original.0) == Some(original.1)
+                && visual_target_by_hash(hash) == Some(original)
+                && element_runtime_id_hash(&el).ok().is_some_and(|id| id.eq_ignore_ascii_case(runtime_id))
+        }, || {
+            prepare_range_value_write(
+                unsafe { el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok(), || {
+                    let read_only = unsafe { pattern.CurrentIsReadOnly() }.ok().map(|value| value.as_bool());
+                    let minimum = unsafe { pattern.CurrentMinimum() }.ok();
+                    let maximum = unsafe { pattern.CurrentMaximum() }.ok();
+                    validate_range_value_write(value, read_only, minimum, maximum)?;
+                    Ok(range_value_number(unsafe { pattern.CurrentValue() }.ok()))
+                },
+            )
+        }, || {
+            require_unprotected(unsafe { el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok())?;
+            range_value_number(unsafe { pattern.CurrentValue() }.ok())
+        }, || {
+            unsafe { pattern.SetValue(value) }.map_err(|error| uia_error(
+                "provider_unavailable", format!("RangeValuePattern.SetValue failed: {:?}", error.code()), "setRangeValue",
+            ))
+        })?;
+        out.insert("ok".into(), json!(true));
+        out.insert("provider".into(), json!("windows-rust"));
+        out.insert("mode".into(), json!("rust-uia"));
+        out.insert("action".into(), json!("setRangeValue"));
+        out.insert("pattern".into(), json!("RangeValuePattern"));
+        Ok(out)
+    }
+
     pub fn uia_set_value(
         target: &JsonObject,
         value: &str,
@@ -3175,6 +3363,178 @@ mod imp {
                 assert_eq!(out["targetResolved"], false);
                 assert_eq!(out["scrollIntoViewVerified"], false);
                 assert_eq!(out["verified"], false);
+            }
+        }
+
+        #[test]
+        fn range_value_write_validation_requires_finite_writable_ordered_bounds() {
+            for value in [-40.0, -23.75, 0.0, 100.0] {
+                assert!(validate_range_value_write(value, Some(false), Some(-40.0), Some(100.0)).is_ok());
+            }
+            for (value, read_only, minimum, maximum, code) in [
+                (f64::NAN, Some(false), Some(-40.0), Some(100.0), "validation_failed"),
+                (f64::INFINITY, Some(false), Some(-40.0), Some(100.0), "validation_failed"),
+                (f64::NEG_INFINITY, Some(false), Some(-40.0), Some(100.0), "validation_failed"),
+                (-40.5, Some(false), Some(-40.0), Some(100.0), "validation_failed"),
+                (100.5, Some(false), Some(-40.0), Some(100.0), "validation_failed"),
+                (-23.75, Some(true), Some(-40.0), Some(100.0), "unsupported_target"),
+                (-23.75, None, Some(-40.0), Some(100.0), "provider_unavailable"),
+                (-23.75, Some(false), None, Some(100.0), "provider_unavailable"),
+                (-23.75, Some(false), Some(-40.0), None, "provider_unavailable"),
+                (-23.75, Some(false), Some(f64::NAN), Some(100.0), "provider_unavailable"),
+                (-23.75, Some(false), Some(-40.0), Some(f64::INFINITY), "provider_unavailable"),
+                (-23.75, Some(false), Some(100.0), Some(-40.0), "provider_unavailable"),
+            ] {
+                let error = validate_range_value_write(value, read_only, minimum, maximum).unwrap_err();
+                assert_eq!(error.code, code);
+                for text in [error.message, Value::Object(error.payload).to_string()] {
+                    assert!(!text.contains("-23.75"));
+                    assert!(!text.contains("-40"));
+                    assert!(!text.contains("100"));
+                }
+            }
+            assert!(validate_range_value_write(0.0, Some(false), Some(0.0), Some(0.0)).is_ok());
+        }
+
+        #[test]
+        fn range_value_write_protection_blocks_getters_and_preflight_blocks_setter() {
+            for property in [None, Some(VARIANT::from(true)), Some(VARIANT::from(0i32))] {
+                let error = prepare_range_value_write(property, || panic!("protected range getter")).unwrap_err();
+                assert!(matches!(error.code.as_str(), "unsupported_target" | "provider_unavailable"));
+            }
+            for read_only in [None, Some(true)] {
+                let error = observe_action(&JsonObject::new(), "uia-semantic", "uia_range_value_readback", |dispatch| {
+                    set_range_value_with_identity(dispatch, -23.75, || true, || {
+                        prepare_range_value_write(Some(VARIANT::from(false)), || {
+                            validate_range_value_write(-23.75, read_only, Some(-40.0), Some(100.0))?;
+                            panic!("blocked range getter")
+                        })
+                    }, || panic!("blocked range readback"), || panic!("blocked range setter"))
+                }).unwrap_err();
+                assert_eq!(error.payload["dispatched"], false);
+                assert_eq!(error.payload["dispatchPrimitiveAttempts"], 0);
+            }
+        }
+
+        #[test]
+        fn range_value_write_readback_is_exact_acknowledged_and_numeric_sample_free() {
+            for (before, after, acknowledged, changed, matched, verified) in [
+                (Ok(-23.75), Ok(42.5), true, Some(true), Some(true), true),
+                (Ok(42.5), Ok(42.5), true, Some(false), Some(true), true),
+                (Ok(-23.75), Ok(42.0), true, Some(true), Some(false), false),
+                (Ok(-23.75), Ok(42.5), false, Some(true), Some(true), false),
+                (Err("read_failed"), Ok(42.5), true, None, Some(true), true),
+                (Ok(-23.75), Err("read_failed"), true, None, None, false),
+                (Ok(-23.75), Err("protection_unknown"), true, None, None, false),
+                (Ok(-23.75), Ok(f64::NAN), true, None, None, false),
+            ] {
+                let mut out = JsonObject::new();
+                attach_range_value_readback(&mut out, &before, &after, 42.5, acknowledged);
+                assert_eq!(out["rangeValueSetAcknowledged"], acknowledged);
+                assert_eq!(out["rangeValueChangeObserved"], json!(changed));
+                assert_eq!(out["expectedRangeValueObserved"], json!(matched));
+                assert_eq!(out["rangeValueVerified"], verified);
+                assert!(!Value::Object(out.clone()).to_string().contains("-23.75"));
+                assert!(!Value::Object(out).to_string().contains("42.5"));
+            }
+            for value in [None, Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY)] {
+                assert_eq!(range_value_number(value), Err("read_failed"));
+            }
+            assert_eq!(range_value_number(Some(-23.75)), Ok(-23.75));
+        }
+
+        #[test]
+        fn range_value_write_identity_loss_blocks_dispatch_or_revokes_comparison() {
+            for states in [[false, false, false], [true, false, false], [true, true, false]] {
+                let mut checks = states.into_iter();
+                let dispatched = std::cell::Cell::new(false);
+                let prepared = std::cell::Cell::new(false);
+                let error = observe_action(&JsonObject::new(), "uia-semantic", "uia_range_value_readback", |dispatch| {
+                    set_range_value_with_identity(dispatch, 42.5, || checks.next().unwrap(), || {
+                        prepared.set(true);
+                        Ok(Ok(-23.75))
+                    }, || Ok(42.5), || {
+                        dispatched.set(true);
+                        Ok(())
+                    })
+                }).unwrap_err();
+                assert_eq!(error.code, "stale_target");
+                assert_eq!(prepared.get(), states[0]);
+                assert_eq!(dispatched.get(), states[0] && states[1]);
+                let out = error.payload;
+                assert_eq!(out["dispatchPrimitiveAttempts"], usize::from(dispatched.get()));
+                assert_eq!(out["dispatchPrimitiveAcknowledgements"], usize::from(dispatched.get()));
+                assert_eq!(out["rangeValueSetAcknowledged"], dispatched.get());
+                assert_eq!(out["rangeValueReadBefore"], "identity_unmatched");
+                assert_eq!(out["rangeValueReadAfter"], "identity_unmatched");
+                assert_eq!(out["rangeValueChangeObserved"], Value::Null);
+                assert_eq!(out["expectedRangeValueObserved"], Value::Null);
+                assert_eq!(out["targetIdentityMatched"], false);
+                assert_eq!(out["targetResolved"], false);
+                assert_eq!(out["rangeValueVerified"], false);
+                assert_eq!(out["verified"], false);
+                assert!(!Value::Object(out).to_string().contains("42.5"));
+            }
+        }
+
+        #[test]
+        fn range_value_write_failed_setter_stays_failed_after_matching_readback() {
+            for matched in [true, false] {
+                let mut checks = [true, true, matched].into_iter();
+                let error = observe_action(&JsonObject::new(), "uia-semantic", "uia_range_value_readback", |dispatch| {
+                    set_range_value_with_identity(dispatch, 42.5, || checks.next().unwrap(), || Ok(Ok(-23.75)), || Ok(42.5), || {
+                        Err(uia_error("provider_unavailable", "Range setter acknowledgement was unavailable.", "setRangeValue"))
+                    })
+                }).unwrap_err();
+                let out = error.payload;
+                assert_eq!(out["dispatched"], Value::Null);
+                assert_eq!(out["partialDispatchPossible"], true);
+                assert_eq!(out["dispatchPrimitiveAttempts"], 1);
+                assert_eq!(out["dispatchPrimitiveAcknowledgements"], 0);
+                assert_eq!(out["rangeValueSetAcknowledged"], false);
+                assert_eq!(out["expectedRangeValueObserved"], if matched { json!(true) } else { Value::Null });
+                assert_eq!(out["rangeValueVerified"], false);
+                assert_eq!(out["verified"], false);
+                assert_eq!(out["verificationMethod"], "uia_range_value_readback");
+                assert_eq!(out["fallbackAttempted"], false);
+            }
+        }
+
+        #[test]
+        fn range_value_write_acknowledged_setter_retains_unavailable_readback() {
+            let out = observe_action(&JsonObject::new(), "uia-semantic", "uia_range_value_readback", |dispatch| {
+                set_range_value_with_identity(dispatch, 42.5, || true, || Ok(Ok(-23.75)), || Err("read_failed"), || Ok(()))
+            }).unwrap();
+            assert_eq!(out["dispatched"], true);
+            assert_eq!(out["dispatchPrimitiveAttempts"], 1);
+            assert_eq!(out["dispatchPrimitiveAcknowledgements"], 1);
+            assert_eq!(out["lastDispatchPrimitive"], "RangeValuePattern.SetValue");
+            assert_eq!(out["rangeValueSetAcknowledged"], true);
+            assert_eq!(out["rangeValueReadBefore"], "observed");
+            assert_eq!(out["rangeValueReadAfter"], "read_failed");
+            assert_eq!(out["expectedRangeValueObserved"], Value::Null);
+            assert_eq!(out["rangeValueVerified"], false);
+            assert_eq!(out["verified"], false);
+        }
+
+        #[test]
+        fn range_value_write_rejects_nonfinite_input_or_missing_identity_before_native_calls() {
+            for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let error = uia_set_range_value(&JsonObject::new(), value, 50).unwrap_err();
+                assert_eq!(error.code, "validation_failed");
+                assert_eq!(error.payload["inputPath"], "$.rangeValue");
+                assert_eq!(error.payload["dispatchPrimitiveAttempts"], 0);
+                assert_eq!(error.payload["rangeValueSetAcknowledged"], false);
+                assert_eq!(error.payload["rangeValueReadBefore"], "not_attempted");
+            }
+            for target in [json!({}), json!({"windowHandleHash":"fixture"})] {
+                let error = uia_set_range_value(target.as_object().unwrap(), 42.5, 50).unwrap_err();
+                assert_eq!(error.code, "unsupported_target");
+                assert_eq!(error.payload["dispatched"], false);
+                assert_eq!(error.payload["dispatchPrimitiveAttempts"], 0);
+                assert_eq!(error.payload["rangeValueSetAcknowledged"], false);
+                assert_eq!(error.payload["expectedRangeValueObserved"], Value::Null);
+                assert!(!Value::Object(error.payload).to_string().contains("42.5"));
             }
         }
 
@@ -4535,7 +4895,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{uia_find, uia_invoke, uia_read, uia_scroll, uia_scroll_into_view, uia_select, uia_set_value};
+pub use imp::{uia_find, uia_invoke, uia_read, uia_scroll, uia_scroll_into_view, uia_select, uia_set_range_value, uia_set_value};
 
 #[cfg(windows)]
 pub(crate) use imp::{ComGuard, WaitReader, create_automation, uia_list};
@@ -4696,6 +5056,25 @@ pub fn uia_scroll_into_view(
             "COM IUIAutomation provider is only available on Windows.",
         );
         attach_scroll_item_readback(&mut error.payload, None, None, false);
+        Err(error)
+    })
+}
+
+#[cfg(not(windows))]
+pub fn uia_set_range_value(
+    target: &crate::types::JsonObject, value: f64, _timeout_ms: u64,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    super::action_evidence::observe_action(target, "uia-semantic", "uia_range_value_readback", |_| {
+        let mut error = if value.is_finite() {
+            crate::providers::ProviderError::unavailable("COM IUIAutomation provider is only available on Windows.")
+        } else {
+            let mut payload = crate::types::JsonObject::new();
+            payload.insert("inputPath".into(), serde_json::json!("$.rangeValue"));
+            crate::providers::ProviderError::new(
+                "validation_failed", "The requested range value must be finite.", payload,
+            )
+        };
+        attach_range_value_readback(&mut error.payload, &Err("not_attempted"), &Err("not_attempted"), value, false);
         Err(error)
     })
 }

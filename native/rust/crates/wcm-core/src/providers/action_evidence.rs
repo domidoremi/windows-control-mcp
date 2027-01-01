@@ -209,6 +209,8 @@ pub(crate) fn copy_dispatch_and_readback(source: &JsonObject, destination: &mut 
         "lastDispatchPrimitive", "partialDispatchPossible",
         "verificationMethod", "valueReadBefore", "valueReadAfter", "valueChangeObserved",
         "expectedValueObserved", "valueVerified", "selectionMatchMode", "selectionSearchScope",
+        "rangeValueSetAcknowledged", "rangeValueReadBefore", "rangeValueReadAfter",
+        "rangeValueChangeObserved", "expectedRangeValueObserved", "rangeValueVerified",
         "itemSelectedBefore", "itemSelectedAfter", "selectionChangeObserved", "selectionVerified",
         "scrollDirection", "scrollPercentBefore", "scrollPercentAfter", "scrollChangeObserved",
         "expectedScrollDirectionObserved", "scrollDirectionVerified",
@@ -438,6 +440,34 @@ mod tests {
         let mut evidence = JsonObject::new();
         copy_action_evidence(&source, &mut evidence);
         assert_eq!(evidence, source);
+    }
+
+    #[test]
+    fn range_value_write_evidence_keeps_safe_readback_without_numeric_samples() {
+        let source = json!({
+            "rangeValueSetAcknowledged":true, "rangeValueReadBefore":"observed",
+            "rangeValueReadAfter":"read_failed", "rangeValueChangeObserved":null,
+            "expectedRangeValueObserved":null, "rangeValueVerified":false,
+            "dispatchPrimitiveAttempts":1, "dispatchPrimitiveAcknowledgements":1,
+            "lastDispatchPrimitive":"RangeValuePattern.SetValue", "dispatched":true,
+            "verificationMethod":"uia_range_value_readback", "verified":false,
+            "targetIdentityMatched":true, "targetIdentityCheckPhase":"after_dispatch",
+            "rangeValue":-23.75, "value":42.5, "minimum":-40.0, "maximum":100.0,
+            "rangeValues":[{"value":42.5}]
+        }).as_object().unwrap().clone();
+        for copy in [copy_dispatch_and_readback, copy_action_evidence] {
+            let mut evidence = JsonObject::new();
+            copy(&source, &mut evidence);
+            for key in ["rangeValueSetAcknowledged", "rangeValueReadBefore", "rangeValueReadAfter",
+                "rangeValueChangeObserved", "expectedRangeValueObserved", "rangeValueVerified",
+                "dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements", "lastDispatchPrimitive",
+                "dispatched", "verificationMethod"] {
+                assert_eq!(evidence[key], source[key], "{key}");
+            }
+            for key in ["rangeValue", "value", "minimum", "maximum", "rangeValues"] {
+                assert!(!evidence.contains_key(key), "{key}");
+            }
+        }
     }
 
     #[test]
