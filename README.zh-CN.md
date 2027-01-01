@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.68.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.68.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -73,6 +73,8 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 `--client` 仅接受 `auto`（默认）或 `codex`，忽略 ASCII 大小写。非法值在读取任何配置前返回退出码 2，指定 `--config-path` 时也不例外。显式配置路径优先，沿用现有 JSON/TOML 格式识别。Rust 调用方必须将 `ClientConfigOptions.client` 从字符串迁移为 `ConfigClient::Auto` 或 `ConfigClient::Codex`。
 
 检查工具会自动识别本项目 `native/rust/target/debug` 或 `native/rust/target/release` 目录中的 `windows-control-mcp-native.exe`。若使用自定义目录，请追加 `--entrypoint-path '<path-to-exe>'`，填入服务端可执行文件的完整路径。指定 `--strict` 后，检查发现问题时返回退出码 1。
+
+JSON/TOML 的每个 `env` 成员都必须为字符串，自定义键也不例外。自定义值不是字符串时返回 `configStatus="entry-invalid"`；诊断只标明键名与类型，不输出值。空字符串及 `"42"` 等字符串仍然有效。检查不会改写配置或启动服务。
 
 `hasWindowsControlMcp=true` 只表示命令和参数匹配，不代表服务可启动。Codex TOML 中 `enabled=false` 返回 `configStatus="entry-disabled"`，非布尔值返回 `entry-invalid`；检查只给出编辑该字段及重启客户端的提示，不会更改配置或启用服务。有效 Cargo 配置缺少可解析的 Cargo 时返回 `runtime-unavailable`；须让客户端进程的 PATH 能找到 Cargo，或配置独立 EXE，然后重启客户端。配置错误、停用或入口缺失的状态优先。
 
