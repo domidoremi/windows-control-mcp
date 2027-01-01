@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.87.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.88.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -304,7 +304,13 @@ input/textarea/select/option、編集可能領域、script/style/template/noscri
 
 `timeoutMs` は `min(timeoutMs,2500)` ミリ秒のクライアント CDP I/O 予算です。リモート JavaScript の停止やブラウザー実行の厳密な期限は保証しません。期限後のサンプルは破棄します。ワークフローの `targetFromStep` も同じ制約で DOM 解決元を受け付けます。リプレイは再検索せず、値本文を保持しない過去のレシートを返します。
 
-### Web 要素の出現・消失を待つ
+### Web 要素・状態を待つ
+
+`condition=dom_expansion_state` と `expectedExpansionState=expanded` または `collapsed` で折り畳みパネルを待機します。各標本ではネイティブの `details.open` を優先し、その他の HTMLElement では厳密な `aria-expanded="true"/"false"` のみを読みます。要素不在、ARIA の欠落・無効値、非 HTML 要素では待機を続け、`collapsed` と判定しません。完了した標本は `expansionState` と `expansionStateObservation`（`observed`、`not_found`、`not_exposed`）を返し、失敗・期限後の読み取りは一致しません。展開・折り畳み操作、フォーカス、画面取得、CSS 推論は行いません。ページを固定し、ロケーターを再検索するため、置換ノードも一致できます。ネイティブセッション・ウィンドウのバインドと UIA 固有状態は拒否します。workflow replay は履歴のみを返し、ページを再確認しません。
+
+```json
+{"condition":"dom_expansion_state","expectedExpansionState":"expanded","query":{"selector":"#panel"},"timeoutMs":3000}
+```
 
 `condition="dom_value_equals"` と `expectedValue` で現在の `.value` property を待機します。例：`{"condition":"dom_value_equals","expectedValue":"Ready🦀","query":{"pageId":"<pageId>","selector":"#entry"}}`。autocomplete が空/on/off の textarea と text input のみを扱い、その他または保護された要素は直ちに失敗します。比較は大文字小文字、空白、Unicode を正規化せず保持し、空文字を含め最大 16384 Unicode scalar を受け付けます。要素不在または有効な不一致は再観測します。実際値と期待値の本文は結果、要約、監査、workflow/replay receipt に含めません。現在値の標本だけを確認し、value attribute や保存完了の証明にはしません。
 
@@ -312,7 +318,7 @@ DOM provider を有効にし、ループバック CDP を設定してから `obs
 
 最初の読み取りでページが一意に一致する必要があります。pageId は完全一致、pageUrl/pageTitle は大文字小文字を区別する部分一致です。同じ endpoint と target ID を固定し、各読み取りの前後で確認します。ページが失われても別ページへ切り替えません。ロケーターを再検索する方式で、ノードや文書を固定せず、同じページ内のナビゲーションも防ぎません。トップレベル document のみを検査し、iframe 内や shadow tree は対象外です。存在は可視性、有効状態、クリック可能性、保存完了を証明しません。
 
-完全な Boolean サンプルだけが条件を満たせます。ページ終了、スクリプト・通信失敗、識別情報の不一致を消失とみなしません。各読み取りは待機の残り時間を共有し、CDP 通信は最大 2500ms です。遅延サンプルは成功せず、期限はリモート JavaScript を強制停止しません。結果は found、完全性、識別情報の診断のみで、本文、フォーム値、ターゲットオブジェクトを返しません。入力、フォーカス、キャプチャ、ターゲットキャッシュへの書き込みは行いません。`conditionVerified=true` はその条件サンプルのみを確認し、全体の `verified=false` を維持します。成功したワークフローを同じキーで再生しても、履歴の回収だけでページを再検索しません。
+出現・消失条件では、完全な Boolean サンプルだけが条件を満たせます。ページ終了、スクリプト・通信失敗、識別情報の不一致を消失とみなしません。各読み取りは待機の残り時間を共有し、CDP 通信は最大 2500ms です。遅延サンプルは成功せず、期限はリモート JavaScript を強制停止しません。結果は found、完全性、識別情報の診断のみで、本文、フォーム値、ターゲットオブジェクトを返しません。入力、フォーカス、キャプチャ、ターゲットキャッシュへの書き込みは行いません。`conditionVerified=true` はその条件サンプルのみを確認し、全体の `verified=false` を維持します。成功したワークフローを同じキーで再生しても、履歴の回収だけでページを再検索しません。
 
 ### スライダーや進捗表示を読み取る
 

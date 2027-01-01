@@ -1845,6 +1845,7 @@ impl Runtime {
                 | "dom_present"
                 | "dom_absent"
                 | "dom_value_equals"
+                | "dom_expansion_state"
         ) {
             return self.wait_validation_failure(
                 tool,
@@ -1873,6 +1874,14 @@ impl Runtime {
             }
         };
         let expected_expansion_state = match (condition, args.get("expectedExpansionState")) {
+            ("dom_expansion_state", Some(Value::String(state)))
+                if matches!(state.as_str(), "collapsed" | "expanded") => state.as_str(),
+            ("dom_expansion_state", _) => {
+                return self.wait_validation_failure(
+                    tool, started_at, "$.expectedExpansionState", "wait_expected_expansion_state_invalid",
+                    "dom_expansion_state requires expectedExpansionState=collapsed/expanded.",
+                );
+            }
             ("uia_expansion_state", Some(Value::String(state)))
                 if matches!(state.as_str(), "collapsed" | "expanded" | "partiallyExpanded" | "leafNode") => state.as_str(),
             ("uia_expansion_state", _) => {
@@ -1885,7 +1894,7 @@ impl Runtime {
             (_, Some(_)) => {
                 return self.wait_validation_failure(
                     tool, started_at, "$.expectedExpansionState", "wait_expected_expansion_state_unsupported",
-                    "expectedExpansionState is supported only for condition=uia_expansion_state.",
+                    "expectedExpansionState is supported only for condition=uia_expansion_state or dom_expansion_state.",
                 );
             }
         };
@@ -2352,6 +2361,7 @@ impl Runtime {
                     "window_present" | "window_absent" => find_matching_window(&query),
                     "dom_present" | "dom_absent" => dom_reader.read(&self.env, &query, deadline.saturating_duration_since(Instant::now())),
                     "dom_value_equals" => dom_reader.value_equals(&self.env, &query, expected_value, deadline.saturating_duration_since(Instant::now())),
+                    "dom_expansion_state" => dom_reader.expansion_state(&self.env, &query, deadline.saturating_duration_since(Instant::now())),
                     "uia_value_equals" => uia_reader.value_equals(&query, expected_value, timeout_ms.min(800))
                         .and_then(uia_wait_observation),
                     _ => {
@@ -2368,7 +2378,7 @@ impl Runtime {
                     };
                     payload.insert("expectedToggleState".to_string(), json!(expected_toggle_state));
                 }
-                if condition == "uia_expansion_state" {
+                if matches!(condition, "uia_expansion_state" | "dom_expansion_state") {
                     let payload = match &mut observation {
                         Ok(payload) => payload,
                         Err(error) => &mut error.payload,
@@ -3491,7 +3501,7 @@ fn older_visual_frame(error: &crate::providers::ProviderError) -> bool {
 }
 
 pub(super) fn dom_wait_condition(condition: &str) -> bool {
-    matches!(condition, "dom_present" | "dom_absent" | "dom_value_equals")
+    matches!(condition, "dom_present" | "dom_absent" | "dom_value_equals" | "dom_expansion_state")
 }
 
 fn evaluate_dom_wait_observation(
@@ -3502,7 +3512,22 @@ fn evaluate_dom_wait_observation(
         && payload.get("searchComplete").and_then(Value::as_bool) == Some(true)
         && let Some(found) = payload.get("found").and_then(Value::as_bool)
     {
-        if condition != "dom_value_equals" {
+        if condition == "dom_expansion_state" {
+            let state = payload.get("expansionState");
+            let observation = payload.get("expansionStateObservation").and_then(Value::as_str);
+            if state == Some(&Value::Null)
+                && ((!found && observation == Some("not_found"))
+                    || (found && observation == Some("not_exposed"))) {
+                return Ok((false, payload));
+            }
+            if found && observation == Some("observed")
+                && state.and_then(Value::as_str).is_some_and(|state| matches!(state, "expanded" | "collapsed"))
+                && payload.get("expectedExpansionState").and_then(Value::as_str)
+                    .is_some_and(|state| matches!(state, "expanded" | "collapsed"))
+            {
+                return Ok((state == payload.get("expectedExpansionState"), payload));
+            }
+        } else if condition != "dom_value_equals" {
             return Ok((found == (condition == "dom_present"), payload));
         }
         let observation = payload.get("valueObservation").and_then(Value::as_str);
@@ -3979,6 +4004,31 @@ mod tests {
             json!({"found":true,"valueMatches":true,"valueObservation":"protected_control"}),
             json!({"found":true,"valueMatches":true}),
         ] { assert!(evaluate(sample).is_err()); }
+    }
+
+    #[test]
+    fn dom_expansion_wait_validates_state_and_scope_before_provider_access() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let valid = json!({"condition":"dom_expansion_state","expectedExpansionState":"expanded","query":{"selector":"#tree"}});
+        for state in [Value::Null, json!(true), json!("partiallyExpanded"), json!("leafNode"), json!("Expanded")] {
+            let mut args = valid.clone(); args["expectedExpansionState"] = state;
+            let result = runtime.run_tool("observe.waitFor", &args);
+            assert_eq!(result["evidence"]["inputPath"], "$.expectedExpansionState");
+            assert_eq!(result["evidence"]["attempts"], 0);
+        }
+        let mut missing = valid.clone(); missing.as_object_mut().unwrap().remove("expectedExpansionState");
+        assert_eq!(runtime.run_tool("observe.waitFor", &missing)["evidence"]["inputPath"], "$.expectedExpansionState");
+        for state in ["expanded", "collapsed"] {
+            let mut args = valid.clone(); args["expectedExpansionState"] = json!(state);
+            assert_eq!(runtime.run_tool("observe.waitFor", &args)["error"]["code"], "capability_disabled");
+        }
+        for field in ["sessionId", "windowHandleHash", "expectedToggleState", "expectedValue", "minimumRangeValue"] {
+            let mut args = valid.clone(); args[field] = json!("not-read");
+            assert_eq!(runtime.run_tool("observe.waitFor", &args)["error"]["code"], "validation_failed");
+        }
+        let mut invalid = valid.clone(); invalid["query"] = json!({"windowHandleHash":"w","automationId":"tree"});
+        assert_eq!(runtime.run_tool("observe.waitFor", &invalid)["error"]["code"], "validation_failed");
+        assert!(runtime.state.read().unwrap().targets.is_empty());
     }
 
     #[test]

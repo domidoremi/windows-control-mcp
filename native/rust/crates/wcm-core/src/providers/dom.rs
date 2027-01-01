@@ -1087,6 +1087,16 @@ struct DomWaitPage {
     id: String,
 }
 
+#[derive(Clone, Copy)]
+enum DomWaitSample<'a> {
+    Presence,
+    Value(&'a str),
+    Expansion,
+}
+
+// Shared by target.read and waits: native details state takes precedence over ARIA.
+const DOM_EXPANSION_STATE_JS: &str = "(() => { if (el instanceof HTMLDetailsElement) return el.open ? 'expanded' : 'collapsed'; const ariaExpanded = el instanceof HTMLElement ? el.getAttribute('aria-expanded') : null; return ariaExpanded === 'true' ? 'expanded' : ariaExpanded === 'false' ? 'collapsed' : null; })()";
+
 /// One wait pins a unique page, then re-queries its locator without caching targets.
 /// The page target ID is checked around every evaluation; this does not pin a DOM
 /// node or prevent navigation within that page. Synchronous browser execution and
@@ -1100,6 +1110,12 @@ pub(crate) struct DomWaitReader {
 fn dom_wait_error(code: &str, reason: &str, out: &JsonObject) -> ProviderError {
     let mut payload = out.clone();
     payload.insert("found".into(), Value::Null);
+    if payload.contains_key("expansionState") {
+        payload.insert("expansionState".into(), Value::Null);
+        if payload.get("expansionStateObservation").and_then(Value::as_str) == Some("observed") {
+            payload.insert("expansionStateObservation".into(), json!("unavailable"));
+        }
+    }
     if payload.contains_key("valueMatches") {
         payload.insert("valueMatches".into(), Value::Null);
         if payload.get("valueObservation").and_then(Value::as_str) == Some("observed") {
@@ -1195,6 +1211,26 @@ fn dom_wait_select_page(
     selected.ok_or_else(|| dom_wait_error("target_not_found", "dom_wait_page_not_found", out))
 }
 
+fn dom_wait_expansion_sample(response: &Value, out: &mut JsonObject) -> Result<bool, ProviderError> {
+    let sample = response.get("result")
+        .filter(|result| result["type"] == "object" && result.get("subtype").is_none())
+        .and_then(|result| result.get("value")).and_then(Value::as_object)
+        .filter(|sample| sample.len() == 2 && sample.contains_key("found") && sample.contains_key("expansionState"))
+        .ok_or_else(|| dom_wait_error("provider_unavailable", "dom_wait_response_invalid", out))?;
+    let found = sample["found"].as_bool();
+    let state = &sample["expansionState"];
+    if found.is_none()
+        || !(state.is_null() || state.as_str().is_some_and(|state| matches!(state, "expanded" | "collapsed")))
+        || (found == Some(false) && !state.is_null())
+    {
+        return Err(dom_wait_error("provider_unavailable", "dom_wait_response_invalid", out));
+    }
+    out.insert("expansionState".into(), state.clone());
+    out.insert("expansionStateObservation".into(), json!(if found == Some(false) { "not_found" }
+        else if state.is_null() { "not_exposed" } else { "observed" }));
+    Ok(found.unwrap())
+}
+
 fn dom_wait_value_sample(response: &Value, out: &mut JsonObject) -> Result<bool, ProviderError> {
     let sample = response.get("result")
         .filter(|result| result["type"] == "object" && result.get("subtype").is_none())
@@ -1243,7 +1279,7 @@ impl DomWaitReader {
     pub(crate) fn read(
         &mut self, env: &RuntimeEnv, query: &JsonObject, budget: Duration,
     ) -> Result<JsonObject, ProviderError> {
-        self.read_sample(env, query, None, budget)
+        self.read_sample(env, query, DomWaitSample::Presence, budget)
     }
 
     /// Compare the current value property on the page without returning either string.
@@ -1251,11 +1287,17 @@ impl DomWaitReader {
     pub(crate) fn value_equals(
         &mut self, env: &RuntimeEnv, query: &JsonObject, expected: &str, budget: Duration,
     ) -> Result<JsonObject, ProviderError> {
-        self.read_sample(env, query, Some(expected), budget)
+        self.read_sample(env, query, DomWaitSample::Value(expected), budget)
+    }
+
+    pub(crate) fn expansion_state(
+        &mut self, env: &RuntimeEnv, query: &JsonObject, budget: Duration,
+    ) -> Result<JsonObject, ProviderError> {
+        self.read_sample(env, query, DomWaitSample::Expansion, budget)
     }
 
     fn read_sample(
-        &mut self, env: &RuntimeEnv, query: &JsonObject, expected: Option<&str>, budget: Duration,
+        &mut self, env: &RuntimeEnv, query: &JsonObject, sample: DomWaitSample<'_>, budget: Duration,
     ) -> Result<JsonObject, ProviderError> {
         let before = SessionSnapshot::capture();
         let deadline = CdpDeadline::new(budget.min(CDP_TIMEOUT));
@@ -1267,13 +1309,17 @@ impl DomWaitReader {
             "cdpRequestWriteAttempted":false, "cdpHttpRequestWriteAttempted":false,
             "endpointConfigured":false, "timeoutScope":"cdp_transport",
             "cdpCallTimeoutMs":deadline.budget.as_millis()}).as_object().cloned().unwrap();
-        if expected.is_some() {
+        if matches!(sample, DomWaitSample::Value(_)) {
             out.insert("valueMatches".into(), Value::Null);
             out.insert("valueObservation".into(), json!("unavailable"));
             out.insert("valueReadAttempted".into(), json!(false));
         }
+        if matches!(sample, DomWaitSample::Expansion) {
+            out.insert("expansionState".into(), Value::Null);
+            out.insert("expansionStateObservation".into(), json!("unavailable"));
+        }
         let mut result: Result<JsonObject, ProviderError> = (|| {
-            if expected.is_some_and(|value| value.chars().count() > 16384) {
+            if matches!(sample, DomWaitSample::Value(value) if value.chars().count() > 16384) {
                 let mut error = dom_wait_error("validation_failed", "dom_wait_expected_value_invalid", &out);
                 error.payload.insert("inputPath".into(), json!("$.expectedValue"));
                 return Err(error);
@@ -1306,9 +1352,15 @@ impl DomWaitReader {
             out.insert("domPageMatched".into(), json!(true));
             let field = |key: &str| query.get(key).and_then(Value::as_str).unwrap_or("");
             let preamble = dom_match_js_preamble(field("selector"), field("text"), field("role"), "el");
-            let expression = match expected {
-                None => format!("(() => {{\n{preamble}\n  return Boolean(el);\n}})()"),
-                Some(expected) => format!(r#"(() => {{
+            let expression = match sample {
+                DomWaitSample::Presence => format!("(() => {{\n{preamble}\n  return Boolean(el);\n}})()"),
+                DomWaitSample::Expansion => format!(r#"(() => {{
+{preamble}
+  if (!el) return {{found:false, expansionState:null}};
+  const expansionState = {DOM_EXPANSION_STATE_JS};
+  return {{found:true, expansionState}};
+}})()"#),
+                DomWaitSample::Value(expected) => format!(r#"(() => {{
 {preamble}
   const sample = {{ found: Boolean(el), valueMatches: null,
     valueReadAttempted: false, valueObservation: 'not_found' }};
@@ -1328,7 +1380,7 @@ impl DomWaitReader {
 }})()"#, expected = serde_json::to_string(expected).unwrap()),
             };
             out.insert("domEvaluateAttempted".into(), json!(true));
-            if expected.is_some() {
+            if matches!(sample, DomWaitSample::Value(_)) {
                 // Until a valid response arrives the page may have attempted the read.
                 out.insert("valueReadAttempted".into(), Value::Null);
             }
@@ -1338,11 +1390,12 @@ impl DomWaitReader {
             if response.get("exceptionDetails").is_some() {
                 return Err(dom_wait_error("provider_unavailable", "dom_wait_script_exception", &out));
             }
-            let found = if expected.is_some() {
-                dom_wait_value_sample(&response, &mut out)?
-            } else {
-                response["result"]["value"].as_bool().filter(|_| response["result"]["type"] == "boolean")
-                    .ok_or_else(|| dom_wait_error("provider_unavailable", "dom_wait_response_invalid", &out))?
+            let found = match sample {
+                DomWaitSample::Value(_) => dom_wait_value_sample(&response, &mut out)?,
+                DomWaitSample::Expansion => dom_wait_expansion_sample(&response, &mut out)?,
+                DomWaitSample::Presence => response["result"]["value"].as_bool()
+                    .filter(|_| response["result"]["type"] == "boolean")
+                    .ok_or_else(|| dom_wait_error("provider_unavailable", "dom_wait_response_invalid", &out))?,
             };
             out.insert("domPageIdentityPhase".into(), json!("after_read"));
             out.insert("domPageIdentityMatched".into(), Value::Null);
@@ -1900,7 +1953,6 @@ pub fn dom_read(
     'hidden', 'range', 'color', 'checkbox', 'radio', 'file',
     'submit', 'image', 'reset', 'button'
   ].includes(el.type);
-  const ariaExpanded = el instanceof HTMLElement ? el.getAttribute('aria-expanded') : null;
   const sample = {{
     found: true,
     isEnabled: disabled || enabled ? !disabled : null,
@@ -1908,8 +1960,7 @@ pub fn dom_read(
     isSelected: el instanceof HTMLOptionElement ? el.selected : null,
     toggleState: input && ['checkbox', 'radio'].includes(el.type)
       ? (el.type === 'checkbox' && el.indeterminate ? 'indeterminate' : el.checked ? 'on' : 'off') : null,
-    expansionState: el instanceof HTMLDetailsElement ? (el.open ? 'expanded' : 'collapsed')
-      : ariaExpanded === 'true' ? 'expanded' : ariaExpanded === 'false' ? 'collapsed' : null,
+    expansionState: {DOM_EXPANSION_STATE_JS},
     valueObservation: 'not_requested', valueReadAttempted: false, value: null,
     textObservation: 'not_requested', textReadAttempted: false, text: null,
     textReturnedChars: null, textTruncated: null, textScanComplete: null, textExaminedNodes: 0,
@@ -4048,6 +4099,147 @@ mod tests {
 
     fn dom_wait_sample(found: bool) -> Value {
         json!({"result":{"type":"boolean", "value":found}})
+    }
+
+    fn dom_expansion_wait_sample(found: bool, state: Value) -> Value {
+        json!({"result":{"type":"object", "value":{"found":found,"expansionState":state}}})
+    }
+
+    #[test]
+    fn dom_expansion_wait_runtime_requeries_until_either_state_without_actions() {
+        for (expected, mismatch) in [("expanded", "collapsed"), ("collapsed", "expanded")] {
+            let mut responses = vec![Some(dom_wait_info("original"))];
+            for (found, state) in [(false, Value::Null), (true, Value::Null),
+                (true, json!(mismatch)), (true, json!(expected))] {
+                responses.extend([Some(dom_wait_info("original")),
+                    Some(dom_expansion_wait_sample(found, state)), Some(dom_wait_info("original"))]);
+            }
+            let mock = MockCdp::start(responses);
+            let runtime = direct_page_runtime(&mock);
+            let result = runtime.run_tool("observe.waitFor", &json!({
+                "condition":"dom_expansion_state","expectedExpansionState":expected,
+                "query":{"selector":"#fixture"},"timeoutMs":2500,"intervalMs":50
+            }));
+            assert_eq!(result["ok"], true, "{result:?}");
+            for part in ["data", "evidence"] {
+                assert_eq!(result[part]["attempts"], 4);
+                assert_eq!(result[part]["expansionState"], expected);
+                assert_eq!(result[part]["expansionStateObservation"], "observed");
+                assert_eq!(result[part]["conditionVerified"], true);
+                for key in ["verified", "dispatched", "captureAttempted", "minimizedWakeAttempted"] {
+                    assert_eq!(result[part][key], false, "{key}: {result:?}");
+                }
+            }
+            assert_eq!(result["data"]["lastObservation"]["targetStored"], false);
+            let requests = mock.finish();
+            assert_eq!(requests.len(), 13);
+            for request in requests {
+                assert!(matches!(request["method"].as_str(), Some("Runtime.evaluate" | "Target.getTargetInfo")));
+                if request["method"] == "Runtime.evaluate" {
+                    let script = request["params"]["expression"].as_str().unwrap();
+                    assert!(script.contains(DOM_EXPANSION_STATE_JS));
+                    for forbidden in [".click(", ".focus(", "dispatchEvent", ".open =", "setAttribute", "getComputedStyle"] {
+                        assert!(!script.contains(forbidden), "{forbidden}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dom_expansion_wait_workflow_replays_without_reading_the_page() {
+        let root = std::env::current_dir().unwrap().join(format!("wcm-dom-expansion-wait-{}", crate::result::trace_id()));
+        std::fs::create_dir(&root).unwrap();
+        let mock = MockCdp::start(vec![Some(dom_wait_info("original")), Some(dom_wait_info("original")),
+            Some(dom_expansion_wait_sample(true, json!("expanded"))), Some(dom_wait_info("original")), None]);
+        let mut env = direct_page_env(&mock);
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), root.display().to_string());
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+        let runtime = crate::runtime::Runtime::new(env);
+        let args = json!({"idempotencyKey":"dom-expansion-history","steps":[
+            {"tool":"observe.waitFor","arguments":{"condition":"dom_expansion_state",
+                "expectedExpansionState":"expanded","query":{"selector":"#fixture"},"timeoutMs":2000}},
+            {"tool":"health"}
+        ]});
+        let first = runtime.run_tool("workflow.run", &args);
+        let replay = runtime.run_tool("workflow.run", &args);
+        let requests = mock.finish();
+        std::fs::remove_file(crate::audit::audit_log_path(runtime.env())).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        assert_eq!(first["ok"], true, "{first:?}");
+        assert_eq!(first["evidence"]["stepsRun"], 2);
+        let receipt = &first["evidence"]["stepReceipts"]["0"]["result"];
+        assert_eq!(receipt["evidence"]["expansionState"], "expanded");
+        assert_eq!(receipt["evidence"]["conditionVerified"], true);
+        assert_eq!(receipt["evidence"]["verified"], false);
+        assert_eq!(replay["ok"], true, "{replay:?}");
+        assert_eq!(replay["evidence"]["replayed"], true);
+        assert_eq!(replay["evidence"]["stepsRun"], 0);
+        assert_ne!(replay["evidence"]["conditionVerified"], true);
+        assert!(replay["evidence"].get("stepReceipts").is_none());
+        assert_eq!(requests.len(), 4);
+    }
+
+    #[test]
+    fn dom_expansion_wait_rejects_invalid_samples_and_discards_failed_identity() {
+        let mut extra = dom_expansion_wait_sample(true, json!("expanded"));
+        extra["result"]["value"]["unexpected"] = json!(true);
+        for response in [dom_expansion_wait_sample(false, json!("collapsed")),
+            dom_expansion_wait_sample(true, json!("leafNode")),
+            dom_expansion_wait_sample(true, json!(false)), extra, dom_wait_sample(true),
+            json!({"exceptionDetails":{"text":"fixture failure"}})] {
+            let mock = MockCdp::start(vec![Some(dom_wait_info("original")),
+                Some(dom_wait_info("original")), Some(response)]);
+            let err = DomWaitReader::default().expansion_state(&direct_page_env(&mock),
+                json!({"selector":"#fixture"}).as_object().unwrap(), Duration::from_secs(2)).unwrap_err();
+            assert_eq!(err.code, "provider_unavailable");
+            assert_eq!(err.payload["expansionState"], Value::Null);
+            assert_eq!(err.payload["observationCompleted"], false);
+            assert_eq!(mock.finish().len(), 3);
+        }
+        for after in [Some(dom_wait_info("replacement")), None] {
+            let mock = MockCdp::start(vec![Some(dom_wait_info("original")), Some(dom_wait_info("original")),
+                Some(dom_expansion_wait_sample(true, json!("expanded"))), after]);
+            let err = DomWaitReader::default().expansion_state(&direct_page_env(&mock),
+                json!({"selector":"#fixture"}).as_object().unwrap(), Duration::from_secs(2)).unwrap_err();
+            assert_eq!(err.payload["domPageIdentityPhase"], "after_read");
+            assert_eq!(err.payload["expansionState"], Value::Null);
+            assert_eq!(err.payload["expansionStateObservation"], "unavailable");
+            assert_eq!(err.payload["observationCompleted"], false);
+            assert_eq!(mock.finish().len(), 4);
+        }
+    }
+
+    #[test]
+    fn dom_expansion_wait_rejects_late_samples_and_never_promotes_unknown_to_collapsed() {
+        let responses = [dom_wait_info("original"), dom_wait_info("original"),
+            dom_expansion_wait_sample(true, json!("collapsed"))].into_iter()
+            .map(|result| Some(json!({"id":1,"result":result}))).collect();
+        let mock = MockCdp::start_raw_with_evaluation_delay(responses, Duration::from_millis(350));
+        let result = direct_page_runtime(&mock).run_tool("observe.waitFor", &json!({
+            "condition":"dom_expansion_state","expectedExpansionState":"collapsed",
+            "query":{"selector":"#fixture"},"timeoutMs":150,"intervalMs":50
+        }));
+        assert_eq!(result["ok"], false, "{result:?}");
+        assert_eq!(result["evidence"]["conditionVerified"], false);
+        assert_ne!(result["evidence"]["expansionState"], "collapsed");
+        mock.finish();
+        for found in [false, true] {
+            let mock = MockCdp::start(vec![Some(dom_wait_info("original")), Some(dom_wait_info("original")),
+                Some(dom_expansion_wait_sample(found, Value::Null)), Some(dom_wait_info("original"))]);
+            let result = direct_page_runtime(&mock).run_tool("observe.waitFor", &json!({
+                "condition":"dom_expansion_state","expectedExpansionState":"collapsed",
+                "query":{"selector":"#fixture"},"timeoutMs":500,"intervalMs":2000
+            }));
+            assert_eq!(result["error"]["code"], "timeout", "{result:?}");
+            assert_eq!(result["evidence"]["conditionVerified"], false);
+            assert_eq!(result["evidence"]["expansionState"], Value::Null);
+            assert_eq!(mock.finish().len(), 4);
+        }
+        let complete = json!({"found":true,"expansionState":"collapsed","expansionStateObservation":"observed"});
+        let err = dom_wait_error("provider_unavailable", "dom_wait_deadline_exceeded", complete.as_object().unwrap());
+        assert_eq!(err.payload["expansionState"], Value::Null);
+        assert_eq!(err.payload["expansionStateObservation"], "unavailable");
     }
 
     fn dom_value_wait_sample(found: bool, observation: &str, attempted: bool, matches: Value) -> Value {
