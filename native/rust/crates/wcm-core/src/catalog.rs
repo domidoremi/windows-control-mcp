@@ -1110,7 +1110,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "clipboard.get",
             title: "Read Clipboard",
-            description: "Read Win32 clipboard metadata. clipboard.textAvailable distinguishes an available Unicode text format (even empty) from no text format. Only includeText=true returns text, returnedLength and truncated. Use standard evidence for the provider result; the default summary may show a shorter textPreview. Clipboard text is not logged.",
+            description: "Read Win32 clipboard metadata. clipboard.sequenceNumber is the nonzero write-precondition token, or null when unavailable; it is sampled after text rendering while the clipboard is open. clipboard.textAvailable distinguishes an available Unicode text format (even empty) from no text format. Only includeText=true returns text, returnedLength and truncated. Use standard evidence for the provider result; the default summary may show a shorter textPreview. Clipboard text is not logged.",
             capability: "clipboard.read",
             provider: "windows-rust",
             risk: ToolRisk::Read,
@@ -1130,14 +1130,17 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "clipboard.set",
             title: "Write Clipboard",
-            description: "Write clipboard text through the Rust Win32 provider when clipboard write capability is explicitly enabled. The replacement is prepared before clearing existing text. If setting new text fails after the clear, evidence includes clipboardEmptied=true and the call is non-recoverable; inspect the clipboard before any manual retry.",
+            description: "Write clipboard text through the Rust Win32 provider when clipboard write capability is explicitly enabled. Optional expectedSequenceNumber checks the current sequence while the clipboard is open, before clearing; mismatch or unknown sequence leaves it unchanged. Omission preserves unconditional replacement. This is a single pre-write check, not a lasting lock or content comparison; 32-bit sequence numbers can wrap and delayed rendering can defer changes. The replacement is prepared before clearing existing text. If setting new text fails after the clear, evidence includes clipboardEmptied=true and the call is non-recoverable; inspect the clipboard before any manual retry.",
             capability: "clipboard.write",
             provider: "windows-rust",
             risk: ToolRisk::Optional,
             default_visible: false,
             enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_CLIPBOARD_WRITE"),
             input_schema: object_schema(
-                json!({ "text": { "type": "string", "description": "Text without NUL (U+0000) characters." } }),
+                json!({
+                    "text": { "type": "string", "description": "Text without NUL (U+0000) characters." },
+                    "expectedSequenceNumber": { "type": "integer", "minimum": 1, "maximum": 4294967295_u64, "description": "Use a non-null clipboard.sequenceNumber from clipboard.get. A mismatch or unavailable current sequence rejects the write without clearing. Re-read and confirm before choosing a new expectation; never retry by silently refreshing it. observedSequenceNumber in a guarded write receipt is the pre-write sample, not a token for a later write." }
+                }),
                 &["text"],
             ),
         },

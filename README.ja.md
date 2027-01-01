@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.54.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.55.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -405,6 +405,10 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 `clipboard.get` は既定でメタデータのみを返します。`summary.clipboard.textAvailable` が false なら Windows で Unicode テキスト形式を利用できません。true かつ `length=0` なら空文字列です。他の形式のデータが残っている場合があります。
 
 本文を取得するには `{"includeText":true,"maxChars":2000,"evidenceLevel":"standard"}` を指定し、`data.clipboard.text` を参照します。全文の長さ（`length`）、上限（`maxChars`）、取得した長さ（`returnedLength`）の単位は UTF-16 コード単位です。サロゲートペアを分割しないため、上限が 2 の場合、`A😀B` からは `A` を返し、`returnedLength=1`、`truncated=true` になります。`truncated` は読み取り時の切り詰めのみを表し、既定の要約ではさらに `textPreview` に短縮されることがあります。
+
+`summary.clipboard.sequenceNumber` は非ゼロの32ビット番号を返し、取得できない場合は `null` になります。テキストの読み取り・レンダリング後、クリップボードを開いたまま取得します。書き込みを明示的に有効にした場合、`clipboard.set` の `text` と一緒に、この値を `expectedSequenceNumber` に指定できます。番号の変化または不明を検出すると、消去前に書き込みを拒否します（`sequenceMatched=false`、`clipboardEmptied=false`、`wroteText=false`、`dispatched=false`）。新しい番号を選ぶ前に現在の内容を再取得して確認し、番号だけを自動更新して再試行しないでください。省略時は従来の無条件置換を維持します。
+
+これは書き込み直前の一度のバージョン確認であり、継続するロックや内容比較ではありません。番号は周回する可能性があり、遅延レンダリングでは増加が遅れ、呼び出し後に他のアプリが更新する可能性もあります。条件付き書き込みの成功時は `expectedSequenceNumber`、`observedSequenceNumber`、`sequenceMatched=true` を返します。observed 値は置換**前**の確認結果であり、次の書き込み用の番号ではありません。
 
 ## 実行時制御
 

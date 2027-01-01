@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.54.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.55.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -405,6 +405,10 @@ Keep the same bounds and pass `nextCursor` as `cursor` while `scanTruncated=true
 By default, `clipboard.get` returns only metadata. Check `summary.clipboard.textAvailable` first: false means Windows offers no Unicode text format; true with `length=0` means the text is empty. Other formats may still be present.
 
 For text, pass `{"includeText":true,"maxChars":2000,"evidenceLevel":"standard"}` and read `data.clipboard.text`. The full length (`length`), limit (`maxChars`) and returned length (`returnedLength`) count UTF-16 code units. A prefix never splits a surrogate pair: with a limit of 2, `A😀B` returns `A`, `returnedLength=1` and `truncated=true`. This flag describes the read limit only. The default summary may further shorten text to a `textPreview`.
+
+`summary.clipboard.sequenceNumber` is a nonzero 32-bit precondition value, or `null` when unavailable. It is sampled after reading/rendering text while the clipboard is still open. When clipboard writing is explicitly enabled, pass that value as `clipboard.set.expectedSequenceNumber`, alongside `text`. A changed or unknown sequence rejects the write before clearing the clipboard (`sequenceMatched=false`, `clipboardEmptied=false`, `wroteText=false`, `dispatched=false`). Re-read and confirm the current clipboard before choosing a new expectation; never silently refresh it and retry. Omitting the field keeps unconditional replacement.
+
+This is a single pre-write version check, not a lasting lock or content comparison. Sequence numbers can wrap, delayed rendering can defer an increment, and another application can change the clipboard after the call. A successful guarded write returns `expectedSequenceNumber`, `observedSequenceNumber` and `sequenceMatched=true`; the observed value describes the check **before** replacement, not a token for another write.
 
 ## Runtime controls
 
