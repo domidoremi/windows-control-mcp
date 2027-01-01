@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.55.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.55.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -73,6 +73,8 @@ The check recognizes `windows-control-mcp-native.exe` in this project’s `nativ
 To compare the effective profile, add `--expected-profile input-auto`. Names are case-insensitive and `full-auto` means `dev-auto`. Without this option the check does not require a particular profile. If you see `expected_profile_invalid`, correct the option before changing the client configuration.
 
 For a Cargo launch, `client-config-check` and `install-client` require a file at `native/rust/Cargo.toml` under the project root. If you see `cargo_workspace_missing`, check `--root` or use `--entrypoint-path` to point to the standalone server executable.
+
+`install-client` also requires Cargo to resolve from its process PATH. Otherwise both preview and `--apply` fail with `cargo_command_unresolved` before creating a backup or changing client configuration. Make Cargo available to the client process, or select the standalone server EXE with `--entrypoint-path`; EXE installs do not require Cargo. PATH resolution does not verify that Cargo can build or start the server.
 
 ## Capture and observe
 

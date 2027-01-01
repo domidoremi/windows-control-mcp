@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.55.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.55.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -73,6 +73,8 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 要核对实际生效的自动化模式，请追加 `--expected-profile input-auto`。名称不区分大小写，`full-auto` 等同于 `dev-auto`。省略该选项时不要求匹配指定模式。若收到 `expected_profile_invalid`，请先更正检查参数，无需因此重装客户端配置。
 
 通过 Cargo 启动时，`client-config-check` 和 `install-client` 要求项目根目录下存在 `native/rust/Cargo.toml` 文件。遇到 `cargo_workspace_missing` 时请检查 `--root`，或用 `--entrypoint-path` 指向独立的服务端可执行文件。
+
+`install-client` 还要求其进程的 PATH 能解析 Cargo；否则预览和 `--apply` 均在创建备份或修改客户端配置前返回 `cargo_command_unresolved`。须让客户端进程能找到 Cargo，或用 `--entrypoint-path` 选择独立服务端 EXE；EXE 安装不依赖 Cargo。PATH 解析通过不表示 Cargo 编译或服务启动已验证。
 
 ## 捕获与观察
 
