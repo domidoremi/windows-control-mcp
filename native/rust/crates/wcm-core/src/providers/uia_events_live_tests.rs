@@ -13,6 +13,9 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     IRawElementProviderSimple, IRawElementProviderSimple_Impl, IToggleProvider, IToggleProvider_Impl,
     IValueProvider, IValueProvider_Impl, ISelectionItemProvider, ISelectionItemProvider_Impl,
+    IExpandCollapseProvider, IExpandCollapseProvider_Impl, ExpandCollapseState,
+    ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
+    ExpandCollapseState_PartiallyExpanded, ExpandCollapseState_LeafNode,
     ProviderOptions, ProviderOptions_ServerSideProvider, ProviderOptions_UseComThreading,
     StructureChangeType_ChildrenInvalidated, ToggleState, ToggleState_Off, ToggleState_On,
     UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
@@ -20,6 +23,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
     UIA_NativeWindowHandlePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_TogglePatternId,
     UIA_SelectionItemPatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
+    UIA_ExpandCollapsePatternId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
     UiaDisconnectProvider, UiaHostProviderFromHwnd, UiaRaiseAutomationPropertyChangedEvent,
     UiaRaiseStructureChangedEvent, UiaReturnRawElementProvider, UiaRootObjectId,
 };
@@ -39,7 +43,7 @@ use crate::providers::window::{SessionSnapshot, hash_handle_from_hwnd};
 use crate::runtime::Runtime;
 use crate::types::{JsonObject, RuntimeEnv};
 
-struct ToggleReadGate {
+struct StateReadGate {
     entered: mpsc::Sender<Instant>,
     release: mpsc::Receiver<()>,
 }
@@ -61,10 +65,15 @@ struct ProviderState {
     toggle_state: AtomicI32,
     toggle_reads: AtomicUsize,
     toggle_calls: AtomicUsize,
-    toggle_read_gate: Mutex<Option<ToggleReadGate>>,
+    toggle_read_gate: Mutex<Option<StateReadGate>>,
+    expansion_state: AtomicI32,
+    expansion_reads: AtomicUsize,
+    expansion_actions: AtomicUsize,
+    expansion_read_error: AtomicBool,
+    expansion_read_gate: Mutex<Option<StateReadGate>>,
 }
 
-#[implement(IRawElementProviderSimple, IValueProvider, IToggleProvider, ISelectionItemProvider)]
+#[implement(IRawElementProviderSimple, IValueProvider, IToggleProvider, ISelectionItemProvider, IExpandCollapseProvider)]
 struct FixtureProvider {
     state: Arc<ProviderState>,
 }
@@ -83,6 +92,9 @@ impl IRawElementProviderSimple_Impl for FixtureProvider_Impl {
         }
         if pattern == UIA_SelectionItemPatternId {
             return self.to_interface::<ISelectionItemProvider>().cast();
+        }
+        if pattern == UIA_ExpandCollapsePatternId {
+            return self.to_interface::<IExpandCollapseProvider>().cast();
         }
         Err(Error::from_hresult(E_NOTIMPL))
     }
@@ -112,6 +124,8 @@ impl IRawElementProviderSimple_Impl for FixtureProvider_Impl {
             Ok(VARIANT::from(offscreen))
         } else if property == UIA_IsPasswordPropertyId {
             Ok(VARIANT::from(false))
+        } else if property == UIA_ExpandCollapseExpandCollapseStatePropertyId {
+            self.ExpandCollapseState().map(|state| VARIANT::from(state.0))
         } else {
             Ok(VARIANT::default())
         }
@@ -173,6 +187,36 @@ impl IToggleProvider_Impl for FixtureProvider_Impl {
                 .map_err(|_| Error::from_hresult(E_NOTIMPL))?;
         }
         Ok(current)
+    }
+}
+
+impl IExpandCollapseProvider_Impl for FixtureProvider_Impl {
+    fn Expand(&self) -> windows::core::Result<()> {
+        self.state.expansion_actions.fetch_add(1, Ordering::Release);
+        Err(Error::from_hresult(E_NOTIMPL))
+    }
+
+    fn Collapse(&self) -> windows::core::Result<()> {
+        self.state.expansion_actions.fetch_add(1, Ordering::Release);
+        Err(Error::from_hresult(E_NOTIMPL))
+    }
+
+    fn ExpandCollapseState(&self) -> windows::core::Result<ExpandCollapseState> {
+        let current = ExpandCollapseState(self.state.expansion_state.load(Ordering::Acquire));
+        let failed = self.state.expansion_read_error.load(Ordering::Acquire);
+        let gate = self.state.expansion_read_gate.lock()
+            .map_err(|_| Error::from_hresult(E_NOTIMPL))?.take();
+        self.state.expansion_reads.fetch_add(1, Ordering::Release);
+        if let Some(gate) = gate {
+            gate.entered.send(Instant::now()).map_err(|_| Error::from_hresult(E_NOTIMPL))?;
+            gate.release.recv_timeout(Duration::from_secs(3))
+                .map_err(|_| Error::from_hresult(E_NOTIMPL))?;
+        }
+        if failed {
+            Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL))
+        } else {
+            Ok(current)
+        }
     }
 }
 
@@ -261,6 +305,7 @@ impl Drop for WindowResources {
 enum FixtureCommand {
     ChangeName(String, bool, mpsc::Sender<Result<(), String>>),
     ChangeToggle(ToggleState, bool, mpsc::Sender<Result<(), String>>),
+    ChangeExpansion(ExpandCollapseState, bool, mpsc::Sender<Result<(), String>>),
     EnableNamedControl(String, mpsc::Sender<Result<(), String>>),
 }
 
@@ -418,6 +463,21 @@ fn run_fixture(
                     };
                     let _ = reply.send(result);
                 }
+                FixtureCommand::ChangeExpansion(current, raise_events, reply) => {
+                    let old = state.expansion_state.swap(current.0, Ordering::AcqRel);
+                    let result = if raise_events {
+                        unsafe {
+                            UiaRaiseAutomationPropertyChangedEvent(
+                                &resources.context.provider,
+                                UIA_ExpandCollapseExpandCollapseStatePropertyId,
+                                &VARIANT::from(old), &VARIANT::from(current.0),
+                            )
+                        }.map_err(|error| format!("raise fixture expansion event: {error}"))
+                    } else {
+                        Ok(())
+                    };
+                    let _ = reply.send(result);
+                }
             }
         }
         thread::sleep(Duration::from_millis(5));
@@ -455,6 +515,11 @@ impl Fixture {
             toggle_reads: AtomicUsize::new(0),
             toggle_calls: AtomicUsize::new(0),
             toggle_read_gate: Mutex::new(None),
+            expansion_state: AtomicI32::new(ExpandCollapseState_Collapsed.0),
+            expansion_reads: AtomicUsize::new(0),
+            expansion_actions: AtomicUsize::new(0),
+            expansion_read_error: AtomicBool::new(false),
+            expansion_read_gate: Mutex::new(None),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let (commands, receive_commands) = mpsc::channel();
@@ -527,7 +592,7 @@ impl Fixture {
         let (release, receive_release) = mpsc::channel();
         let mut gate = self.state.toggle_read_gate.lock().unwrap();
         assert!(gate.is_none(), "a ToggleState read gate is already armed");
-        *gate = Some(ToggleReadGate { entered, release: receive_release });
+        *gate = Some(StateReadGate { entered, release: receive_release });
         thread::spawn(move || {
             let started = receive_entered.recv_timeout(Duration::from_secs(2))
                 .map_err(|error| format!("ToggleState read gate was not entered: {error}"))?;
@@ -538,6 +603,55 @@ impl Fixture {
                     break;
                 }
                 // The provider has entered its synchronous read; this enforces its minimum duration.
+                thread::park_timeout(remaining);
+            }
+            release.send(()).map_err(|error| error.to_string())?;
+            Ok(started.elapsed())
+        })
+    }
+
+    fn after_next_expansion_read<T: Send + 'static>(
+        &self, action: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> thread::JoinHandle<Result<T, String>> {
+        let state = Arc::clone(&self.state);
+        let reads = state.expansion_reads.load(Ordering::Acquire);
+        thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while state.expansion_reads.load(Ordering::Acquire) == reads && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if state.expansion_reads.load(Ordering::Acquire) == reads {
+                return Err("UIA waiter did not perform the expected initial expansion read".into());
+            }
+            action()
+        })
+    }
+
+    fn change_expansion_after_next_read(
+        &self, current: ExpandCollapseState, raise_events: bool,
+    ) -> thread::JoinHandle<Result<(), String>> {
+        let commands = self.commands.clone();
+        self.after_next_expansion_read(move || {
+            let (reply, receive) = mpsc::channel();
+            commands.send(FixtureCommand::ChangeExpansion(current, raise_events, reply))
+                .map_err(|error| error.to_string())?;
+            receive.recv_timeout(Duration::from_secs(2)).map_err(|error| error.to_string())?
+        })
+    }
+
+    fn delay_next_expansion_read(&self, hold_for: Duration) -> thread::JoinHandle<Result<Duration, String>> {
+        let (entered, receive_entered) = mpsc::channel();
+        let (release, receive_release) = mpsc::channel();
+        let mut gate = self.state.expansion_read_gate.lock().unwrap();
+        assert!(gate.is_none(), "an expansion read gate is already armed");
+        *gate = Some(StateReadGate { entered, release: receive_release });
+        thread::spawn(move || {
+            let started = receive_entered.recv_timeout(Duration::from_secs(2))
+                .map_err(|error| format!("Expansion read gate was not entered: {error}"))?;
+            let release_at = started + hold_for;
+            loop {
+                let remaining = release_at.saturating_duration_since(Instant::now());
+                if remaining.is_zero() { break; }
                 thread::park_timeout(remaining);
             }
             release.send(()).map_err(|error| error.to_string())?;
@@ -1159,6 +1273,220 @@ fn native_toggle_wait_reads_expected_state_without_dispatch_and_rejects_late_mat
 }
 
 #[test]
+fn native_expansion_wait_reads_four_states_and_rechecks_signals_without_dispatch() {
+    let (before, input_before) = quiet_session_before_fixture();
+    let mut fixture = Fixture::start();
+    let hash = hash_handle_from_hwnd(fixture.hwnd);
+    let runtime = Arc::new(Runtime::new(RuntimeEnv::new()));
+    let mut cleanup_sessions = Vec::new();
+    let check_read_only = |payload: &Value| {
+        for key in ["verified", "dispatched", "minimizedWakeAttempted", "captureAttempted",
+            "captureProduced", "captureFrameReadbackCompleted", "captureOutputDelivered",
+            "printWindowFallbackAttempted", "captureReliable"] {
+            assert_eq!(payload[key], false, "{key}: {payload}");
+        }
+        assert_eq!(payload["captureRoute"], "none", "{payload}");
+        assert_eq!(payload["visualChangeObserved"], Value::Null);
+        assert_eq!(payload["foregroundPreserved"], true);
+        assert_eq!(payload["cursorPreserved"], true);
+    };
+    let check_wait = |payload: &Value, expected: &str, observed: &str, matched: bool, route: &str| {
+        assert_eq!(payload["expectedExpansionState"], expected, "{payload}");
+        assert_eq!(payload["expansionState"], observed, "{payload}");
+        assert_eq!(payload["conditionVerified"], matched, "{payload}");
+        assert_eq!(payload["matched"], matched);
+        assert_eq!(payload["uiaStateIdentityMatched"], true);
+        assert_eq!(payload["expansionStateObservation"]["method"],
+            "IUIAutomationElement.GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true)");
+        assert_eq!(payload["expansionStateObservation"]["readAttempted"], true);
+        assert_eq!(payload["expansionStateObservation"]["readCompleted"], true);
+        assert_eq!(payload["expansionStateObservation"]["hresult"], Value::Null);
+        assert_eq!(payload["waitRoute"], route);
+        if route == "uia-native-events-with-periodic-recheck" {
+            assert_eq!(payload["nativeEventsConsumed"], false);
+            assert_eq!(payload["windowMinimizedBefore"], false);
+            assert_eq!(payload["windowMinimizedAfter"], false);
+        }
+        check_read_only(payload);
+    };
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for (state, expected) in [
+            (ExpandCollapseState_Collapsed, "collapsed"), (ExpandCollapseState_Expanded, "expanded"),
+            (ExpandCollapseState_PartiallyExpanded, "partiallyExpanded"), (ExpandCollapseState_LeafNode, "leafNode"),
+        ] {
+            fixture.state.expansion_state.store(state.0, Ordering::Release);
+            let reads = fixture.state.expansion_reads.load(Ordering::Acquire);
+            let result = runtime.run_tool("observe.waitFor", &json!({
+                "condition":"uia_expansion_state", "expectedExpansionState":expected, "windowHandleHash":hash,
+                "query":{"nameExact":"uia-event-initial"}, "timeoutMs":3000, "intervalMs":50,
+            }));
+            assert_eq!(result["ok"], true, "{result:?}");
+            assert!(fixture.state.expansion_reads.load(Ordering::Acquire) > reads);
+            for payload in [&result["data"], &result["evidence"]] {
+                check_wait(payload, expected, expected, true, "interval-polling");
+                assert_eq!(payload["expansionStateObservation"]["rawState"], state.0);
+            }
+        }
+        fixture.state.expansion_state.store(ExpandCollapseState_Collapsed.0, Ordering::Release);
+        let start = runtime.run_tool("observe.start", &json!({
+            "includeUiaEvents":true, "includeWindowSummary":false, "windowHandleHash":hash, "ttlMs":20000,
+        }));
+        if let Some(id) = start["data"]["sessionId"].as_str() { cleanup_sessions.push(id.to_string()); }
+        assert_eq!(start["ok"], true, "{start:?}");
+        assert_eq!(start["data"]["nativeUiaEvents"]["registrationAcknowledgements"], 2);
+        let session_id = start["data"]["sessionId"].as_str().unwrap().to_owned();
+        let mut args = json!({
+            "condition":"uia_expansion_state", "expectedExpansionState":"expanded", "sessionId":session_id,
+            "query":{"nameExact":"uia-event-initial"}, "timeoutMs":3000, "intervalMs":50, "eventFallbackMs":1000,
+        });
+        // The fixture has copied a collapsed state before the helper changes state and raises a signal.
+        let mutation = fixture.change_expansion_after_next_read(ExpandCollapseState_Expanded, true);
+        let matched = runtime.run_tool("observe.waitFor", &args);
+        mutation.join().unwrap().unwrap();
+        assert_eq!(matched["ok"], true, "{matched:?}");
+        assert!(matched["data"]["attempts"].as_u64().unwrap() >= 2, "{matched:?}");
+        assert!(matched["data"]["nativeEventWakeups"].as_u64().unwrap() >= 1, "{matched:?}");
+        for payload in [&matched["data"], &matched["evidence"]] {
+            check_wait(payload, "expanded", "expanded", true, "uia-native-events-with-periodic-recheck");
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let signal = loop {
+            let page = runtime.run_tool("observe.events", &json!({"sessionId":session_id,"refresh":false,"limit":100}));
+            assert_eq!(page["ok"], true, "{page:?}");
+            if let Some(signal) = page["data"]["events"].as_array().unwrap().iter()
+                .find(|event| event["property"] == "expansionState") {
+                break signal.clone();
+            }
+            assert!(Instant::now() < deadline, "expansion signal lost or consumed: {page:?}");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(signal["seq"].is_u64());
+        assert_eq!(signal["eventSource"], "uia-native");
+        assert_eq!(signal["verified"], false);
+        assert!(signal.get("newValue").is_none());
+        assert!(signal.get("sender").is_none());
+
+        // No signal is raised; periodic independent reads must still discover the collapse.
+        args["expectedExpansionState"] = json!("collapsed");
+        args["eventFallbackMs"] = json!(150);
+        let mutation = fixture.change_expansion_after_next_read(ExpandCollapseState_Collapsed, false);
+        let periodic = runtime.run_tool("observe.waitFor", &args);
+        mutation.join().unwrap().unwrap();
+        assert_eq!(periodic["ok"], true, "{periodic:?}");
+        assert!(periodic["data"]["periodicRechecks"].as_u64().unwrap() >= 1, "{periodic:?}");
+        assert_eq!(periodic["data"]["nativeEventWakeups"], 0, "{periodic:?}");
+        for payload in [&periodic["data"], &periodic["evidence"]] {
+            check_wait(payload, "collapsed", "collapsed", true, "uia-native-events-with-periodic-recheck");
+        }
+        args["expectedExpansionState"] = json!("expanded");
+        args["timeoutMs"] = json!(300);
+        let mismatch = runtime.run_tool("observe.waitFor", &args);
+        assert_eq!(mismatch["error"]["code"], "timeout", "{mismatch:?}");
+        check_wait(&mismatch["evidence"], "expanded", "collapsed", false, "uia-native-events-with-periodic-recheck");
+        assert_eq!(mismatch["evidence"]["lastObservation"]["observationCompleted"], true);
+
+        args["timeoutMs"] = json!(3000);
+        args["expectedExpansionState"] = json!("leafNode");
+        for read_error in [true, false] {
+            fixture.state.expansion_read_error.store(read_error, Ordering::Release);
+            fixture.state.expansion_state.store(if read_error { ExpandCollapseState_Collapsed.0 } else { 99 }, Ordering::Release);
+            let unavailable = runtime.run_tool("observe.waitFor", &args);
+            assert_eq!(unavailable["error"]["code"], "provider_unavailable", "{unavailable:?}");
+            let evidence = &unavailable["evidence"];
+            assert_eq!(evidence["attempts"], 1, "{unavailable:?}");
+            assert_eq!(evidence["conditionVerified"], false);
+            assert_eq!(evidence["expansionState"], Value::Null);
+            assert_eq!(evidence["expansionStateObservation"]["readAttempted"], true);
+            assert!(evidence["expansionStateObservation"]["error"].as_str().is_some_and(|error| !error.is_empty()));
+            if read_error {
+                // UIA can expose a reserved unsupported value instead of the provider's HRESULT.
+                assert_eq!(evidence["expansionStateObservation"]["readCompleted"], false);
+            }
+            check_read_only(evidence);
+        }
+        fixture.state.expansion_read_error.store(false, Ordering::Release);
+        fixture.state.expansion_state.store(ExpandCollapseState_Expanded.0, Ordering::Release);
+        args["expectedExpansionState"] = json!("expanded");
+        let late_hold = Duration::from_millis(1200);
+        let release = fixture.delay_next_expansion_read(late_hold);
+        args["timeoutMs"] = json!(800);
+        let late = runtime.run_tool("observe.waitFor", &args);
+        let held = release.join().unwrap().unwrap();
+        assert!(held >= late_hold, "expansion read gate released early: {held:?}");
+        assert_eq!(late["error"]["code"], "timeout", "{late:?}");
+        assert_eq!(late["evidence"]["attempts"], 1);
+        check_wait(&late["evidence"], "expanded", "expanded", false, "uia-native-events-with-periodic-recheck");
+        assert!(late["evidence"]["lastObservation"]["expansionStateObservation"]["elapsedMs"].as_u64().unwrap() >= 1200, "{late:?}");
+        let retained = runtime.run_tool("observe.events", &json!({
+            "sessionId":session_id, "cursor":0, "refresh":false, "limit":100,
+        }));
+        assert_eq!(retained["ok"], true, "{retained:?}");
+        assert!(retained["data"]["events"].as_array().unwrap().contains(&signal), "waits altered the native signal: {retained:?}");
+
+        // Reuse the shared session-cancellation path with a real expansion sample.
+        args["expectedExpansionState"] = json!("collapsed");
+        args["timeoutMs"] = json!(3000);
+        let stop_runtime = Arc::clone(&runtime);
+        let stop_id = session_id.clone();
+        let stopping = fixture.after_next_expansion_read(move || {
+            Ok(stop_runtime.run_tool("observe.stop", &json!({"sessionId":stop_id})))
+        });
+        let cancelled = runtime.run_tool("observe.waitFor", &args);
+        let stopped = stopping.join().unwrap().unwrap();
+        assert_eq!(stopped["ok"], true, "{stopped:?}");
+        assert_eq!(stopped["data"]["nativeHandlerRemovalAcknowledged"], true);
+        assert_eq!(cancelled["error"]["code"], "observation_cancelled", "{cancelled:?}");
+        assert_eq!(cancelled["evidence"]["conditionVerified"], false);
+        assert_eq!(cancelled["evidence"]["nativeEventsConsumed"], false);
+        assert_eq!(cancelled["evidence"]["lastObservation"]["expansionState"], "expanded");
+        check_read_only(&cancelled["evidence"]);
+
+        let ttl = runtime.run_tool("observe.start", &json!({
+            "includeUiaEvents":true, "includeWindowSummary":false, "windowHandleHash":hash, "ttlMs":1000,
+        }));
+        if let Some(id) = ttl["data"]["sessionId"].as_str() { cleanup_sessions.push(id.to_string()); }
+        assert_eq!(ttl["ok"], true, "{ttl:?}");
+        args["sessionId"] = ttl["data"]["sessionId"].clone();
+        let expired = runtime.run_tool("observe.waitFor", &args);
+        assert_eq!(expired["error"]["code"], "observation_cancelled", "{expired:?}");
+        assert_eq!(expired["evidence"]["conditionVerified"], false);
+        assert_eq!(expired["evidence"]["lastObservation"]["expansionState"], "expanded");
+        check_read_only(&expired["evidence"]);
+        json!({"eventWakeups":matched["data"]["nativeEventWakeups"], "periodicRechecks":periodic["data"]["periodicRechecks"],
+            "lateReadMs":late["evidence"]["lastObservation"]["expansionStateObservation"]["elapsedMs"],
+            "signalSeq":signal["seq"], "stopCancelled":true, "ttlCancelled":true})
+    }));
+    let acceptance = complete_acceptance_after_cleanup(outcome, || {
+        let stops: Vec<_> = cleanup_sessions.iter().map(|id| runtime.run_tool("observe.stop", &json!({"sessionId":id}))).collect();
+        let registry = super::registry_status();
+        let finished = fixture.try_finish();
+        let window_exists = unsafe { IsWindow(Some(fixture.hwnd)) }.as_bool();
+        eprintln!("UIA expansion wait cleanup={}", json!({
+            "stops":stops, "registry":registry, "fixtureCleanupError":finished.as_ref().err(),
+            "fixtureThreadJoined":fixture.worker.is_none(), "fixtureWindowExists":window_exists,
+            "fixtureHwndCleared":fixture.state.hwnd.load(Ordering::Acquire) == 0,
+            "sessionBefore":format!("{before:?}"), "sessionAfter":format!("{:?}", SessionSnapshot::capture()),
+            "inputBefore":input_before, "inputAfter":last_input_tick(),
+        }));
+        assert!(stops.iter().all(|stop| stop["ok"] == true), "{stops:?}");
+        if registry["workerState"] != "not_started" {
+            assert_eq!(registry["retainedRegistrationTargets"], 0);
+        }
+        assert!(finished.is_ok(), "{finished:?}");
+        assert!(fixture.worker.is_none());
+        assert_eq!(fixture.state.hwnd.load(Ordering::Acquire), 0);
+        assert!(!window_exists);
+        assert_eq!(fixture.state.expansion_actions.load(Ordering::Acquire), 0);
+        assert_eq!(fixture.state.toggle_calls.load(Ordering::Acquire), 0);
+        assert_eq!(fixture.state.value_writes.load(Ordering::Acquire), 0);
+        assert_eq!(fixture.state.selection_actions.load(Ordering::Acquire), 0);
+        assert_eq!(SessionSnapshot::capture(), before);
+        assert_eq!(last_input_tick(), Some(input_before));
+    });
+    eprintln!("Native expansion wait acceptance: {acceptance}; native handlers and owned fixture closed; no action, capture, wake or sampled session change.");
+}
+
+#[test]
 fn native_selected_wait_rechecks_state_and_rejects_unknown_without_dispatch() {
     let (before, input_before) = quiet_session_before_fixture();
     let mut fixture = Fixture::start();
@@ -1310,9 +1638,10 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
             fixture.state.toggle_reads.load(Ordering::Acquire),
             fixture.state.offscreen_reads.load(Ordering::Acquire),
             fixture.state.selected_reads.load(Ordering::Acquire),
+            fixture.state.expansion_reads.load(Ordering::Acquire),
         );
         for condition in [
-            "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected", "uia_toggle_state", "uia_present", "uia_absent",
+            "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected", "uia_toggle_state", "uia_expansion_state", "uia_present", "uia_absent",
         ] {
             let enabled = condition != "uia_disabled";
             fixture.state.enabled.store(enabled, Ordering::Release);
@@ -1327,6 +1656,10 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
             });
             if condition == "uia_toggle_state" {
                 expected["expectedToggleState"] = json!("off");
+            }
+            if condition == "uia_expansion_state" {
+                fixture.state.expansion_state.store(ExpandCollapseState_Collapsed.0, Ordering::Release);
+                expected["expectedExpansionState"] = json!("collapsed");
             }
             let mut args = json!({
                 "resolve":{"kind":"point", "bounds":{"left":5,"top":5,"width":10,"height":10}},
@@ -1349,6 +1682,10 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
                 assert_eq!(observed["toggleState"], "off");
                 assert_eq!(observed["toggleStateObservation"]["readCompleted"], true);
                 fixture.change_toggle(ToggleState_On, false);
+            } else if condition == "uia_expansion_state" {
+                assert_eq!(observed["expansionState"], "collapsed");
+                assert_eq!(observed["expansionStateObservation"]["readCompleted"], true);
+                fixture.state.expansion_state.store(ExpandCollapseState_Expanded.0, Ordering::Release);
             } else if matches!(condition, "uia_onscreen" | "uia_offscreen") {
                 // Check the provider's flag, independent of actual screen coverage.
                 assert!(fixture.state.offscreen_reads.load(Ordering::Acquire) > offscreen_reads);
@@ -1402,6 +1739,7 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
         fixture.finish();
         assert_eq!(fixture.state.toggle_calls.load(Ordering::Acquire), 0);
         assert_eq!(fixture.state.value_writes.load(Ordering::Acquire), 0);
+        assert_eq!(fixture.state.expansion_actions.load(Ordering::Acquire), 0);
         assert_eq!(SessionSnapshot::capture(), before);
         assert_eq!(last_input_tick(), Some(input_before));
     });

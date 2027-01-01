@@ -242,6 +242,12 @@ fn boolean_wait_constraint() -> Value {
     })
 }
 
+fn expansion_wait_constraint() -> Value {
+    let mut schema = boolean_wait_constraint();
+    schema["required"] = json!(["query", "expectedExpansionState"]);
+    schema
+}
+
 fn wait_region_constraint() -> Value {
     let mut region = CAPTURE_REGION_SCHEMA.clone();
     region.insert("description".into(), json!("frame_changed only: compare this rectangle in physical pixels from each captured frame's top left. Capture still covers the full window. Both frames must contain the entire rectangle. diff.sampledPixels is its area; diff.changedBounds stays relative to the full frame. frameRegion reports the selected rectangle."));
@@ -396,30 +402,42 @@ pub(crate) static EXPECTED_CONDITION_SCHEMA: LazyLock<JsonObject> = LazyLock::ne
     // Reject malformed indices before dispatch, even on hosts with a wider usize.
     control["properties"]["index"] = json!({"type":"integer", "minimum":0, "maximum":u32::MAX});
     let mut schema = object_schema(json!({
-        "condition": {"type":"string", "enum":["window_present", "window_absent", "uia_present", "uia_absent", "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected", "uia_toggle_state"]},
+        "condition": {"type":"string", "enum":["window_present", "window_absent", "uia_present", "uia_absent", "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected", "uia_toggle_state", "uia_expansion_state"]},
         "query": {"type":"object"},
         "expectedToggleState": {"type":"string", "enum":["off", "on", "indeterminate"]},
+        "expectedExpansionState": {"type":"string", "enum":["collapsed", "expanded", "partiallyExpanded", "leafNode"]},
         "timeoutMs": {"type":"integer", "minimum":50, "maximum":30000, "default":3000},
         "intervalMs": {"type":"integer", "minimum":50, "maximum":2000, "default":200}
     }), &[]);
-    // Preserve the original empty object as a no-op; all other forms need a selector.
-    schema.insert("if".into(), json!({"required":["condition"]}));
-    schema.insert("then".into(), json!({
-        "required":["query"],
-        "if":{"properties":{"condition":{"enum":["uia_present", "uia_absent", "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected", "uia_toggle_state"]}}},
-        "then":{
-            "properties":{"query":control},
-            "if":{"properties":{"condition":{"const":"uia_toggle_state"}}},
-            "then":{"required":["expectedToggleState"]},
-            "else":{"not":{"required":["expectedToggleState"]}}
-        },
-        "else":{
-            "properties":{"query":window},
-            "not":{"required":["expectedToggleState"]}
-        }
+    schema.insert("if".into(), json!({
+        "required":["condition"], "properties":{"condition":{"const":"uia_expansion_state"}}
     }));
-    schema.insert("else".into(), json!({"const":{}}));
-    schema.insert("description".into(), json!("After the action and optional preview, before any screenshot, poll for window presence/absence (nonempty window query) or UIA control presence, absence or state (query.windowHandleHash and at least one control selector, e.g. automationId). uia_absent requires a completed search with no matching control; losing the window does not count. uia_onscreen and uia_offscreen require a fresh IsOffscreen=false or true respectively, not a missing control. uia_selected and uia_unselected require a fresh SelectionItem.IsSelected=true or false respectively; unsupported selection is neither. Only uia_toggle_state requires and accepts expectedToggleState. No session, wake or capture during this wait. Costs one step. Empty object skips the wait. conditionVerified describes an observation, not causation. Replay returns the historical result without checking again."));
+    schema.insert("then".into(), json!({
+        "required":["query", "expectedExpansionState"],
+        "properties":{"query":control},
+        "not":{"required":["expectedToggleState"]}
+    }));
+    // Preserve the original empty object as a no-op and existing toggle contracts.
+    schema.insert("else".into(), json!({
+        "not":{"required":["expectedExpansionState"]},
+        "if":{"required":["condition"]},
+        "then":{
+            "required":["query"],
+            "if":{"properties":{"condition":{"enum":["uia_present", "uia_absent", "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected", "uia_toggle_state"]}}},
+            "then":{
+                "properties":{"query":control},
+                "if":{"properties":{"condition":{"const":"uia_toggle_state"}}},
+                "then":{"required":["expectedToggleState"]},
+                "else":{"not":{"required":["expectedToggleState"]}}
+            },
+            "else":{
+                "properties":{"query":window},
+                "not":{"required":["expectedToggleState"]}
+            }
+        },
+        "else":{"const":{}}
+    }));
+    schema.insert("description".into(), json!("After the action and optional preview, before any screenshot, poll for window presence/absence (nonempty window query) or UIA control presence, absence or state (query.windowHandleHash and at least one control selector, e.g. automationId). uia_absent requires a completed search with no matching control; losing the window does not count. uia_onscreen and uia_offscreen require a fresh IsOffscreen=false or true respectively, not a missing control. uia_selected and uia_unselected require a fresh SelectionItem.IsSelected=true or false respectively; unsupported selection is neither. Only uia_toggle_state requires and accepts expectedToggleState. Only uia_expansion_state requires and accepts expectedExpansionState (collapsed, expanded, partiallyExpanded or leafNode), read through GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true) without expanding or collapsing the control. No session, wake or capture during this wait. Costs one step. Empty object skips the wait. conditionVerified describes an observation, not causation. Replay returns the historical result without checking again."));
     schema
 });
 
@@ -610,7 +628,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.waitFor",
             title: "Wait For Condition",
-            description: "Observe a condition without activating a window. Frame waits retain sampled wake/state/session evidence across captures; beforeCapture and afterCapture retain the baseline and latest capture, including failures. A baseline alone does not complete a comparison. Frame, text and image waits check the original top-level handle, thread and process before and after each capture. Missing or changed identity ends the wait with target_not_found and visualTargetIdentityPhase. frame_changed keeps its baseline and skips route changes (routeMismatchCount) and WGC frames older than the latest usable composition time seen in this wait (olderCompositionCount). Fixed-window text and image waits also skip older WGC frames before recognition and count them in olderCompositionCount. Missing times and route changes do not reset this bound. If the latest fixed-window text or image sample is incomplete, lastCompletedVisualObservation summarizes the last completed read when available. It cannot satisfy the wait. Frame and fixed-window visual waits report wgcCursorSettingFailureCount and lastWgcCursorSettingError across samples. wgcErrorCount counts samples with a wgcError string, including successful PrintWindow fallbacks. lastWgcError retains the latest such error after recovery. Optional sessionId reuses a live native UIA target subscription for uia_present/uia_absent/uia_toggle_state/uia_enabled/uia_disabled/uia_onscreen/uia_offscreen/uia_selected/uia_unselected; signals trigger independent condition reads with bounded periodic rechecks and do not consume events. Default is interval polling. UIA state waits resolve the query afresh and read CurrentToggleState, IsEnabled, IsOffscreen or SelectionItem.IsSelected without wake, capture or input. These waits and window-scoped uia_present/uia_absent pin the top-level handle, thread and process on the first read. A changed or lost identity before or after a search cannot confirm presence or absence. See uiaStateIdentityPhase and uiaStateIdentityMatched. Matching state sets conditionVerified=true with verified=false, dispatched=false and visualChangeObserved=null; it does not verify an action, establish cause or rewrite an earlier click receipt. Cancellation/errors do not fall back. Absence requires a completed negative read; conditionVerified does not verify an action or cause. Same-connection stdio stop is queued; TTL or concurrent same-Runtime stop can cancel.",
+            description: "Observe a condition without activating a window. Frame waits retain sampled wake/state/session evidence across captures; beforeCapture and afterCapture retain the baseline and latest capture, including failures. A baseline alone does not complete a comparison. Frame, text and image waits check the original top-level handle, thread and process before and after each capture. Missing or changed identity ends the wait with target_not_found and visualTargetIdentityPhase. frame_changed keeps its baseline and skips route changes (routeMismatchCount) and WGC frames older than the latest usable composition time seen in this wait (olderCompositionCount). Fixed-window text and image waits also skip older WGC frames before recognition and count them in olderCompositionCount. Missing times and route changes do not reset this bound. If the latest fixed-window text or image sample is incomplete, lastCompletedVisualObservation summarizes the last completed read when available. It cannot satisfy the wait. Frame and fixed-window visual waits report wgcCursorSettingFailureCount and lastWgcCursorSettingError across samples. wgcErrorCount counts samples with a wgcError string, including successful PrintWindow fallbacks. lastWgcError retains the latest such error after recovery. Optional sessionId reuses a live native UIA target subscription for uia_present/uia_absent/uia_toggle_state/uia_expansion_state/uia_enabled/uia_disabled/uia_onscreen/uia_offscreen/uia_selected/uia_unselected; signals trigger independent condition reads with bounded periodic rechecks and do not consume events. Default is interval polling. UIA state waits resolve the query afresh and read CurrentToggleState, GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true), IsEnabled, IsOffscreen or SelectionItem.IsSelected without wake, capture or input. Expansion-state waits require ExpandCollapsePattern, accept VT_I4 only, ignore UIA default values and never invoke Expand or Collapse. These waits and window-scoped uia_present/uia_absent pin the top-level handle, thread and process on the first read. A changed or lost identity before or after a search cannot confirm presence or absence. See uiaStateIdentityPhase and uiaStateIdentityMatched. Matching state sets conditionVerified=true with verified=false, dispatched=false and visualChangeObserved=null; it does not verify an action, establish cause or rewrite an earlier click receipt. Cancellation/errors do not fall back. Absence requires a completed negative read; conditionVerified does not verify an action or cause. Same-connection stdio stop is queued; TTL or concurrent same-Runtime stop can cancel.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -625,18 +643,19 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     json!({
                         "condition": {
                             "type": "string",
-                            "description": "image_present and image_absent reuse the first decoded PNG for this wait. A new wait reads the template again. Template input and decoding failures return minimizedWakeAttempted=false, captureAttempted=false and conditionVerified=false. For window_present and window_absent, enumerationComplete does not guarantee searchComplete. A complete search reports windowMatchCount. Only a complete window_present match with windowMatchCount=1 can supply windowFromStep. If no definite match exists and a remaining candidate lacks a required field, return conditionVerified=false with window_title_unavailable, window_class_name_unavailable, window_process_name_unavailable or window_process_id_unavailable. uia_toggle_state, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected and uia_unselected require an explicit windowHandleHash, query.windowHandleHash or native session window. uia_toggle_state requires expectedToggleState and reports toggleState. uia_enabled and uia_disabled require a control selector in query and match isEnabled=true and false respectively. uia_onscreen and uia_offscreen require a control selector and match isOffscreen=false and true respectively. uia_selected and uia_unselected match isSelected=true and false respectively. This does not prove visibility or clickability. All three boolean properties require a VT_BOOL from GetCurrentPropertyValueEx with ignoreDefaultValue=true. Missing or unavailable is neither disabled, offscreen nor unselected. enabledObservation, offscreenObservation, selectedObservation and toggleStateObservation retain method, readAttempted, readCompleted, rawState, hresult, error and elapsedMs. uiaStateIdentityScope, uiaStateIdentityPhase and uiaStateIdentityMatched retain identity evidence. Read failures, unknown states, missing TogglePattern or identity changes end immediately without retry or fallback. A completed query finding no element or a valid nonmatching state can keep waiting; incomplete or failed reads cannot count as nonmatches. Synchronous COM can exceed the overall deadline; late matches cannot succeed.",
+                            "description": "image_present and image_absent reuse the first decoded PNG for this wait. A new wait reads the template again. Template input and decoding failures return minimizedWakeAttempted=false, captureAttempted=false and conditionVerified=false. For window_present and window_absent, enumerationComplete does not guarantee searchComplete. A complete search reports windowMatchCount. Only a complete window_present match with windowMatchCount=1 can supply windowFromStep. If no definite match exists and a remaining candidate lacks a required field, return conditionVerified=false with window_title_unavailable, window_class_name_unavailable, window_process_name_unavailable or window_process_id_unavailable. uia_toggle_state, uia_expansion_state, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected and uia_unselected require an explicit windowHandleHash, query.windowHandleHash or native session window. uia_toggle_state requires expectedToggleState and reports toggleState. uia_expansion_state requires expectedExpansionState and a control selector, reads GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true) and reports expansionState (collapsed, expanded, partiallyExpanded or leafNode). uia_enabled and uia_disabled require a control selector in query and match isEnabled=true and false respectively. uia_onscreen and uia_offscreen require a control selector and match isOffscreen=false and true respectively. uia_selected and uia_unselected match isSelected=true and false respectively. This does not prove visibility or clickability. All three boolean properties require a VT_BOOL from GetCurrentPropertyValueEx with ignoreDefaultValue=true. Missing or unavailable is neither disabled, offscreen nor unselected. enabledObservation, offscreenObservation, selectedObservation, toggleStateObservation and expansionStateObservation retain method, readAttempted, readCompleted, rawState, hresult, error and elapsedMs. uiaStateIdentityScope, uiaStateIdentityPhase and uiaStateIdentityMatched retain identity evidence. Read failures, unknown states, missing TogglePattern/ExpandCollapsePattern or identity changes end immediately without retry or fallback. A completed query finding no element or a valid nonmatching state can keep waiting; incomplete or failed reads cannot count as nonmatches. Synchronous COM can exceed the overall deadline; late matches cannot succeed.",
                             "enum": [
                                 "text_present", "text_absent",
                                 "image_present", "image_absent",
                                 "frame_changed",
-                                "uia_present", "uia_absent", "uia_toggle_state",
+                                "uia_present", "uia_absent", "uia_toggle_state", "uia_expansion_state",
                                 "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected",
                                 "window_present", "window_absent"
                             ]
                         },
                         "expectedToggleState": { "type": "string", "enum": ["off", "on", "indeterminate"], "description": "Required only for condition=uia_toggle_state; other conditions reject this argument. A matching independent CurrentToggleState read establishes conditionVerified only and leaves the original click receipt unchanged." },
-                        "sessionId": { "type": "string", "description": "Explicit native UIA waiting through an observe.start(includeUiaEvents=true) session. The query must use that session's window. Only uia_present/uia_absent/uia_toggle_state/uia_enabled/uia_disabled/uia_onscreen/uia_offscreen/uia_selected/uia_unselected are supported. Signals wake independent reads with periodic rechecks; they do not prove the requested condition." },
+                        "expectedExpansionState": { "type": "string", "enum": ["collapsed", "expanded", "partiallyExpanded", "leafNode"], "description": "Required only for condition=uia_expansion_state; other conditions reject this argument. Independently reads GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true). A match establishes conditionVerified only, without input, wake, capture, expansion/collapse dispatch or action replay." },
+                        "sessionId": { "type": "string", "description": "Explicit native UIA waiting through an observe.start(includeUiaEvents=true) session. The query must use that session's window. Only uia_present/uia_absent/uia_toggle_state/uia_expansion_state/uia_enabled/uia_disabled/uia_onscreen/uia_offscreen/uia_selected/uia_unselected are supported. Signals wake independent reads with periodic rechecks; they do not prove the requested condition." },
                         "windowHandleHash": { "type": "string", "description": "Supply here or in query.windowHandleHash. Both are trimmed and must be non-empty when provided. If both are supplied, they must match ignoring ASCII case. Invalid values stop the wait before session lookup, capture or wake." },
                         "query": query,
                         "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 30000, "default": 3000 },
@@ -658,7 +677,8 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "then".to_string(),
                     json!({
                         "required": ["expectedToggleState"],
-                        "properties": {"query": &*UIA_QUERY_SCHEMA}
+                        "properties": {"query": &*UIA_QUERY_SCHEMA},
+                        "not": {"required":["expectedExpansionState"]}
                     }),
                 );
                 schema.insert(
@@ -667,30 +687,38 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                         "not": { "required": ["expectedToggleState"] },
                         "if": {
                             "required": ["condition"],
-                            "properties": {"condition":{"enum":["window_present", "window_absent"]}}
+                            "properties": {"condition":{"const":"uia_expansion_state"}}
                         },
-                        "then": {
-                            "description": "Window conditions match all supplied selectors. Unknown query fields are rejected. Without a top-level windowHandleHash, supply at least one query field.",
-                            "properties": {
-                                "query": &*WINDOW_QUERY_SCHEMA,
-                                "windowHandleHash": WINDOW_QUERY_SCHEMA["properties"]["windowHandleHash"]
-                            },
-                            "if": {"not":{"required":["windowHandleHash"]}},
-                            "then": {"required":["query"], "properties":{"query":{"not":{"const":{}}}}}
-                        },
+                        "then": expansion_wait_constraint(),
                         "else": {
+                            "not": {"required":["expectedExpansionState"]},
                             "if": {
                                 "required": ["condition"],
-                                "properties": {"condition":{"enum":["uia_present", "uia_absent"]}}
+                                "properties": {"condition":{"enum":["window_present", "window_absent"]}}
                             },
-                            "then": {"properties":{"query": &*UIA_QUERY_SCHEMA}},
+                            "then": {
+                                "description": "Window conditions match all supplied selectors. Unknown query fields are rejected. Without a top-level windowHandleHash, supply at least one query field.",
+                                "properties": {
+                                    "query": &*WINDOW_QUERY_SCHEMA,
+                                    "windowHandleHash": WINDOW_QUERY_SCHEMA["properties"]["windowHandleHash"]
+                                },
+                                "if": {"not":{"required":["windowHandleHash"]}},
+                                "then": {"required":["query"], "properties":{"query":{"not":{"const":{}}}}}
+                            },
                             "else": {
                                 "if": {
                                     "required": ["condition"],
-                                    "properties": {"condition":{"enum":["uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected"]}}
+                                    "properties": {"condition":{"enum":["uia_present", "uia_absent"]}}
                                 },
-                                "then": boolean_wait_constraint(),
-                                "else": wait_region_constraint()
+                                "then": {"properties":{"query": &*UIA_QUERY_SCHEMA}},
+                                "else": {
+                                    "if": {
+                                        "required": ["condition"],
+                                        "properties": {"condition":{"enum":["uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected"]}}
+                                    },
+                                    "then": boolean_wait_constraint(),
+                                    "else": wait_region_constraint()
+                                }
                             }
                         }
                     }),
@@ -1374,7 +1402,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                                 },
                                 "sessionFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,
-                                    "description": "For observe.snapshot, observe.events, observe.waitFor, observe.stop or target.resolve: use the session from an earlier observe.start without requestKey (zero-based index). Omit arguments.sessionId. A bound target.resolve requires a non-DOM kind and the start's explicit window scope. A bound observe.waitFor requires includeUiaEvents=true and uia_present, uia_absent, uia_toggle_state, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected or uia_unselected on the same window. Plan retries use the workflow idempotencyKey. Preview shows sessionBindings. Stop explicitly; failure skips later steps by default. Inspect observationSessionIds for cleanup."
+                                    "description": "For observe.snapshot, observe.events, observe.waitFor, observe.stop or target.resolve: use the session from an earlier observe.start without requestKey (zero-based index). Omit arguments.sessionId. A bound target.resolve requires a non-DOM kind and the start's explicit window scope. A bound observe.waitFor requires includeUiaEvents=true and uia_present, uia_absent, uia_toggle_state, uia_expansion_state, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected or uia_unselected on the same window. uia_expansion_state independently reads ExpandCollapsePattern state and requires expectedExpansionState; no input, wake, capture or action replay. Plan retries use the workflow idempotencyKey. Preview shows sessionBindings. Stop explicitly; failure skips later steps by default. Inspect observationSessionIds for cleanup."
                                 },
                                 "alwaysRun": {
                                     "type": "boolean",
@@ -1831,7 +1859,7 @@ mod tests {
         let conditions = schema["properties"]["condition"]["enum"]
             .as_array()
             .unwrap();
-        for name in ["uia_toggle_state", "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected"] {
+        for name in ["uia_toggle_state", "uia_expansion_state", "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected"] {
             assert!(conditions.contains(&json!(name)));
             assert!(schema["properties"]["sessionId"]["description"]
                 .as_str()
@@ -1857,12 +1885,42 @@ mod tests {
         );
         assert_eq!(
             schema["then"],
-            json!({ "required": ["expectedToggleState"], "properties":{"query": &*UIA_QUERY_SCHEMA} }),
+            json!({ "required": ["expectedToggleState"], "properties":{"query": &*UIA_QUERY_SCHEMA},
+                "not":{"required":["expectedExpansionState"]} }),
         );
         assert_eq!(
             schema["else"]["not"],
             json!({ "required": ["expectedToggleState"] }),
         );
+    }
+
+    #[test]
+    fn wait_for_schema_advertises_scoped_independent_expansion_state_reads() {
+        let tool = tool_by_name("observe.waitFor").unwrap();
+        let expected = &tool.input_schema["properties"]["expectedExpansionState"];
+        assert_eq!(expected["type"], "string");
+        assert_eq!(expected["enum"], json!(["collapsed", "expanded", "partiallyExpanded", "leafNode"]));
+        assert!(expected.get("default").is_none());
+        assert!(expected["description"].as_str().unwrap().contains("conditionVerified only"));
+        let validate = |args: &Value| crate::schema_validation::validate_against_schema(args, &tool.input_schema, "$");
+        for scope in [
+            json!({"windowHandleHash":"w", "query":{"automationId":"Tree"}}),
+            json!({"query":{"windowHandleHash":"w", "automationId":"Tree"}}),
+            json!({"sessionId":"native-session", "query":{"automationId":"Tree"}}),
+        ] {
+            let mut args = scope;
+            args["condition"] = json!("uia_expansion_state");
+            args["expectedExpansionState"] = json!("expanded");
+            assert!(validate(&args).is_none(), "{args}");
+        }
+        for args in [
+            json!({"condition":"uia_expansion_state", "query":{"windowHandleHash":"w", "automationId":"Tree"}}),
+            json!({"condition":"uia_expansion_state", "expectedExpansionState":"expanded", "query":{"automationId":"Tree"}}),
+            json!({"condition":"uia_expansion_state", "expectedExpansionState":"expanded", "windowHandleHash":"w"}),
+            json!({"condition":"uia_expansion_state", "expectedExpansionState":"expanded", "query":{"windowHandleHash":"w"}}),
+        ] {
+            assert!(validate(&args).is_some(), "{args}");
+        }
     }
 
     #[test]
@@ -1876,6 +1934,7 @@ mod tests {
         for path in [
             "/properties/condition",
             "/properties/expectedToggleState",
+            "/properties/expectedExpansionState",
             "/properties/sessionId",
             "/if",
             "/then",

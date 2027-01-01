@@ -259,6 +259,7 @@ impl WaitPacer {
 struct WaitCondition<'a> {
     condition: &'a str,
     expected_toggle_state: &'a str,
+    expected_expansion_state: &'a str,
     query: JsonObject,
     frame_region: Option<screenshot::CaptureRegion>,
     timeout_ms: u64,
@@ -280,7 +281,7 @@ pub(super) fn frame_wait_region(query: &JsonObject) -> Result<Option<screenshot:
 }
 
 pub(super) fn native_wait_condition(condition: &str) -> bool {
-    matches!(condition, "uia_present" | "uia_absent" | "uia_toggle_state") || boolean_wait_state(condition).is_some()
+    matches!(condition, "uia_present" | "uia_absent" | "uia_toggle_state" | "uia_expansion_state") || boolean_wait_state(condition).is_some()
 }
 
 fn boolean_wait_state(condition: &str) -> Option<(uia::StateProperty, bool)> {
@@ -1803,6 +1804,7 @@ impl Runtime {
                 key.as_str(),
                 "condition"
                     | "expectedToggleState"
+                    | "expectedExpansionState"
                     | "sessionId"
                     | "windowHandleHash"
                     | "query"
@@ -1859,6 +1861,23 @@ impl Runtime {
                 return self.wait_validation_failure(
                     tool, started_at, "$.expectedToggleState", "wait_expected_toggle_state_unsupported",
                     "expectedToggleState is supported only for condition=uia_toggle_state.",
+                );
+            }
+        };
+        let expected_expansion_state = match (condition, args.get("expectedExpansionState")) {
+            ("uia_expansion_state", Some(Value::String(state)))
+                if matches!(state.as_str(), "collapsed" | "expanded" | "partiallyExpanded" | "leafNode") => state.as_str(),
+            ("uia_expansion_state", _) => {
+                return self.wait_validation_failure(
+                    tool, started_at, "$.expectedExpansionState", "wait_expected_expansion_state_invalid",
+                    "uia_expansion_state requires expectedExpansionState=collapsed/expanded/partiallyExpanded/leafNode.",
+                );
+            }
+            (_, None) => "",
+            (_, Some(_)) => {
+                return self.wait_validation_failure(
+                    tool, started_at, "$.expectedExpansionState", "wait_expected_expansion_state_unsupported",
+                    "expectedExpansionState is supported only for condition=uia_expansion_state.",
                 );
             }
         };
@@ -1947,8 +1966,9 @@ impl Runtime {
             }
         }
         let boolean_wait = boolean_wait_state(condition).is_some();
-        if native_wait_condition(condition) && (boolean_wait || args.contains_key("query")) {
-            let schema = if boolean_wait {
+        let control_wait = boolean_wait || condition == "uia_expansion_state";
+        if native_wait_condition(condition) && (control_wait || args.contains_key("query")) {
+            let schema = if control_wait {
                 &crate::catalog::UIA_CONTROL_QUERY_SCHEMA
             } else {
                 &crate::catalog::UIA_QUERY_SCHEMA
@@ -1956,7 +1976,7 @@ impl Runtime {
             if let Some(issue) = crate::schema_validation::validate_against_schema(
                 args.get("query").unwrap_or(&Value::Null), schema, "$.query",
             ) {
-                let message = if boolean_wait && issue.path == "$.query" {
+                let message = if control_wait && issue.path == "$.query" {
                     "Select a control by automationId, name, nameExact, controlType, className or runtimeIdHash."
                 } else {
                     "Use non-blank UIA selectors. Specify name for a substring or nameExact for the full name, never both."
@@ -1979,7 +1999,7 @@ impl Runtime {
             Ok(pacer) => pacer,
             Err(failure) => return failure,
         };
-        if (condition == "uia_toggle_state" || boolean_wait) && !query.contains_key("windowHandleHash") {
+        if (condition == "uia_toggle_state" || control_wait) && !query.contains_key("windowHandleHash") {
             return self.wait_validation_failure(
                 tool, started_at, "$.windowHandleHash", "wait_window_handle_hash_missing",
                 "UIA state conditions require an explicit windowHandleHash or a native observation session.",
@@ -1987,7 +2007,7 @@ impl Runtime {
         }
         let mut result = self.observe_wait_for_condition(
             tool, started_at,
-            WaitCondition { condition, expected_toggle_state, query, frame_region, timeout_ms, min_change_ratio, channel_threshold },
+            WaitCondition { condition, expected_toggle_state, expected_expansion_state, query, frame_region, timeout_ms, min_change_ratio, channel_threshold },
             &mut pacer,
         );
         // A provider can fail before a baseline or comparison supplies the region.
@@ -2085,7 +2105,7 @@ impl Runtime {
                 started_at,
                 "$.sessionId",
                 "wait_session_condition_unsupported",
-                "sessionId supports uia_present, uia_absent, uia_toggle_state, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected and uia_unselected only.",
+                "sessionId supports uia_present, uia_absent, uia_toggle_state, uia_expansion_state, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected and uia_unselected only.",
             ));
         }
         if fallback_ms < interval_ms {
@@ -2145,7 +2165,7 @@ impl Runtime {
         &self, tool: &ToolDefinition, started_at: i64,
         parameters: WaitCondition<'_>, pacer: &mut WaitPacer,
     ) -> JsonObject {
-        let WaitCondition { condition, expected_toggle_state, query, frame_region, timeout_ms, min_change_ratio, channel_threshold } = parameters;
+        let WaitCondition { condition, expected_toggle_state, expected_expansion_state, query, frame_region, timeout_ms, min_change_ratio, channel_threshold } = parameters;
         let window_hash = query.get("windowHandleHash").and_then(Value::as_str)
             .unwrap_or("").to_string();
 
@@ -2253,6 +2273,7 @@ impl Runtime {
             let mut uia_reader = uia::WaitReader::default();
             let state = match condition {
                 "uia_toggle_state" => Some((uia::StateProperty::Toggle, json!(expected_toggle_state))),
+                "uia_expansion_state" => Some((uia::StateProperty::Expansion, json!(expected_expansion_state))),
                 _ => boolean_wait_state(condition).map(|(property, expected)| (property, json!(expected))),
             };
             loop {
@@ -2292,6 +2313,13 @@ impl Runtime {
                         Err(error) => &mut error.payload,
                     };
                     payload.insert("expectedToggleState".to_string(), json!(expected_toggle_state));
+                }
+                if condition == "uia_expansion_state" {
+                    let payload = match &mut observation {
+                        Ok(payload) => payload,
+                        Err(error) => &mut error.payload,
+                    };
+                    payload.insert("expectedExpansionState".to_string(), json!(expected_expansion_state));
                 }
                 #[cfg(windows)]
                 if native_wait_condition(condition) {
@@ -3368,6 +3396,7 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
         "baselineReset", "baselineResetReason", "previousCaptureRoute", "baselineUnchanged", "discardedReason",
         "visualTargetIdentityScope", "visualTargetIdentityPhase", "visualTargetIdentityMatched",
         "expectedToggleState", "toggleState", "toggleStateObservation",
+        "expectedExpansionState", "expansionState", "expansionStateObservation",
         "isEnabled", "enabledObservation", "isOffscreen", "offscreenObservation", "isSelected", "selectedObservation",
         "uiaStateIdentityScope", "uiaStateIdentityPhase", "uiaStateIdentityMatched",
         "captureError", "captureDegradedReason",
@@ -3807,11 +3836,14 @@ mod tests {
     #[test]
     fn uia_wait_rejects_unknown_selectors_before_session_lookup() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
-        for condition in ["uia_present", "uia_absent", "uia_toggle_state", "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected"] {
+        for condition in ["uia_present", "uia_absent", "uia_toggle_state", "uia_expansion_state", "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected"] {
             let mut args = json!({"condition":condition, "sessionId":"missing",
                 "query":{"nameContains":"Save", "windowHandleHash":"fixture"}});
             if condition == "uia_toggle_state" {
                 args["expectedToggleState"] = json!("on");
+            }
+            if condition == "uia_expansion_state" {
+                args["expectedExpansionState"] = json!("expanded");
             }
             let result = runtime.run_tool("observe.waitFor", &args);
             assert_eq!(result["error"]["code"], "validation_failed");
@@ -3884,6 +3916,102 @@ mod tests {
             assert_eq!(result["evidence"]["attempts"], 0);
         }
         assert_eq!(uia_events::registry_status()["workerState"], before["workerState"]);
+    }
+
+    #[test]
+    fn expansion_wait_validates_expectation_and_control_scope_before_observation() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let before = uia_events::registry_status();
+        for state in [None, Some(Value::Null), Some(json!(true)), Some(json!("unknown")), Some(json!(" expanded "))] {
+            let mut args = json!({"condition":"uia_expansion_state","sessionId":"must-not-be-read"});
+            if let Some(state) = state {
+                args["expectedExpansionState"] = state;
+            }
+            let result = runtime.run_tool("observe.waitFor", &args);
+            assert_eq!(result["error"]["code"], "validation_failed", "{args}");
+            assert_eq!(result["evidence"]["inputPath"], "$.expectedExpansionState");
+            assert_eq!(result["evidence"]["degradedReason"], "wait_expected_expansion_state_invalid");
+            assert_eq!(result["evidence"]["attempts"], 0);
+            for key in ["captureAttempted", "minimizedWakeAttempted", "dispatched", "conditionVerified", "verified"] {
+                assert_eq!(result["evidence"][key], false, "{key}");
+            }
+        }
+        for condition in ["uia_present", "uia_absent", "uia_toggle_state", "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected", "window_present", "frame_changed"] {
+            let mut args = json!({
+                "condition":condition,"expectedExpansionState":"expanded","sessionId":"must-not-be-read",
+            });
+            if condition == "uia_toggle_state" {
+                args["expectedToggleState"] = json!("on");
+            }
+            let result = runtime.run_tool("observe.waitFor", &args);
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["evidence"]["degradedReason"], "wait_expected_expansion_state_unsupported");
+        }
+        for state in ["collapsed", "expanded", "partiallyExpanded", "leafNode"] {
+            for (mut args, path) in [
+                (json!({"query":{"automationId":"tree"}}), "$.windowHandleHash"),
+                (json!({"windowHandleHash":"fixture"}), "$.query"),
+                (json!({"query":{"windowHandleHash":"fixture","index":0}}), "$.query"),
+                (json!({"sessionId":"missing","query":{"index":1}}), "$.query"),
+            ] {
+                args["condition"] = json!("uia_expansion_state");
+                args["expectedExpansionState"] = json!(state);
+                let result = runtime.run_tool("observe.waitFor", &args);
+                assert_eq!(result["error"]["code"], "validation_failed", "{result:?}");
+                assert_eq!(result["evidence"]["inputPath"], path);
+                assert_eq!(result["evidence"]["conditionVerified"], false);
+                assert_eq!(result["evidence"]["attempts"], 0);
+            }
+        }
+        assert_eq!(uia_events::registry_status()["workerState"], before["workerState"]);
+    }
+
+    #[test]
+    fn expansion_wait_matches_all_four_states_and_retains_independent_evidence() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        for expected in ["collapsed", "expanded", "partiallyExpanded", "leafNode"] {
+            for observed in ["collapsed", "expanded", "partiallyExpanded", "leafNode"] {
+                let sample = json!({
+                    "route":"uia","expansionState":observed,"expectedExpansionState":expected,
+                    "expansionStateObservation":{"readAttempted":true,"readCompleted":true,"rawState":1,"hresult":null},
+                    "uiaStateIdentityScope":"top_level_handle_thread_process_snapshots",
+                    "uiaStateIdentityPhase":"after_read","uiaStateIdentityMatched":true,
+                    "observationCompleted":true,"observationStatus":"state_read",
+                    "dispatched":false,"verified":false,"visualChangeObserved":null,
+                });
+                let (matched, retained) = evaluate_state_observation(
+                    uia::StateProperty::Expansion, &json!(expected), Ok(sample.as_object().unwrap().clone()),
+                ).unwrap();
+                assert_eq!(matched, expected == observed);
+                assert_eq!(retained, *sample.as_object().unwrap());
+                if !matched { continue }
+                let result = runtime.wait_for_matched(&tool, now_ms(), "uia_expansion_state", 1, Instant::now(), retained);
+                for level in ["standard", "summary"] {
+                    let rendered = crate::result::apply_evidence_level(result.clone(), Some(level), None);
+                    let evidence = &rendered["evidence"];
+                    assert_eq!(evidence["conditionVerified"], true);
+                    assert_eq!(evidence["verified"], false);
+                    assert_eq!(evidence["dispatched"], false);
+                    assert_eq!(evidence.get("visualChangeObserved"), Some(&Value::Null));
+                    for key in ["expectedExpansionState", "expansionState", "expansionStateObservation",
+                        "uiaStateIdentityScope", "uiaStateIdentityPhase", "uiaStateIdentityMatched"] {
+                        assert_eq!(evidence[key], sample[key], "{level}/{key}");
+                    }
+                }
+            }
+        }
+        let missing = json!({"observationCompleted":true,"observationStatus":"not_found","searchComplete":true});
+        let error = crate::providers::ProviderError::new("target_not_found", "Missing", missing.as_object().unwrap().clone());
+        assert!(!evaluate_state_observation(uia::StateProperty::Expansion, &json!("collapsed"), Err(error)).unwrap().0);
+        for (code, status, completed) in [("provider_unavailable", "unavailable", false),
+            ("target_not_found", "unavailable", false), ("target_not_found", "not_found", false)] {
+            let payload = json!({"observationCompleted":completed,"observationStatus":status});
+            let error = crate::providers::ProviderError::new(code, "Unreadable", payload.as_object().unwrap().clone());
+            let retained = evaluate_state_observation(uia::StateProperty::Expansion, &json!("collapsed"), Err(error)).unwrap_err();
+            assert_eq!(retained.code, code);
+            assert_eq!(retained.payload, *payload.as_object().unwrap());
+        }
     }
 
     #[cfg(windows)]

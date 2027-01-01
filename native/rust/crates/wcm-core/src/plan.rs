@@ -867,7 +867,7 @@ pub fn build_automation_plan_checked(
             if let Some(issue) = validate_against_schema(expected, &EXPECTED_CONDITION_SCHEMA, "$.verify.expected") {
                 return Err(AutomationPlanError::new(
                     issue.path,
-                    "Use a nonempty window query for window_present/window_absent. For uia_present, uia_absent, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected, uia_unselected or uia_toggle_state supply query.windowHandleHash and a control selector; supply expectedToggleState only for uia_toggle_state.",
+                    "Use a nonempty window query for window_present/window_absent. For uia_present, uia_absent, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected, uia_unselected, uia_toggle_state or uia_expansion_state supply query.windowHandleHash and a control selector; supply expectedToggleState only for uia_toggle_state and expectedExpansionState only for uia_expansion_state.",
                 ));
             }
             Some(expected.clone())
@@ -1834,6 +1834,19 @@ mod tests {
         let toggle = build(&args).unwrap();
         args["verify"]["expected"]["expectedToggleState"] = json!("off");
         assert_ne!(build(&args).unwrap().current_plan_id, toggle.current_plan_id);
+        args["verify"]["expected"].as_object_mut().unwrap().remove("expectedToggleState");
+        args["verify"]["expected"]["condition"] = json!("uia_expansion_state");
+        assert_eq!(build(&args).unwrap_err().input_path, "$.verify.expected.expectedExpansionState");
+        let mut previous_id = None;
+        for state in ["collapsed", "expanded", "partiallyExpanded", "leafNode"] {
+            args["verify"]["expected"]["expectedExpansionState"] = json!(state);
+            let expansion = build(&args).unwrap();
+            assert_eq!(expansion.planned_tools, ["target.resolve", "action.click", "target.preview", "observe.waitFor"]);
+            assert_eq!(expansion.planned_steps, 4);
+            assert_eq!(expansion.expected_window.as_ref(), Some(&args["verify"]["expected"]));
+            assert_ne!(previous_id.as_ref(), Some(&expansion.current_plan_id));
+            previous_id = Some(expansion.current_plan_id);
+        }
         args["verify"]["screenshot"] = json!(true);
         assert_eq!(build(&args).unwrap().exceeded_budget_field(), Some("$.budget.maxSteps"));
     }

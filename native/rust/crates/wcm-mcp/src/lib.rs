@@ -948,7 +948,8 @@ mod tests {
             ("target.resolve", "/then/properties/query"),
             ("automation.step", "/properties/resolve/then/properties/query"),
             ("observe.waitFor", "/then/properties/query"),
-            ("observe.waitFor", "/else/else/then/properties/query"),
+            ("observe.waitFor", "/else/then/properties/query"),
+            ("observe.waitFor", "/else/else/else/then/properties/query"),
         ] {
             let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
             let query = tool["inputSchema"].pointer(path).unwrap();
@@ -3763,6 +3764,92 @@ mod tests {
     }
 
     #[test]
+    fn expansion_state_wait_schema_requires_scoped_controls_and_exclusive_expectations() {
+        let tool = wcm_core::tool_by_name("observe.waitFor").unwrap();
+        let validate = |args: &Value| schema_validation::validate_mcp_tool_arguments(&tool, args);
+        for expected in ["collapsed", "expanded", "partiallyExpanded", "leafNode"] {
+            for scope in [
+                json!({"windowHandleHash":"w", "query":{"automationId":"Tree"}}),
+                json!({"query":{"windowHandleHash":"w", "nameExact":"Tree"}}),
+                json!({"sessionId":"native-session", "query":{"controlType":"TreeItem"}}),
+            ] {
+                let mut args = scope;
+                args["condition"] = json!("uia_expansion_state");
+                args["expectedExpansionState"] = json!(expected);
+                assert!(validate(&args).is_none(), "{args}");
+            }
+        }
+        // Adding expansion-state waits must not narrow the existing toggle schema.
+        assert!(validate(&json!({"condition":"uia_toggle_state", "expectedToggleState":"on"})).is_none());
+        let query = json!({"windowHandleHash":"w", "automationId":"Tree"});
+        for (args, path) in [
+            (json!({"condition":"uia_expansion_state", "query":query}), "$.expectedExpansionState"),
+            (json!({"condition":"uia_expansion_state", "query":query, "expectedExpansionState":"on"}), "$.expectedExpansionState"),
+            (json!({"condition":"uia_expansion_state", "query":query, "expectedExpansionState":null}), "$.expectedExpansionState"),
+            (json!({"condition":"uia_expansion_state", "query":query, "expectedExpansionState":1}), "$.expectedExpansionState"),
+            (json!({"condition":"uia_expansion_state", "expectedExpansionState":"expanded", "query":{"automationId":"Tree"}}), "$.windowHandleHash"),
+            (json!({"condition":"uia_expansion_state", "expectedExpansionState":"expanded", "windowHandleHash":"w"}), "$.query"),
+            (json!({"condition":"uia_expansion_state", "expectedExpansionState":"expanded", "query":{"windowHandleHash":"w"}}), "$.query"),
+            (json!({"condition":"uia_expansion_state", "expectedExpansionState":"expanded", "windowHandleHash":"w", "query":{"index":0}}), "$.query"),
+            (json!({"condition":"uia_expansion_state", "expectedExpansionState":"expanded", "query":{"windowHandleHash":"w", "name":" "}}), "$.query.name"),
+            (json!({"condition":"uia_expansion_state", "query":query, "expectedExpansionState":"expanded", "expectedToggleState":"on"}), "$.expectedToggleState"),
+            (json!({"condition":"uia_present", "query":query, "expectedExpansionState":"expanded"}), "$.expectedExpansionState"),
+            (json!({"condition":"uia_enabled", "query":query, "expectedExpansionState":"expanded"}), "$.expectedExpansionState"),
+            (json!({"condition":"window_present", "query":{"titleExact":"Tree"}, "expectedExpansionState":"expanded"}), "$.expectedExpansionState"),
+            (json!({"condition":"uia_toggle_state", "expectedToggleState":"on", "query":query, "expectedExpansionState":"expanded"}), "$.expectedExpansionState"),
+        ] {
+            let issue = validate(&args).unwrap();
+            assert_eq!(issue.path, path, "{args}");
+        }
+    }
+
+    #[test]
+    fn stdio_workflow_preflights_expansion_state_waits_with_native_session_binding() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let call = |args: &Value| {
+            let mut response = server.handle(json!(1), "tools/call", &json!({"name":"workflow.run", "arguments":args}));
+            let result = response["result"]["structuredContent"].take();
+            assert_eq!(result["evidence"]["stepsRun"], 0, "{result}");
+            assert_eq!(result["evidence"]["dispatched"], false, "{result}");
+            result
+        };
+        let args = json!({"dryRun":true, "evidenceLevel":"standard", "steps":[
+            {"tool":"observe.start", "arguments":{"includeUiaEvents":true, "windowHandleHash":"fixture-window"}},
+            {"tool":"observe.waitFor", "sessionFromStep":0, "arguments":{
+                "condition":"uia_expansion_state", "expectedExpansionState":"expanded",
+                "query":{"windowHandleHash":"fixture-window", "automationId":"Tree"}
+            }},
+            {"tool":"observe.stop", "sessionFromStep":0}
+        ]});
+        let mut plans = std::collections::HashSet::new();
+        for expected in ["collapsed", "expanded", "partiallyExpanded", "leafNode"] {
+            let mut valid = args.clone();
+            valid["steps"][1]["arguments"]["expectedExpansionState"] = json!(expected);
+            let plan = call(&valid);
+            assert_eq!(plan["ok"], true, "{plan}");
+            assert_eq!(plan["data"]["sessionBindings"], json!({"1":0, "2":0}));
+            assert!(plans.insert(plan["data"]["planId"].as_str().unwrap().to_owned()));
+        }
+        let mut missing = args.clone();
+        missing["steps"][1]["arguments"].as_object_mut().unwrap().remove("expectedExpansionState");
+        assert_eq!(call(&missing)["evidence"]["inputPath"], "$.steps[1].arguments.expectedExpansionState");
+        for (patch, field) in [
+            (json!({"expectedExpansionState":"unknown"}), "expectedExpansionState"),
+            (json!({"expectedToggleState":"on"}), "expectedToggleState"),
+            (json!({"query":{"windowHandleHash":"fixture-window"}}), "query"),
+        ] {
+            let mut invalid = args.clone();
+            invalid["recoveryPatches"] = json!([{"stepIndex":1, "arguments":patch}]);
+            let rejected = call(&invalid);
+            assert_eq!(rejected["error"]["code"], "validation_failed", "{rejected}");
+            assert_eq!(rejected["evidence"]["inputPath"], format!("$.steps[1].arguments.{field}"));
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
     fn stdio_automation_uia_state_conditions_require_scoped_controls_before_resolution() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);
@@ -3782,6 +3869,10 @@ mod tests {
             json!({"condition":"uia_toggle_state", "query":query, "expectedToggleState":"off"}),
             json!({"condition":"uia_toggle_state", "query":query, "expectedToggleState":"on"}),
             json!({"condition":"uia_toggle_state", "query":query, "expectedToggleState":"indeterminate"}),
+            json!({"condition":"uia_expansion_state", "query":query, "expectedExpansionState":"collapsed"}),
+            json!({"condition":"uia_expansion_state", "query":query, "expectedExpansionState":"expanded"}),
+            json!({"condition":"uia_expansion_state", "query":query, "expectedExpansionState":"partiallyExpanded"}),
+            json!({"condition":"uia_expansion_state", "query":query, "expectedExpansionState":"leafNode"}),
             json!({"condition":"uia_enabled", "timeoutMs":100, "intervalMs":50,
                    "query":{"windowHandleHash":"w", "nameExact":"Save", "index":u32::MAX}}),
         ] {
@@ -3797,6 +3888,14 @@ mod tests {
 
         let mut invalid = vec![
             (toggle, "expectedToggleState"),
+            (json!({"condition":"uia_expansion_state", "query":query}), "expectedExpansionState"),
+            (json!({"condition":"uia_expansion_state", "query":query, "expectedExpansionState":"on"}), "expectedExpansionState"),
+            (json!({"condition":"uia_expansion_state", "query":query, "expectedExpansionState":"expanded", "expectedToggleState":"on"}), "expectedToggleState"),
+            (json!({"condition":"uia_expansion_state", "query":{"automationId":"Tree"}, "expectedExpansionState":"expanded"}), "query.windowHandleHash"),
+            (json!({"condition":"uia_expansion_state", "query":{"windowHandleHash":"w"}, "expectedExpansionState":"expanded"}), "query"),
+            (json!({"condition":"uia_expansion_state", "query":query, "expectedExpansionState":"expanded", "sessionId":"s"}), "sessionId"),
+            (json!({"condition":"uia_enabled", "query":query, "expectedExpansionState":"expanded"}), "expectedExpansionState"),
+            (json!({"condition":"uia_toggle_state", "query":query, "expectedToggleState":"on", "expectedExpansionState":"expanded"}), "expectedExpansionState"),
             (json!({"condition":"uia_offscreen", "query":{"name":"Save"}}), "query.windowHandleHash"),
             (json!({"condition":"uia_selected", "query":{"name":"Tab"}}), "query.windowHandleHash"),
             (json!({"condition":"uia_unselected", "query":{"windowHandleHash":"w"}}), "query"),

@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.62.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.63.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -223,6 +223,18 @@ An already matching state skips mutation and reports `noOp=true`, `expansionAlre
 
 `expansionSetAcknowledged` records API acknowledgement. `expansionVerified` requires acknowledgement, matching identity and the requested after-state; it stays false for no-ops. Overall `verified` remains false. Identity loss discards state samples and comparisons while retaining acknowledgement and dispatch progress. `timeoutMs` bounds target lookup, not synchronous COM calls. Inspect uncertain dispatch before retrying; this does not guarantee application-level completion or prevent third-party provider side effects.
 
+### Wait for an expansion state
+
+Use `observe.waitFor` to wait independently after an expansion request, without replaying the action:
+
+```json
+{"condition":"uia_expansion_state","expectedExpansionState":"expanded","windowHandleHash":"<windowHandleHash>","query":{"automationId":"FolderNode"},"timeoutMs":3000,"evidenceLevel":"standard"}
+```
+
+`expectedExpansionState` is required only for this condition and accepts `collapsed`, `expanded`, `partiallyExpanded` or `leafNode`. A window scope and a control selector are required. Each observation requires a strict `VT_I4` from `GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true)`, rejecting UIA default-value substitution; missing patterns, unknown values, failed reads or lost window identity stop the wait. A completed search with no control or a valid nonmatching state can keep waiting. Unlike expansion actions, read-only waits can match `leafNode`.
+
+Matching sets `conditionVerified=true`, with `verified=false` and `dispatched=false`; it does not prove an earlier action caused the state. `expansionStateObservation` retains read diagnostics. No input, capture or wake is performed. Optional native UIA sessions use expansion-property signals as wakeups plus periodic rechecks; signals do not verify state or consume queued events. Synchronous COM can exceed the deadline, but a late match cannot succeed. The same condition works in workflow window/session bindings and `automation.step.verify.expected` (with `query.windowHandleHash`); replay returns the historical result without rereading.
+
 ### Resolve, act and read in one workflow
 
 After enabling `workflow.run`, use `targetFromStep` to pass an earlier `target.resolve` ID to `target.read`, `target.preview`, `screenshot.capture` or `action.interact` without a second client call. Preview this example, then set `dryRun` to `false` to execute. Replace the window hash and AutomationId with actual selectors.
@@ -369,7 +381,7 @@ Replace `<windowHandleHash>` with a value from `window.list` and adjust the butt
 }
 ```
 
-Only `uia_present`, `uia_absent`, `uia_toggle_state`, `uia_enabled`, `uia_disabled`, `uia_onscreen` and `uia_offscreen` support this binding. Omit the window hash on the wait or match the start window. Set `eventFallbackMs` at least as high as `intervalMs`. If the wait fails, `alwaysRun: true` still attempts to stop the session. Check `evidence.observationStops` for the outcome.
+Only `uia_present`, `uia_absent`, `uia_toggle_state`, `uia_expansion_state`, `uia_enabled`, `uia_disabled`, `uia_onscreen`, `uia_offscreen`, `uia_selected` and `uia_unselected` support this binding. Omit the window hash on the wait or match the start window. Set `eventFallbackMs` at least as high as `intervalMs`. If the wait fails, `alwaysRun: true` still attempts to stop the session. Check `evidence.observationStops` for the outcome.
 
 If Save is visible before it becomes available, replace the wait step’s `condition` with `uia_enabled`. Use `uia_disabled` for the reverse. Both require a window (or native session) and a control selector such as `automationId` or `nameExact`. Without a session, `observe.waitFor` polls the window. A missing control keeps the wait pending; an unreadable property fails the wait. Inspect `evidence.isEnabled` and `evidence.enabledObservation`. A match confirms the sampled state only, not a click or a successful save.
 
@@ -420,7 +432,7 @@ To wait for a control, set `verify.expected` as shown below. Replace the hash wi
 
 Use `uia_present` to wait for a matching control or `uia_absent` to wait until a complete search finds no match. Losing the window or failing to read the tree does not confirm absence. For example, use `uia_absent` with the progress indicator's `automationId` to wait for it to disappear.
 
-Use `uia_disabled` for a disabled control, or `uia_toggle_state` with `expectedToggleState` set to `on`, `off` or `indeterminate`. `uia_onscreen` and `uia_offscreen` also work here. All seven UIA conditions require `query.windowHandleHash` and a control selector. These checks poll without a session, input, capture or wake. A missing control does not count as disabled.
+Use `uia_disabled` for a disabled control, or `uia_toggle_state` with `expectedToggleState` set to `on`, `off` or `indeterminate`. `uia_onscreen`, `uia_offscreen`, `uia_selected`, `uia_unselected` and `uia_expansion_state` also work here; expansion requires `expectedExpansionState`. All UIA conditions in `verify.expected` require `query.windowHandleHash` and a control selector. These checks poll without a session, input, capture or wake. A missing control does not count as disabled.
 
 The wait uses one of the four steps, after the action and optional preview, before an optional screenshot. A timeout stops the screenshot. Check `evidence.conditionResult` and `actionResult` separately. `conditionVerified: true` confirms what was observed, not which action caused it. Replay returns the historical result. If the action may have run, retry only `observe.waitFor` with the same condition arguments.
 
