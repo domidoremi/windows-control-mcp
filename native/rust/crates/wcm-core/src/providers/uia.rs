@@ -50,7 +50,7 @@ mod imp {
         CUIAutomation, ExpandCollapseState, ExpandCollapseState_LeafNode,
         ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
         ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomationElement,
-        IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+        IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationRangeValuePattern,
         IUIAutomationScrollPattern, IUIAutomationScrollItemPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
         IUIAutomationTreeWalker, IUIAutomationValuePattern, IUIAutomationTextPattern, UIA_TextPatternId, ScrollAmount_NoAmount,
         ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, ToggleState,
@@ -67,7 +67,7 @@ mod imp {
         UIA_ScrollPatternId, UIA_ScrollItemPatternId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
         UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
         UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
-        UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+        UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_RangeValuePatternId, UIA_WindowControlTypeId,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     use windows::core::{BSTR, Interface};
@@ -227,6 +227,11 @@ mod imp {
             .is_ok()
         {
             patterns.push("Value");
+        }
+        if unsafe { el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId) }
+            .is_ok()
+        {
+            patterns.push("RangeValue");
         }
         if unsafe {
             el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
@@ -2164,6 +2169,34 @@ mod imp {
         }
     }
 
+    fn finite_range_number(value: Option<f64>) -> Value {
+        json!(value.filter(|value| value.is_finite()))
+    }
+
+    fn attach_read_range_value(
+        out: &mut JsonObject, include: bool,
+        sample: impl FnOnce() -> Result<JsonObject, &'static str>,
+    ) {
+        match if include { sample() } else { Err("not_requested") } {
+            Ok(sample) => {
+                out.insert("rangeValueObservation".into(), json!("observed"));
+                // Keep every sampled property in an object array, outside summaries and receipts.
+                out.insert("rangeValues".into(), json!([sample]));
+            }
+            Err(reason) => {
+                out.insert("rangeValueObservation".into(), json!(reason));
+            }
+        }
+    }
+
+    fn sample_range_value(
+        protection: Option<VARIANT>, read: impl FnOnce() -> Result<JsonObject, &'static str>,
+    ) -> Result<JsonObject, &'static str> {
+        require_unprotected(protection)?;
+        let sample = read()?;
+        if sample.values().all(Value::is_null) { Err("read_failed") } else { Ok(sample) }
+    }
+
     fn sample_document(
         protection: Option<VARIANT>, max_chars: usize,
         read: impl FnOnce(i32) -> ValueSample,
@@ -2183,6 +2216,7 @@ mod imp {
             error.payload.insert("uiaReadIdentityMatched".into(), json!(false));
             error.payload.insert("valueReadAttempted".into(), out.get("valueReadAttempted").cloned().unwrap_or(json!(false)));
             error.payload.insert("textReadAttempted".into(), out.get("textReadAttempted").cloned().unwrap_or(json!(false)));
+            error.payload.insert("rangeValueReadAttempted".into(), out.get("rangeValueReadAttempted").cloned().unwrap_or(json!(false)));
             error.payload.insert("observationCompleted".into(), json!(false));
             return Err(error);
         }
@@ -2249,7 +2283,7 @@ mod imp {
     }
 
     pub fn uia_read(
-        target: &JsonObject, include_value: bool, include_text: bool, max_chars: usize, timeout_ms: u64,
+        target: &JsonObject, include_value: bool, include_text: bool, include_range_value: bool, max_chars: usize, timeout_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
         let required = |key: &str| target.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty());
         let hash = required("windowHandleHash").ok_or_else(|| uia_error(
@@ -2319,6 +2353,26 @@ mod imp {
                 )
             });
             out.insert("textReadAttempted".into(), json!(text_read_attempted));
+            let mut range_value_read_attempted = false;
+            attach_read_range_value(&mut out, include_range_value, || {
+                sample_range_value(
+                    unsafe { el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok(), || {
+                        let pattern = unsafe {
+                            el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+                        }.map_err(|_| "unsupported_pattern")?;
+                        range_value_read_attempted = true;
+                        Ok(JsonObject::from_iter([
+                            ("value".into(), finite_range_number(unsafe { pattern.CurrentValue() }.ok())),
+                            ("minimum".into(), finite_range_number(unsafe { pattern.CurrentMinimum() }.ok())),
+                            ("maximum".into(), finite_range_number(unsafe { pattern.CurrentMaximum() }.ok())),
+                            ("smallChange".into(), finite_range_number(unsafe { pattern.CurrentSmallChange() }.ok())),
+                            ("largeChange".into(), finite_range_number(unsafe { pattern.CurrentLargeChange() }.ok())),
+                            ("isReadOnly".into(), json!(unsafe { pattern.CurrentIsReadOnly() }.ok().map(|value| value.as_bool()))),
+                        ]))
+                    },
+                )
+            });
+            out.insert("rangeValueReadAttempted".into(), json!(range_value_read_attempted));
             out
         })
     }
@@ -2858,17 +2912,66 @@ mod imp {
         }
 
         #[test]
+        fn uia_read_range_value_is_opt_in_finite_partial_and_summary_safe() {
+            let mut out = JsonObject::new();
+            attach_read_range_value(&mut out, false, || panic!("unrequested numeric getter"));
+            assert_eq!(out["rangeValueObservation"], "not_requested");
+            assert!(!out.contains_key("rangeValues"));
+            for value in [None, Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY)] {
+                assert_eq!(finite_range_number(value), Value::Null);
+            }
+            for value in [0.0, -23.75, f64::MIN_POSITIVE, f64::MAX] {
+                assert_eq!(finite_range_number(Some(value)).as_f64(), Some(value));
+            }
+            let sample = json!({"value":-23.75,"minimum":-40.0,"maximum":100.0,
+                "smallChange":null,"largeChange":10.0,"isReadOnly":false}).as_object().unwrap().clone();
+            attach_read_range_value(&mut out, true, || sample_range_value(Some(VARIANT::from(false)), || Ok(sample.clone())));
+            assert_eq!(out["rangeValueObservation"], "observed");
+            assert_eq!(out["rangeValues"], json!([sample]));
+            let summary = crate::result::summarize_data(Some(&Value::Object(out)));
+            assert_eq!(summary["rangeValuesCount"], 1);
+            for field in ["rangeValues", "rangeValuesPreview", "value", "minimum", "maximum"] {
+                assert!(!summary.contains_key(field));
+            }
+        }
+
+        #[test]
+        fn uia_read_range_value_protection_and_read_failures_never_expose_samples() {
+            for (property, reason) in [
+                (None, "protection_unknown"),
+                (Some(VARIANT::from(0i32)), "protection_unknown"),
+                (Some(VARIANT::from(true)), "protected_control"),
+            ] {
+                let mut out = JsonObject::new();
+                attach_read_range_value(&mut out, true, || sample_range_value(property, || panic!("protected numeric getter")));
+                assert_eq!(out["rangeValueObservation"], reason);
+                assert!(!out.contains_key("rangeValues"));
+            }
+            for reason in ["unsupported_pattern", "read_failed"] {
+                let mut out = JsonObject::new();
+                attach_read_range_value(&mut out, true, || sample_range_value(Some(VARIANT::from(false)), || Err(reason)));
+                assert_eq!(out["rangeValueObservation"], reason);
+                assert!(!out.contains_key("rangeValues"));
+            }
+            assert_eq!(sample_range_value(Some(VARIANT::from(false)), || Ok(json!({"value":null,"isReadOnly":null}).as_object().unwrap().clone())), Err("read_failed"));
+        }
+
+        #[test]
         fn uia_read_identity_loss_discards_samples_and_skips_unbound_reads() {
             let error = read_with_identity(|| false, || panic!("unbound target read")).unwrap_err();
             assert_eq!(error.code, "stale_target");
             let mut matches = [true, false].into_iter();
             let error = read_with_identity(|| matches.next().unwrap(), || {
                 json!({"values":[{"text":"synthetic-secret-value"}], "texts":[{"text":"synthetic-document"}],
-                    "textReadAttempted":true, "isSelected":true}).as_object().unwrap().clone()
+                    "textReadAttempted":true, "rangeValueReadAttempted":true,
+                    "rangeValues":[{"value":-23.75}], "isSelected":true}).as_object().unwrap().clone()
             }).unwrap_err();
             assert_eq!(error.code, "stale_target");
             assert_eq!(error.payload["uiaReadIdentityMatched"], false);
             assert_eq!(error.payload["textReadAttempted"], true);
+            assert_eq!(error.payload["rangeValueReadAttempted"], true);
+            assert!(!error.payload.contains_key("rangeValues"));
+            assert!(!Value::Object(error.payload.clone()).to_string().contains("-23.75"));
             assert!(!Value::Object(error.payload.clone()).to_string().contains("synthetic-document"));
             assert!(!Value::Object(error.payload).to_string().contains("synthetic-secret-value"));
             let read = read_with_identity(|| true, || json!({"isSelected":null}).as_object().unwrap().clone()).unwrap();
@@ -4559,7 +4662,7 @@ pub fn uia_find(
 
 #[cfg(not(windows))]
 pub fn uia_read(
-    _target: &crate::types::JsonObject, _include_value: bool, _include_text: bool, _max_chars: usize, _timeout_ms: u64,
+    _target: &crate::types::JsonObject, _include_value: bool, _include_text: bool, _include_range_value: bool, _max_chars: usize, _timeout_ms: u64,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     Err(crate::providers::ProviderError::unavailable(
         "COM IUIAutomation provider is only available on Windows.",

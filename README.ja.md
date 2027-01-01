@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.58.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.59.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -184,6 +184,14 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 文書本文を読む場合は `{"targetId":"<targetId>","includeText":true,"maxChars":4096,"evidenceLevel":"standard"}` を明示します。`includeText` は既定で `false`、`includeValue` とは独立です。保護されていないと確認した後、TextPattern の `DocumentRange` のみを読み、`data.texts[0].text` に返します。`textObservation` は `not_requested`、`observed`、`unsupported_pattern`、`protected_control`、`protection_unknown`、`read_failed` を返します。`textReadAttempted` は DocumentRange 読み取りの開始を示します。未対応の場合、別の本文ソースにはフォールバックしません。
 
 `textReturnedChars` は返された Unicode スカラー数、`textTruncated` は `maxChars` を超えるサンプルの検出を示します。取得できない場合は両方とも `null` です。有限 UTF-16 予算と追加スカラーのプローブを使用し、全文長は報告しません。空文書の取得成功は `""` を返します。本文は要約、evidence、ワークフロー・リプレイのレシートには入りません。DocumentRange はヘッダー、脚注、注釈などを含まない場合があります。
+
+### スライダーや進捗表示を読み取る
+
+解決済みでウィンドウに限定した UIA ターゲットに対し、`target.read` に `{"targetId":"<targetId>","includeRangeValue":true,"evidenceLevel":"standard"}` を渡すと RangeValuePattern の読み取りを独立して有効にします。値の設定やテキスト・OCR・入力へのフォールバックは行いません。利用可能な場合、`supportedPatterns` に `RangeValue` が含まれます。
+
+サンプルは `data.rangeValues[0]` のみに返り、`value`、`minimum`、`maximum`、`smallChange`、`largeChange`、`isReadOnly` を含みます。失敗・非対応・非有限のプロパティは `null`、ゼロ・負数・小数は保持します。`rangeValueObservation=observed` は少なくとも 1 項目を読み取ったことだけを示し、全項目の取得や逐次読み取りの原子性を保証しません。全項目を取得できない場合は `read_failed`、パターンがない場合は `unsupported_pattern` です。
+
+`includeRangeValue` の既定値は `false` です。`rangeValueReadAttempted` は最初の範囲プロパティ getter に入るまで false です。保護されたコントロールや保護状態が不明な場合は読み取りません。識別が失われた場合はサンプルを破棄し、試行フラグのみ保持します。evidence・既定の要約・ワークフローのレシートとリプレイに数値は含まれません。直接取得するには standard/debug を指定します。`includeValue` と `includeText` は独立したオプションのままです。
 
 ### 同じワークフローで解決・操作・読み取りを行う
 
