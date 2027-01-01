@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.80.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.81.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -192,6 +192,8 @@ UIA 客户端在访问控件前禁用并确认 `AutoSetFocus`。客户端创建�
 控件受保护或保护状态未知时，`labelsOmitted` 说明省略 `name` 和 `automationId` 的原因。超过 128 个字符的标签只返回 `namePreview` 或 `automationIdPreview`，不能将预览前缀用作精确选择器。
 
 ## 设置窗口位置和尺寸
+
+`window.list` 与 `window.active` 的实时窗口行包含 `monitor`。`monitor.available=true` 时，`bounds` 返回相交面积最大或最近的显示器矩形，`workArea` 返回扣除任务栏等保留区域的工作区，`primary` 标识主显示器；坐标均为物理屏幕像素，原点可为负数。可据此选择 `window.setBounds` 参数。窗口离屏时选择最近显示器，最小化时按最小化前的矩形选择。这些字段是实时采样，不预留布局，也不保证窗口尺寸适配。显示器或 DPI 查询失败时返回 `available=false`、空矩形和固定 `reason`，不伪造主屏尺寸，也不使其他可读的窗口字段失效。
 
 `window.setBounds` 默认可见，只修改当前可见、非最小化且非最大化的顶层窗口。先从 `window.list` 取得哈希，再调用：
 

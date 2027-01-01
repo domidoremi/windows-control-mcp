@@ -5,6 +5,8 @@ use crate::types::JsonObject;
 #[cfg(windows)]
 mod set_bounds;
 #[cfg(windows)]
+mod monitor;
+#[cfg(windows)]
 pub use set_bounds::window_set_bounds;
 
 #[cfg(not(windows))]
@@ -492,6 +494,7 @@ mod imp {
         obj.insert("dpiScale".to_string(), json!(dpi::dpi_scale(dpi_val)));
         obj.insert("dpiAwareness".to_string(), json!("per_monitor_v2_scoped"));
         obj.insert("geometryCoordinateSpace".to_string(), json!("physical_screen"));
+        obj.insert("monitor".to_string(), Value::Object(super::monitor::window_monitor(hwnd)));
         let missing_geometry: Vec<&str> = [
             (rect.is_none(), "window_rect_unavailable"),
             (dwm_rect.is_none(), "capture_bounds_unavailable"),

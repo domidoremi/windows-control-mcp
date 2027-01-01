@@ -2054,6 +2054,31 @@ mod windows_test {
                 result
             };
             let initial = rect();
+            // Independent Win32 readback, under the same PMV2 coordinate contract.
+            let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+            assert!(!previous.0.is_null());
+            use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+            let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            assert!(!monitor.0.is_null());
+            let mut monitor_info = MONITORINFO { cbSize:std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let monitor_read = unsafe { GetMonitorInfoW(monitor, &mut monitor_info) }.as_bool();
+            assert!(!unsafe { SetThreadDpiAwarenessContext(previous) }.0.is_null());
+            assert!(monitor_read);
+            let listed = runtime.run_tool("window.list", &json!({"processId":fixture_pid,"titleExact":TITLE}));
+            assert_eq!(listed["ok"], true, "{listed:?}");
+            let windows = listed["data"]["windows"].as_array().unwrap();
+            assert_eq!(windows.len(), 1, "{listed:?}");
+            let observed = &windows[0]["monitor"];
+            assert_eq!(observed["available"], true, "{observed}");
+            for (key, rect) in [("bounds", monitor_info.rcMonitor), ("workArea", monitor_info.rcWork)] {
+                assert_eq!(observed[key], json!({"left":rect.left,"top":rect.top,
+                    "width":i64::from(rect.right)-i64::from(rect.left),
+                    "height":i64::from(rect.bottom)-i64::from(rect.top)}));
+            }
+            assert_eq!(observed["primary"], monitor_info.dwFlags & 1 != 0);
+            assert_eq!(observed["dpiContextRestored"], true);
+            assert_eq!(observed["coordinateSpace"], "physical_screen");
+            assert_eq!(stable_state(), stable);
             let mut moved = initial.clone();
             moved["left"] = json!(-100); moved["top"] = json!(40);
             set(moved.clone(), false);
@@ -2179,7 +2204,7 @@ mod windows_test {
         assert_eq!(closed["data"]["workerCleanup"]["workerIoReleased"], true);
         assert_eq!(before.foreground.zip(after.foreground).map(|(a,b)| a == b), Some(true));
         assert_eq!(before.cursor.zip(after.cursor).map(|(a,b)| a == b), Some(true));
-        println!("window-bounds={}", json!({"windowBoundsIndependentWin32Readback":true,
+        println!("window-bounds={}", json!({"windowBoundsIndependentWin32Readback":true,"windowMonitorIndependentWin32Readback":true,
             "windowBoundsNoopSkippedDispatch":true,"windowBoundsWorkflowReplaySkippedDispatch":true,
             "windowBoundsFailedWorkflowReplaySkippedDispatch":true,"zOrderPreserved":true,
             "windowBoundsListAndWaitBindingsVerified":true,"windowBoundsNonuniqueBindingsStoppedAtSource":true,
