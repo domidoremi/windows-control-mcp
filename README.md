@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.66.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.66.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -209,7 +209,7 @@ To read a document, explicitly pass `{"targetId":"<targetId>","includeText":true
 
 For a resolved window-scoped UIA target, pass `{"targetId":"<targetId>","includeRangeValue":true,"evidenceLevel":"standard"}` to `target.read`. This independently opts into RangeValuePattern reading, without setting a value or falling back to text, OCR or input. `supportedPatterns` reports `RangeValue` when available.
 
-The sample is returned only in `data.rangeValues[0]`, with `value`, `minimum`, `maximum`, `smallChange`, `largeChange` and `isReadOnly`. Failed, unsupported or non-finite properties are `null`; zero, negative and fractional values are preserved. `rangeValueObservation=observed` means at least one property was read, not that every property is known or that the sequential reads form an atomic snapshot. All unavailable properties produce `read_failed`. An absent pattern produces `unsupported_pattern`.
+The sample is returned only in `data.rangeValues[0]`, with `value`, `minimum`, `maximum`, `smallChange`, `largeChange` and `isReadOnly`. Failed, unsupported or non-finite properties are `null`; zero, negative and fractional values are preserved. Reads use `GetCurrentPropertyValueEx(..., true)` with strict numeric/boolean types, without UIA default-value substitution. The same rule applies to write preconditions and readback: an unknown bound blocks the setter, and an unavailable after-value cannot verify a request for zero. `rangeValueObservation=observed` means at least one property was read, not that every property is known or that the sequential reads form an atomic snapshot. All unavailable properties produce `read_failed`. An absent pattern produces `unsupported_pattern`.
 
 `includeRangeValue` defaults to `false`; `rangeValueReadAttempted` stays false until the first range property getter. Protected or protection-unknown controls are not sampled. Identity loss discards all samples while retaining the attempt flag. Evidence, default summaries, workflow receipts and replay omit the numeric sample; use standard/debug to receive it directly. `includeValue` and `includeText` remain separate options.
 

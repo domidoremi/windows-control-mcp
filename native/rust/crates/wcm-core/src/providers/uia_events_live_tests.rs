@@ -25,7 +25,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_NativeWindowHandlePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_TogglePatternId,
     UIA_SelectionItemPatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
     UIA_ExpandCollapsePatternId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
-    UIA_RangeValuePatternId, UIA_RangeValueValuePropertyId,
+    UIA_RangeValuePatternId, UIA_RangeValueValuePropertyId, UIA_RangeValueMinimumPropertyId,
+    UIA_RangeValueMaximumPropertyId, UIA_RangeValueSmallChangePropertyId,
+    UIA_RangeValueLargeChangePropertyId, UIA_RangeValueIsReadOnlyPropertyId,
     UiaDisconnectProvider, UiaHostProviderFromHwnd, UiaRaiseAutomationPropertyChangedEvent,
     UiaRaiseStructureChangedEvent, UiaReturnRawElementProvider, UiaRootObjectId,
 };
@@ -78,6 +80,11 @@ struct ProviderState {
     range_writes: AtomicUsize,
     range_supported: AtomicBool,
     range_read_error: AtomicBool,
+    range_minimum_read_error: AtomicBool,
+    range_read_only: AtomicBool,
+    range_read_only_error: AtomicBool,
+    range_accept_write: AtomicBool,
+    range_fail_value_after_write: AtomicBool,
 }
 
 #[implement(IRawElementProviderSimple, IValueProvider, IToggleProvider, ISelectionItemProvider, IExpandCollapseProvider, IRangeValueProvider)]
@@ -138,6 +145,16 @@ impl IRawElementProviderSimple_Impl for FixtureProvider_Impl {
             self.ExpandCollapseState().map(|state| VARIANT::from(state.0))
         } else if property == UIA_RangeValueValuePropertyId {
             IRangeValueProvider_Impl::Value(self).map(VARIANT::from)
+        } else if property == UIA_RangeValueMinimumPropertyId {
+            IRangeValueProvider_Impl::Minimum(self).map(VARIANT::from)
+        } else if property == UIA_RangeValueMaximumPropertyId {
+            IRangeValueProvider_Impl::Maximum(self).map(VARIANT::from)
+        } else if property == UIA_RangeValueSmallChangePropertyId {
+            IRangeValueProvider_Impl::SmallChange(self).map(VARIANT::from)
+        } else if property == UIA_RangeValueLargeChangePropertyId {
+            IRangeValueProvider_Impl::LargeChange(self).map(VARIANT::from)
+        } else if property == UIA_RangeValueIsReadOnlyPropertyId {
+            IRangeValueProvider_Impl::IsReadOnly(self).map(|value| VARIANT::from(value.as_bool()))
         } else {
             Ok(VARIANT::default())
         }
@@ -179,9 +196,16 @@ impl IValueProvider_Impl for FixtureProvider_Impl {
 }
 
 impl IRangeValueProvider_Impl for FixtureProvider_Impl {
-    fn SetValue(&self, _val: f64) -> windows::core::Result<()> {
+    fn SetValue(&self, val: f64) -> windows::core::Result<()> {
         self.state.range_writes.fetch_add(1, Ordering::Release);
-        Err(Error::from_hresult(E_NOTIMPL))
+        if !self.state.range_accept_write.load(Ordering::Acquire) {
+            return Err(Error::from_hresult(E_NOTIMPL));
+        }
+        *self.state.range_value.lock().map_err(|_| Error::from_hresult(E_NOTIMPL))? = val;
+        if self.state.range_fail_value_after_write.load(Ordering::Acquire) {
+            self.state.range_read_error.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     fn Value(&self) -> windows::core::Result<f64> {
@@ -196,9 +220,21 @@ impl IRangeValueProvider_Impl for FixtureProvider_Impl {
         }
     }
 
-    fn IsReadOnly(&self) -> windows::core::Result<BOOL> { Ok(true.into()) }
+    fn IsReadOnly(&self) -> windows::core::Result<BOOL> {
+        if self.state.range_read_only_error.load(Ordering::Acquire) {
+            Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL))
+        } else {
+            Ok(self.state.range_read_only.load(Ordering::Acquire).into())
+        }
+    }
     fn Maximum(&self) -> windows::core::Result<f64> { Ok(100.0) }
-    fn Minimum(&self) -> windows::core::Result<f64> { Ok(0.0) }
+    fn Minimum(&self) -> windows::core::Result<f64> {
+        if self.state.range_minimum_read_error.load(Ordering::Acquire) {
+            Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL))
+        } else {
+            Ok(0.0)
+        }
+    }
     fn LargeChange(&self) -> windows::core::Result<f64> { Ok(10.0) }
     fn SmallChange(&self) -> windows::core::Result<f64> { Ok(1.0) }
 }
@@ -562,6 +598,11 @@ impl Fixture {
             range_writes: AtomicUsize::new(0),
             range_supported: AtomicBool::new(true),
             range_read_error: AtomicBool::new(false),
+            range_minimum_read_error: AtomicBool::new(false),
+            range_read_only: AtomicBool::new(true),
+            range_read_only_error: AtomicBool::new(false),
+            range_accept_write: AtomicBool::new(false),
+            range_fail_value_after_write: AtomicBool::new(false),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let (commands, receive_commands) = mpsc::channel();
@@ -958,6 +999,110 @@ fn native_target_read_observes_state_and_opt_in_value_without_mutating_the_contr
     assert_eq!(stale["error"]["code"], "stale_target", "{stale:?}");
     assert_eq!(stale["evidence"]["valueReadAttempted"], false);
     assert!(!serde_json::to_string(&stale).unwrap().contains("A😀中"));
+}
+
+#[test]
+fn native_target_read_range_value_preserves_failed_samples_without_default_zero() {
+    let (before, input_before) = quiet_session_before_fixture();
+    let mut fixture = Fixture::start();
+    let hash = hash_handle_from_hwnd(fixture.hwnd);
+    let runtime = Runtime::new(RuntimeEnv::new());
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let resolved = runtime.run_tool("target.resolve", &json!({
+            "kind":"uia", "windowHandleHash":hash, "timeoutMs":3000,
+            "query":{"nameExact":"uia-event-initial"}, "evidenceLevel":"standard",
+        }));
+        assert_eq!(resolved["ok"], true, "{resolved:?}");
+        let id = resolved["data"]["targetId"].as_str().unwrap();
+        let args = json!({
+            "targetId":id, "includeRangeValue":true, "timeoutMs":3000, "evidenceLevel":"standard",
+        });
+        let observed = runtime.run_tool("target.read", &args);
+        assert_eq!(observed["ok"], true, "{observed:?}");
+        assert_eq!(observed["data"]["rangeValues"][0]["value"], 25.0, "{observed:?}");
+        fixture.state.range_read_error.store(true, Ordering::Release);
+        let failed = runtime.run_tool("target.read", &args);
+        assert_eq!(failed["ok"], true, "{failed:?}");
+        assert_eq!(failed["data"]["rangeValueReadAttempted"], true);
+        assert_eq!(failed["data"]["rangeValueObservation"], "observed");
+        let sample = &failed["data"]["rangeValues"][0];
+        assert_eq!(sample.get("value"), Some(&Value::Null), "{failed:?}");
+        // Other properties remain independently readable when only Value fails.
+        assert_eq!(sample["minimum"], 0.0);
+        assert_eq!(sample["maximum"], 100.0);
+        assert_eq!(sample["smallChange"], 1.0);
+        assert_eq!(sample["largeChange"], 10.0);
+        assert_eq!(sample["isReadOnly"], true);
+        fixture.state.range_read_error.store(false, Ordering::Release);
+        *fixture.state.range_value.lock().unwrap() = 0.0;
+        let zero = runtime.run_tool("target.read", &args);
+        assert_eq!(zero["ok"], true, "{zero:?}");
+        assert_eq!(zero["data"]["rangeValues"][0]["value"], 0.0, "{zero:?}");
+
+        fixture.state.range_read_only.store(false, Ordering::Release);
+        fixture.state.range_minimum_read_error.store(true, Ordering::Release);
+        let missing_minimum = runtime.run_tool("target.read", &args);
+        assert_eq!(missing_minimum["ok"], true, "{missing_minimum:?}");
+        let sample = &missing_minimum["data"]["rangeValues"][0];
+        assert_eq!(sample.get("minimum"), Some(&Value::Null), "{missing_minimum:?}");
+        assert_eq!(sample["value"], 0.0);
+        assert_eq!(sample["maximum"], 100.0);
+        assert_eq!(sample["isReadOnly"], false);
+        let write = json!({
+            "targetId":id, "action":"setRangeValue", "rangeValue":0.0,
+            "executionMode":"semantic", "timeoutMs":3000, "evidenceLevel":"standard",
+        });
+        let blocked = runtime.run_tool("action.interact", &write);
+        assert_eq!(blocked["error"]["code"], "provider_unavailable", "{blocked:?}");
+        assert_eq!(blocked["evidence"]["dispatched"], false, "{blocked:?}");
+        assert_eq!(blocked["evidence"]["rangeValueSetAcknowledged"], false);
+        assert_eq!(fixture.state.range_writes.load(Ordering::Acquire), 0);
+
+        fixture.state.range_minimum_read_error.store(false, Ordering::Release);
+        fixture.state.range_read_only_error.store(true, Ordering::Release);
+        let missing_read_only = runtime.run_tool("target.read", &args);
+        assert_eq!(missing_read_only["ok"], true, "{missing_read_only:?}");
+        let sample = &missing_read_only["data"]["rangeValues"][0];
+        assert_eq!(sample.get("isReadOnly"), Some(&Value::Null), "{missing_read_only:?}");
+        assert_eq!(sample["minimum"], 0.0);
+        assert_eq!(sample["value"], 0.0);
+        let blocked = runtime.run_tool("action.interact", &write);
+        assert_eq!(blocked["error"]["code"], "provider_unavailable", "{blocked:?}");
+        assert_eq!(blocked["evidence"]["dispatched"], false, "{blocked:?}");
+        assert_eq!(blocked["evidence"]["rangeValueSetAcknowledged"], false);
+        assert_eq!(fixture.state.range_writes.load(Ordering::Acquire), 0);
+
+        fixture.state.range_read_only_error.store(false, Ordering::Release);
+        fixture.state.range_accept_write.store(true, Ordering::Release);
+        fixture.state.range_fail_value_after_write.store(true, Ordering::Release);
+        let acknowledged = runtime.run_tool("action.interact", &write);
+        assert_eq!(acknowledged["ok"], true, "{acknowledged:?}");
+        for payload in [&acknowledged["data"], &acknowledged["evidence"]] {
+            assert_eq!(payload["dispatched"], true, "{acknowledged:?}");
+            assert_eq!(payload["rangeValueSetAcknowledged"], true);
+            assert_eq!(payload["rangeValueReadBefore"], "observed");
+            assert_eq!(payload["rangeValueReadAfter"], "read_failed");
+            assert_eq!(payload["expectedRangeValueObserved"], Value::Null);
+            assert_eq!(payload["rangeValueChangeObserved"], Value::Null);
+            assert_eq!(payload["rangeValueVerified"], false);
+            assert_eq!(payload["verified"], false);
+        }
+        // Only this opt-in provider call mutates the fixture; no system input is dispatched.
+        assert_eq!(fixture.state.range_writes.load(Ordering::Acquire), 1);
+        assert_eq!(*fixture.state.range_value.lock().unwrap(), 0.0);
+        assert_eq!(fixture.state.value_writes.load(Ordering::Acquire), 0);
+        assert_eq!(fixture.state.toggle_calls.load(Ordering::Acquire), 0);
+        assert_eq!(fixture.state.selection_actions.load(Ordering::Acquire), 0);
+        assert_eq!(fixture.state.expansion_actions.load(Ordering::Acquire), 0);
+    }));
+    complete_acceptance_after_cleanup(outcome, || {
+        fixture.finish();
+        assert!(fixture.worker.is_none());
+        assert_eq!(fixture.state.hwnd.load(Ordering::Acquire), 0);
+        assert!(!unsafe { IsWindow(Some(fixture.hwnd)) }.as_bool());
+        assert_eq!(SessionSnapshot::capture(), before, "session endpoints changed during range read acceptance");
+        assert_eq!(last_input_tick(), Some(input_before), "input tick changed during range read acceptance");
+    });
 }
 
 #[test]

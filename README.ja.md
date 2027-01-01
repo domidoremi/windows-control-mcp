@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.66.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.66.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -209,7 +209,7 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 
 解決済みでウィンドウに限定した UIA ターゲットに対し、`target.read` に `{"targetId":"<targetId>","includeRangeValue":true,"evidenceLevel":"standard"}` を渡すと RangeValuePattern の読み取りを独立して有効にします。値の設定やテキスト・OCR・入力へのフォールバックは行いません。利用可能な場合、`supportedPatterns` に `RangeValue` が含まれます。
 
-サンプルは `data.rangeValues[0]` のみに返り、`value`、`minimum`、`maximum`、`smallChange`、`largeChange`、`isReadOnly` を含みます。失敗・非対応・非有限のプロパティは `null`、ゼロ・負数・小数は保持します。`rangeValueObservation=observed` は少なくとも 1 項目を読み取ったことだけを示し、全項目の取得や逐次読み取りの原子性を保証しません。全項目を取得できない場合は `read_failed`、パターンがない場合は `unsupported_pattern` です。
+サンプルは `data.rangeValues[0]` のみに返り、`value`、`minimum`、`maximum`、`smallChange`、`largeChange`、`isReadOnly` を含みます。失敗・非対応・非有限のプロパティは `null`、ゼロ・負数・小数は保持します。`GetCurrentPropertyValueEx(..., true)` と厳密な数値/真偽値型を使用し、UIA の既定値への置換を受け入れません。書き込み前の確認と読戻しにも同じ規則を適用し、境界不明なら setter を呼び出さず、後値が不明ならゼロ設定を確認できません。`rangeValueObservation=observed` は少なくとも 1 項目を読み取ったことだけを示し、全項目の取得や逐次読み取りの原子性を保証しません。全項目を取得できない場合は `read_failed`、パターンがない場合は `unsupported_pattern` です。
 
 `includeRangeValue` の既定値は `false` です。`rangeValueReadAttempted` は最初の範囲プロパティ getter に入るまで false です。保護されたコントロールや保護状態が不明な場合は読み取りません。識別が失われた場合はサンプルを破棄し、試行フラグのみ保持します。evidence・既定の要約・ワークフローのレシートとリプレイに数値は含まれません。直接取得するには standard/debug を指定します。`includeValue` と `includeText` は独立したオプションのままです。
 
