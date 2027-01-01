@@ -7229,6 +7229,155 @@ mod tests {
     }
 
     #[test]
+    fn dom_form_workflow_binds_actions_and_replays_without_values_or_more_cdp() {
+        // Synthetic CDP replies exercise workflow routing, not browser compatibility.
+        for (tool, value) in [("action.setValue", ""),
+            ("action.setValue", "synthetic-private-updated🙂"),
+            ("action.select", "synthetic-private-choice🙂")] {
+            let root = std::env::current_dir().unwrap()
+                .join(format!("wcm-dom-form-workflow-{}", crate::result::trace_id()));
+            std::fs::create_dir(&root).unwrap();
+            let private_before = "synthetic-private-before🙂";
+            let hit = json!({"result":{"value":{"tagName":if tool == "action.select" { "SELECT" } else { "INPUT" }}}});
+            let action = if tool == "action.setValue" {
+                json!({"result":{"value":{"ok":true,"dispatched":true,
+                    "beforeObserved":true,"changed":true,"matched":true}}})
+            } else {
+                json!({"result":{"value":{"ok":true,"dispatched":true,
+                    "selectedBefore":false,"selectedAfter":true}}})
+            };
+            let read_sample = |text: &str| if tool == "action.setValue" {
+                dom_read_response(dom_read_sample("observed", true, json!(text)))
+            } else {
+                // A SELECT exposes form state, but direct value reading remains unsupported.
+                dom_read_response(dom_read_sample("unsupported_control", false, Value::Null))
+            };
+            let mock = MockCdp::start(vec![Some(hit),
+                Some(read_sample(private_before)), Some(action), Some(read_sample(value)),
+                None, // An unexpected replay query would be recorded rather than hidden by a closed server.
+            ]);
+            let mut env = direct_page_env(&mock);
+            env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), root.display().to_string());
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS".into(), "1".into());
+            let runtime = crate::runtime::Runtime::new(env);
+            let mut args = json!({"idempotencyKey":"bound-dom-form","steps":[
+                {"tool":"target.resolve","arguments":{"kind":"dom","query":{"selector":"#fixture"}}},
+                {"tool":"target.read","targetFromStep":0,"arguments":{"includeValue":true,"timeoutMs":2500}},
+                {"tool":tool,"targetFromStep":0,"arguments":{"value":value}},
+                {"tool":"target.read","targetFromStep":0,"arguments":{"includeValue":true,"timeoutMs":2500}}
+            ]});
+            let first = runtime.run_tool("workflow.run", &args);
+            args["replayOnly"] = json!(true);
+            let replay = runtime.run_tool("workflow.run", &args);
+            let requests = mock.finish();
+            let audit = std::fs::read_to_string(crate::audit::audit_log_path(runtime.env())).unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+
+            assert_eq!(first["ok"], true, "{tool}: {first:?}");
+            assert_eq!(first["data"]["stepsRun"], 4);
+            assert_eq!(first["evidence"]["auditRecorded"], true);
+            let receipts = &first["evidence"]["stepReceipts"];
+            assert_eq!(receipts["0"]["targetBindingSatisfied"], true);
+            for index in ["1","2","3"] {
+                assert_eq!(receipts[index]["targetFromStep"], 0);
+                assert!(receipts[index]["result"].get("data").is_none());
+            }
+            if tool == "action.setValue" {
+                assert_eq!(receipts["1"]["result"]["evidence"]["valueLength"], private_before.chars().count());
+                assert_eq!(receipts["3"]["result"]["evidence"]["valueLength"], value.chars().count());
+            } else {
+                for index in ["1","3"] {
+                    assert_eq!(receipts[index]["result"]["evidence"]["valueObservation"], "unsupported_control");
+                    assert_eq!(receipts[index]["result"]["evidence"]["valueReadAttempted"], false);
+                }
+            }
+            let action_receipt = &receipts["2"]["result"]["evidence"];
+            assert_eq!(action_receipt["dispatched"], true);
+            assert_eq!(action_receipt["dispatchPrimitiveAttempts"], 1);
+            assert_eq!(action_receipt["dispatchPrimitiveAcknowledgements"], 1);
+            assert_eq!(action_receipt["verified"], false);
+            if tool == "action.setValue" {
+                assert_eq!(action_receipt["valueVerified"], true);
+                assert_eq!(action_receipt["expectedValueObserved"], true);
+            } else {
+                assert_eq!(action_receipt["selectionVerified"], true);
+                assert_eq!(action_receipt["itemSelectedAfter"], true);
+            }
+            assert_eq!(replay["ok"], true, "{replay:?}");
+            assert_eq!(replay["evidence"]["replayed"], true);
+            assert_eq!(replay["evidence"]["stepsRun"], 0);
+            for result in [first, replay] {
+                for level in ["summary", "standard", "debug"] {
+                    let view = crate::result::apply_evidence_level(result.clone(), Some(level), None);
+                    let encoded = serde_json::to_string(&view).unwrap();
+                    assert!(!encoded.contains("synthetic-private-"));
+                }
+            }
+            assert!(!audit.contains("synthetic-private-"));
+            assert_eq!(audit.lines().count(), 1, "replay must not create another audit record");
+            assert_eq!(requests.len(), 4, "replay must not resolve, read or change the page");
+            assert!(requests.iter().all(|request| request["method"] == "Runtime.evaluate"));
+            let expression = requests[2]["params"]["expression"].as_str().unwrap();
+            assert!(expression.contains(&format!("const act = {}", json!(tool.strip_prefix("action.").unwrap()))));
+            assert!(expression.contains(&format!("const expected = {}", json!(value))));
+        }
+    }
+
+    #[test]
+    fn dom_form_workflow_retains_failed_unknown_dispatch_and_never_repeats_it() {
+        for tool in ["action.setValue", "action.select"] {
+            for response in [None, Some(json!({"result":{"value":{
+                "ok":false,"reason":"provider_action_failed","dispatched":true
+            }}}))] {
+                let root = std::env::current_dir().unwrap()
+                    .join(format!("wcm-dom-form-failure-{}", crate::result::trace_id()));
+                std::fs::create_dir(&root).unwrap();
+                let mock = MockCdp::start(vec![
+                    Some(json!({"result":{"value":{"tagName":"INPUT"}}})), response, None,
+                ]);
+                let mut env = direct_page_env(&mock);
+                env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), root.display().to_string());
+                env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+                env.insert("WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS".into(), "1".into());
+                let runtime = crate::runtime::Runtime::new(env);
+                let args = json!({"idempotencyKey":"uncertain-bound-dom-form","steps":[
+                    {"tool":"target.resolve","arguments":{"kind":"dom","query":{"selector":"#fixture"}}},
+                    {"tool":tool,"targetFromStep":0,"arguments":{"value":"synthetic-private-request"}},
+                    {"tool":"target.read","targetFromStep":0,"arguments":{"includeValue":true}}
+                ]});
+                let first = runtime.run_tool("workflow.run", &args);
+                let retry = runtime.run_tool("workflow.run", &args);
+                let requests = mock.finish();
+                let audit = std::fs::read_to_string(crate::audit::audit_log_path(runtime.env())).unwrap();
+                std::fs::remove_dir_all(&root).unwrap();
+
+                assert_eq!(first["ok"], false, "{first:?}");
+                assert_eq!(first["evidence"]["stepsRun"], 2);
+                assert_eq!(first["evidence"]["failedStep"], tool);
+                assert_eq!(first["evidence"]["idempotencyKeyConsumed"], true);
+                assert_eq!(first["error"]["recoverable"], false);
+                let action = &first["evidence"]["stepReceipts"]["1"]["result"]["evidence"];
+                assert_eq!(action.get("dispatched"), Some(&Value::Null));
+                assert_eq!(action["dispatchStage"], "partial_or_unconfirmed");
+                assert_eq!(action["partialDispatchPossible"], true);
+                assert_eq!(action["dispatchPrimitiveAttempts"], 1);
+                assert_eq!(action["dispatchPrimitiveAcknowledgements"], 0);
+                assert_eq!(retry["ok"], false);
+                assert_eq!(retry["evidence"]["stepsRun"], 0);
+                assert_eq!(retry["evidence"]["degradedReason"], "prior_workflow_side_effect");
+                assert_eq!(retry["evidence"]["priorFailure"]["sideEffectObserved"], true);
+                for result in [first, retry] {
+                    assert!(!serde_json::to_string(&result).unwrap().contains("synthetic-private-request"));
+                }
+                assert!(!audit.contains("synthetic-private-request"));
+                assert_eq!(audit.lines().count(), 1);
+                assert_eq!(requests.len(), 2, "failure must skip readback and retry must not send CDP");
+            }
+        }
+    }
+
+    #[test]
     fn dom_guard_blocks_automation_before_click_and_preserves_the_previous_target() {
         let inside = json!({"left":80, "top":20, "width":20, "height":20});
         let hit = |left| Some(json!({"result":{"value":{"tagName":"BUTTON",

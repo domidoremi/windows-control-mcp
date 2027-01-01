@@ -1196,8 +1196,8 @@ pub fn build_workflow_plan_checked(
             None => None,
             Some(value) => {
                 let path = format!("$.steps[{step_idx}].targetFromStep");
-                if !matches!(tool.as_str(), "target.read" | "target.preview" | "screenshot.capture" | "action.interact") {
-                    return Err(WorkflowPlanError::new(path, "Only target.read, target.preview, screenshot.capture and action.interact accept targetFromStep."));
+                if !matches!(tool.as_str(), "target.read" | "target.preview" | "screenshot.capture" | "action.interact" | "action.setValue" | "action.select") {
+                    return Err(WorkflowPlanError::new(path, "Only target.read, target.preview, screenshot.capture, action.interact, action.setValue and action.select accept targetFromStep."));
                 }
                 let Some(index) = integral_json_i64(value, 0..=(step_idx as i64 - 1)) else {
                     return Err(WorkflowPlanError::new(path, "targetFromStep must be the zero-based index of an earlier target.resolve step."));
@@ -1302,6 +1302,14 @@ pub fn build_workflow_plan_checked(
                         format!("$.steps[{index}].arguments.{field}"), "Omit explicit target and window IDs when using targetFromStep.",
                     ));
                 }
+            }
+            if matches!(step.tool.as_str(), "action.setValue" | "action.select")
+                && !matches!(resolve.arguments.get("kind").and_then(Value::as_str), Some("uia" | "dom"))
+            {
+                return Err(WorkflowPlanError::new(
+                    format!("$.steps[{index}].targetFromStep"),
+                    "Form actions require a DOM or UIA target.resolve source.",
+                ));
             }
             if step.tool == "action.interact" && step.arguments.get("action").and_then(Value::as_str) == Some("setToggleState") {
                 let scoped = resolve.window_from_step.is_some() || resolve.session_from_step.is_some()
@@ -1678,7 +1686,7 @@ mod tests {
         for index in [json!(-1),json!(0.5),json!("0"),json!(null),json!(2),json!(3)] {
             assert_eq!(from(index).unwrap_err().input_path, "$.steps[2].targetFromStep");
         }
-        for tool in ["target.read", "target.preview", "screenshot.capture", "action.interact"] {
+        for tool in ["target.read", "target.preview", "screenshot.capture", "action.interact", "action.setValue", "action.select"] {
             let consumer = json!({"tool":tool,"targetFromStep":0});
             assert!(plan(json!({"steps":[resolve,consumer]})).is_ok());
             for field in ["targetId", "windowHandleHash"] {
@@ -1707,6 +1715,57 @@ mod tests {
         let patched = plan(json!({"steps":[resolve,{"tool":"target.read","targetFromStep":0}],
             "recoveryPatches":[{"stepIndex":0,"arguments":{"kind":"point"}}]})).unwrap_err();
         assert_eq!(patched.input_path, "$.steps[1].targetFromStep");
+    }
+
+    #[test]
+    fn workflow_form_bindings_preserve_values_and_validate_patched_sources() {
+        let plan = |args: Value| build_workflow_plan_checked(args.as_object().unwrap());
+        for tool in ["action.setValue", "action.select"] {
+            let consumer = json!({"tool":tool,"targetFromStep":0,"arguments":{"value":""}});
+            let base = json!({"steps":[
+                {"tool":"target.resolve","arguments":{"kind":"uia"}}, consumer
+            ]});
+            let original = plan(base.clone()).unwrap();
+            assert_eq!(original.steps[1].arguments["value"], "");
+            for kind in ["uia", "dom"] {
+                let mut args = base.clone();
+                args["steps"][0]["arguments"] = json!({"kind":kind,"query":{"name":"Name"}});
+                let before = plan(args.clone()).unwrap().current_plan_id;
+                args["steps"][1]["arguments"]["value"] = json!("form-value");
+                assert_ne!(plan(args).unwrap().current_plan_id, before);
+            }
+            for source in ["point", "ocr", "image"] {
+                for patched in [false, true] {
+                    let mut args = base.clone();
+                    if patched {
+                        args["recoveryPatches"] = json!([{"stepIndex":0,"arguments":{"kind":source}}]);
+                    } else {
+                        args["steps"][0]["arguments"]["kind"] = json!(source);
+                    }
+                    assert_eq!(plan(args).unwrap_err().input_path, "$.steps[1].targetFromStep");
+                }
+            }
+            for field in ["targetId", "windowHandleHash"] {
+                let mut args = base.clone();
+                args["steps"][1]["arguments"][field] = json!("conflict");
+                assert_eq!(plan(args).unwrap_err().input_path, format!("$.steps[1].arguments.{field}"));
+            }
+            for index in [json!(-1),json!(0.5),json!("0"),json!(1),json!(2)] {
+                let mut args = base.clone();
+                args["steps"][1]["targetFromStep"] = index;
+                assert_eq!(plan(args).unwrap_err().input_path, "$.steps[1].targetFromStep");
+            }
+            for source in [
+                json!({"tool":"target.resolve","windowFromStep":0,"arguments":{"kind":"uia"}}),
+                json!({"tool":"target.resolve","sessionFromStep":1,"arguments":{"kind":"uia"}}),
+            ] {
+                assert!(plan(json!({"steps":[
+                    {"tool":"window.list","arguments":{"processId":42}},
+                    {"tool":"observe.start","windowFromStep":0},
+                    source, {"tool":tool,"targetFromStep":2,"arguments":{"value":"choice"}}
+                ]})).is_ok());
+            }
+        }
     }
 
     #[test]
