@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.80.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.81.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -192,6 +192,8 @@ Each call rescans the live UIA tree, so rows can repeat or be missed if the UI c
 For protected controls or unknown protection status, `labelsOmitted` explains why `name` and `automationId` are absent. Labels longer than 128 characters appear as `namePreview` or `automationIdPreview`; do not use these prefixes as exact selectors.
 
 ## Set window position and size
+
+Each live window row from `window.list` and `window.active` includes `monitor`. When `monitor.available=true`, `bounds` gives the nearest/intersecting display rectangle and `workArea` excludes the taskbar/reserved desktop area. Both use physical-screen pixels with potentially negative origins; `primary` identifies the primary display. Use these dimensions when choosing `window.setBounds` arguments. Monitor selection uses largest intersection, or nearest when off-screen; minimized windows use their pre-minimize rectangle. These are live snapshots, not a reserved placement or guarantee that a window fits. Failed monitor/DPI reads report `available=false`, null rectangles and a fixed `reason`; they do not fabricate primary-screen dimensions or invalidate an otherwise readable window row.
 
 `window.setBounds` is visible by default and accepts a currently visible, non-minimized, non-maximized top-level window. Obtain its hash from `window.list`, then call:
 

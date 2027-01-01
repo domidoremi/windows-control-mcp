@@ -1191,7 +1191,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "window.list",
             title: "List Windows",
-            description: "List visible top-level windows through the Rust Win32 provider. Filter by windowHandleHash, processName, processId, titleContains or titleExact, and className before applying offset and limit. If a possible match needs an unreadable process name, processNameFilterComplete=false and observationCompleted=false. An unreadable or possibly truncated title has titleReadComplete=false. When a possible match needs that title, titleFilterComplete=false and observationCompleted=false independently of the result limit.",
+            description: "List visible top-level windows through the Rust Win32 provider. Filter by windowHandleHash, processName, processId, titleContains or titleExact, and className before applying offset and limit. If a possible match needs an unreadable process name, processNameFilterComplete=false and observationCompleted=false. An unreadable or possibly truncated title has titleReadComplete=false. When a possible match needs that title, titleFilterComplete=false and observationCompleted=false independently of the result limit. Each row includes monitor bounds, workArea and primary in physical_screen pixels when monitor.available=true. Selection uses largest intersection or nearest when off-screen, and pre-minimize bounds for minimized windows. Failed monitor/DPI reads return null geometry with an independent reason, without primary-screen fallback. These are live snapshots, not reserved layouts.",
             capability: "window.read",
             provider: "windows-rust",
             risk: ToolRisk::Read,
@@ -1226,7 +1226,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "window.active",
             title: "Active Window",
-            description: "Return foreground window metadata and permission boundary evidence through the Rust Win32 provider.",
+            description: "Return foreground window metadata and permission boundary evidence through the Rust Win32 provider. The window row includes monitor bounds, workArea and primary in physical_screen pixels when monitor.available=true. Selection uses largest intersection or nearest when off-screen, and pre-minimize bounds for minimized windows. Failed monitor/DPI reads return null geometry with an independent reason, without primary-screen fallback. This is a live snapshot, not a reserved layout.",
             capability: "window.read",
             provider: "windows-rust",
             risk: ToolRisk::Read,

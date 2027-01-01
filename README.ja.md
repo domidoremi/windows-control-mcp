@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.80.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.81.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -192,6 +192,8 @@ UIA クライアントはコントロールへのアクセス前に `AutoSetFocu
 保護されたコントロールや保護状態が不明な場合は、`labelsOmitted` に `name` と `automationId` を省略した理由が入ります。128 文字を超えるラベルは `namePreview` または `automationIdPreview` として先頭部分だけを返すため、完全一致のセレクターには使えません。
 
 ## ウィンドウの位置とサイズを設定する
+
+`window.list` と `window.active` の各ライブ行は `monitor` を含みます。`monitor.available=true` の場合、`bounds` は最大交差領域または最も近いディスプレイの矩形、`workArea` はタスクバー等の予約領域を除く作業領域、`primary` はプライマリ表示を返します。座標は負の原点も許容する物理画面ピクセルです。`window.setBounds` の引数選択に利用できます。画面外では最寄りを、最小化中は最小化前の矩形で選択します。値はライブ標本であり、配置の予約やサイズ適合を保証しません。モニターまたは DPI 読み取り失敗では `available=false`、null の矩形と固定 `reason` を返し、主画面の寸法を推測しません。他の読み取り可能なウィンドウ情報は保持します。
 
 `window.setBounds` は既定で公開され、現在表示中で最小化・最大化されていないトップレベルウィンドウを対象にします。`window.list` からハッシュを取得して呼び出します。
 
