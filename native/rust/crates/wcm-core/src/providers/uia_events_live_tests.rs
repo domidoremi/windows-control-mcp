@@ -13,6 +13,7 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     IRawElementProviderSimple, IRawElementProviderSimple_Impl, IToggleProvider, IToggleProvider_Impl,
     IValueProvider, IValueProvider_Impl, ISelectionItemProvider, ISelectionItemProvider_Impl,
+    IRangeValueProvider, IRangeValueProvider_Impl,
     IExpandCollapseProvider, IExpandCollapseProvider_Impl, ExpandCollapseState,
     ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
     ExpandCollapseState_PartiallyExpanded, ExpandCollapseState_LeafNode,
@@ -24,6 +25,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_NativeWindowHandlePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_TogglePatternId,
     UIA_SelectionItemPatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
     UIA_ExpandCollapsePatternId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
+    UIA_RangeValuePatternId, UIA_RangeValueValuePropertyId,
     UiaDisconnectProvider, UiaHostProviderFromHwnd, UiaRaiseAutomationPropertyChangedEvent,
     UiaRaiseStructureChangedEvent, UiaReturnRawElementProvider, UiaRootObjectId,
 };
@@ -71,9 +73,14 @@ struct ProviderState {
     expansion_actions: AtomicUsize,
     expansion_read_error: AtomicBool,
     expansion_read_gate: Mutex<Option<StateReadGate>>,
+    range_value: Mutex<f64>,
+    range_reads: AtomicUsize,
+    range_writes: AtomicUsize,
+    range_supported: AtomicBool,
+    range_read_error: AtomicBool,
 }
 
-#[implement(IRawElementProviderSimple, IValueProvider, IToggleProvider, ISelectionItemProvider, IExpandCollapseProvider)]
+#[implement(IRawElementProviderSimple, IValueProvider, IToggleProvider, ISelectionItemProvider, IExpandCollapseProvider, IRangeValueProvider)]
 struct FixtureProvider {
     state: Arc<ProviderState>,
 }
@@ -95,6 +102,9 @@ impl IRawElementProviderSimple_Impl for FixtureProvider_Impl {
         }
         if pattern == UIA_ExpandCollapsePatternId {
             return self.to_interface::<IExpandCollapseProvider>().cast();
+        }
+        if pattern == UIA_RangeValuePatternId && self.state.range_supported.load(Ordering::Acquire) {
+            return self.to_interface::<IRangeValueProvider>().cast();
         }
         Err(Error::from_hresult(E_NOTIMPL))
     }
@@ -126,6 +136,8 @@ impl IRawElementProviderSimple_Impl for FixtureProvider_Impl {
             Ok(VARIANT::from(false))
         } else if property == UIA_ExpandCollapseExpandCollapseStatePropertyId {
             self.ExpandCollapseState().map(|state| VARIANT::from(state.0))
+        } else if property == UIA_RangeValueValuePropertyId {
+            IRangeValueProvider_Impl::Value(self).map(VARIANT::from)
         } else {
             Ok(VARIANT::default())
         }
@@ -164,6 +176,31 @@ impl IValueProvider_Impl for FixtureProvider_Impl {
     fn IsReadOnly(&self) -> windows::core::Result<BOOL> {
         Ok(false.into())
     }
+}
+
+impl IRangeValueProvider_Impl for FixtureProvider_Impl {
+    fn SetValue(&self, _val: f64) -> windows::core::Result<()> {
+        self.state.range_writes.fetch_add(1, Ordering::Release);
+        Err(Error::from_hresult(E_NOTIMPL))
+    }
+
+    fn Value(&self) -> windows::core::Result<f64> {
+        let value = *self.state.range_value.lock().map_err(|_| Error::from_hresult(E_NOTIMPL))?;
+        let failed = self.state.range_read_error.load(Ordering::Acquire);
+        // Publish after copying the sample, so mutations cannot turn the initial nonmatch into a match.
+        self.state.range_reads.fetch_add(1, Ordering::Release);
+        if failed {
+            Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL))
+        } else {
+            Ok(value)
+        }
+    }
+
+    fn IsReadOnly(&self) -> windows::core::Result<BOOL> { Ok(true.into()) }
+    fn Maximum(&self) -> windows::core::Result<f64> { Ok(100.0) }
+    fn Minimum(&self) -> windows::core::Result<f64> { Ok(0.0) }
+    fn LargeChange(&self) -> windows::core::Result<f64> { Ok(10.0) }
+    fn SmallChange(&self) -> windows::core::Result<f64> { Ok(1.0) }
 }
 
 impl IToggleProvider_Impl for FixtureProvider_Impl {
@@ -520,6 +557,11 @@ impl Fixture {
             expansion_actions: AtomicUsize::new(0),
             expansion_read_error: AtomicBool::new(false),
             expansion_read_gate: Mutex::new(None),
+            range_value: Mutex::new(25.0),
+            range_reads: AtomicUsize::new(0),
+            range_writes: AtomicUsize::new(0),
+            range_supported: AtomicBool::new(true),
+            range_read_error: AtomicBool::new(false),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let (commands, receive_commands) = mpsc::channel();
@@ -1290,6 +1332,146 @@ fn native_toggle_wait_reads_expected_state_without_dispatch_and_rejects_late_mat
         assert_eq!(fixture.state.value_writes.load(Ordering::Acquire), 0);
     });
     eprintln!("Native toggle wait acceptance: {acceptance}; handlers and fixture closed; no dispatch or sampled session change observed.");
+}
+
+#[test]
+fn native_range_value_wait_reads_inclusive_bounds_and_rechecks_without_dispatch() {
+    let (before, input_before) = quiet_session_before_fixture();
+    let mut fixture = Fixture::start();
+    let hash = hash_handle_from_hwnd(fixture.hwnd);
+    let runtime = Runtime::new(RuntimeEnv::new());
+    let mut cleanup_sessions = Vec::new();
+    let check_read_only = |payload: &Value| {
+        for key in ["verified", "dispatched", "minimizedWakeAttempted", "captureAttempted",
+            "captureProduced", "captureFrameReadbackCompleted", "captureOutputDelivered",
+            "printWindowFallbackAttempted", "captureReliable"] {
+            assert_eq!(payload[key], false, "{key}: {payload}");
+        }
+        assert_eq!(payload["captureRoute"], "none");
+        assert_eq!(payload["visualChangeObserved"], Value::Null);
+        assert_eq!(payload["foregroundPreserved"], true);
+        assert_eq!(payload["cursorPreserved"], true);
+    };
+    let check_sample = |payload: &Value, value: f64, matched: bool| {
+        assert_eq!(payload["rangeValue"], json!(value), "{payload}");
+        assert_eq!(payload["conditionVerified"], matched);
+        assert_eq!(payload["matched"], matched);
+        assert_eq!(payload["uiaStateIdentityMatched"], true);
+        assert_eq!(payload["rangeValueObservation"]["method"],
+            "IUIAutomationElement.GetCurrentPropertyValueEx(RangeValue.Value, true)");
+        assert_eq!(payload["rangeValueObservation"]["readAttempted"], true);
+        assert_eq!(payload["rangeValueObservation"]["readCompleted"], true);
+        assert_eq!(payload["rangeValueObservation"]["rawState"], json!(value));
+        assert_eq!(payload["rangeValueObservation"]["hresult"], Value::Null);
+        check_read_only(payload);
+    };
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for bounds in [json!({"minimumRangeValue":25.0}), json!({"maximumRangeValue":25.0}),
+                       json!({"minimumRangeValue":25.0, "maximumRangeValue":25.0})] {
+            let mut args = json!({
+                "condition":"uia_range_value", "windowHandleHash":hash,
+                "query":{"nameExact":"uia-event-initial"}, "timeoutMs":3000, "intervalMs":50,
+            });
+            args.as_object_mut().unwrap().extend(bounds.as_object().unwrap().clone());
+            let reads = fixture.state.range_reads.load(Ordering::Acquire);
+            let matched = runtime.run_tool("observe.waitFor", &args);
+            assert_eq!(matched["ok"], true, "{matched:?}");
+            assert!(fixture.state.range_reads.load(Ordering::Acquire) > reads);
+            for payload in [&matched["data"], &matched["evidence"]] {
+                check_sample(payload, 25.0, true);
+                assert_eq!(payload["waitRoute"], "interval-polling");
+                for (key, value) in bounds.as_object().unwrap() { assert_eq!(&payload[key], value); }
+            }
+        }
+        let mismatch = runtime.run_tool("observe.waitFor", &json!({
+            "condition":"uia_range_value", "minimumRangeValue":25.5, "windowHandleHash":hash,
+            "query":{"nameExact":"uia-event-initial"}, "timeoutMs":250, "intervalMs":50,
+        }));
+        assert_eq!(mismatch["error"]["code"], "timeout", "{mismatch:?}");
+        check_sample(&mismatch["evidence"], 25.0, false);
+        assert_eq!(mismatch["evidence"]["lastObservation"]["observationCompleted"], true);
+
+        let start = runtime.run_tool("observe.start", &json!({
+            "includeUiaEvents":true, "includeWindowSummary":false, "windowHandleHash":hash, "ttlMs":20000,
+        }));
+        if let Some(id) = start["data"]["sessionId"].as_str() { cleanup_sessions.push(id.to_owned()); }
+        assert_eq!(start["ok"], true, "{start:?}");
+        let session_id = start["data"]["sessionId"].as_str().unwrap().to_owned();
+        let state = Arc::clone(&fixture.state);
+        let reads = state.range_reads.load(Ordering::Acquire);
+        let mutation = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while state.range_reads.load(Ordering::Acquire) == reads {
+                if Instant::now() >= deadline { return false; }
+                thread::sleep(Duration::from_millis(2));
+            }
+            *state.range_value.lock().unwrap() = 90.0;
+            true
+        });
+        // No property event is raised: the native session must independently re-read the value.
+        let args = json!({
+            "condition":"uia_range_value", "minimumRangeValue":90.0, "maximumRangeValue":100.0,
+            "sessionId":session_id, "query":{"nameExact":"uia-event-initial"},
+            "timeoutMs":3000, "intervalMs":50, "eventFallbackMs":150,
+        });
+        let periodic = runtime.run_tool("observe.waitFor", &args);
+        let mutated = mutation.join().unwrap();
+        assert!(mutated, "UIA waiter did not perform the initial RangeValue read");
+        assert_eq!(periodic["ok"], true, "{periodic:?}");
+        assert!(periodic["data"]["attempts"].as_u64().unwrap() >= 2);
+        assert!(periodic["data"]["periodicRechecks"].as_u64().unwrap() >= 1, "{periodic:?}");
+        for payload in [&periodic["data"], &periodic["evidence"]] {
+            check_sample(payload, 90.0, true);
+            assert_eq!(payload["waitRoute"], "uia-native-events-with-periodic-recheck");
+            assert_eq!(payload["nativeEventsConsumed"], false);
+        }
+
+        fixture.state.range_read_error.store(true, Ordering::Release);
+        let failed = runtime.run_tool("observe.waitFor", &args);
+        assert_eq!(failed["error"]["code"], "provider_unavailable", "{failed:?}");
+        let evidence = &failed["evidence"];
+        assert_eq!(evidence["attempts"], 1);
+        assert_eq!(evidence["conditionVerified"], false);
+        assert_eq!(evidence["rangeValue"], Value::Null);
+        assert_eq!(evidence["rangeValueObservation"]["readAttempted"], true);
+        assert_eq!(evidence["rangeValueObservation"]["readCompleted"], false);
+        // UIA may replace the provider HRESULT with its reserved unsupported value.
+        assert!(evidence["rangeValueObservation"]["error"].as_str().is_some_and(|error| !error.is_empty()));
+        check_read_only(evidence);
+
+        fixture.state.range_read_error.store(false, Ordering::Release);
+        fixture.state.range_supported.store(false, Ordering::Release);
+        let unsupported = runtime.run_tool("observe.waitFor", &args);
+        assert_eq!(unsupported["error"]["code"], "provider_unavailable", "{unsupported:?}");
+        assert_eq!(unsupported["evidence"]["attempts"], 1);
+        assert_eq!(unsupported["evidence"]["conditionVerified"], false);
+        assert_eq!(unsupported["evidence"]["rangeValue"], Value::Null);
+        assert_eq!(unsupported["evidence"]["rangeValueObservation"]["readAttempted"], false);
+        check_read_only(&unsupported["evidence"]);
+        json!({"inclusiveBounds":3, "nonmatchTimedOut":true,
+            "periodicRechecks":periodic["data"]["periodicRechecks"],
+            "readFailureStopped":true, "unsupportedStopped":true})
+    }));
+    let acceptance = complete_acceptance_after_cleanup(outcome, || {
+        let stops: Vec<_> = cleanup_sessions.iter().map(|id| runtime.run_tool("observe.stop", &json!({"sessionId":id}))).collect();
+        let registry = super::registry_status();
+        let finished = fixture.try_finish();
+        let window_exists = unsafe { IsWindow(Some(fixture.hwnd)) }.as_bool();
+        assert!(stops.iter().all(|stop| stop["ok"] == true), "{stops:?}");
+        assert!(stops.iter().all(|stop| stop["data"]["nativeHandlerRemovalAcknowledged"] == true), "{stops:?}");
+        if registry["workerState"] != "not_started" { assert_eq!(registry["retainedRegistrationTargets"], 0); }
+        assert!(finished.is_ok(), "{finished:?}");
+        assert!(fixture.worker.is_none());
+        assert_eq!(fixture.state.hwnd.load(Ordering::Acquire), 0);
+        assert!(!window_exists);
+        for counter in [&fixture.state.range_writes, &fixture.state.expansion_actions,
+            &fixture.state.toggle_calls, &fixture.state.value_writes, &fixture.state.selection_actions] {
+            assert_eq!(counter.load(Ordering::Acquire), 0);
+        }
+        assert_eq!(SessionSnapshot::capture(), before);
+        assert_eq!(last_input_tick(), Some(input_before));
+    });
+    eprintln!("Native range wait acceptance: {acceptance}; handlers and fixture closed; no action, capture, wake or sampled session change.");
 }
 
 #[test]

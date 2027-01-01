@@ -70,7 +70,7 @@ mod imp {
         SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
         SafeArrayUnaccessData,
     };
-    use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_I4};
+    use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_I4, VT_R8};
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, ExpandCollapseState, ExpandCollapseState_LeafNode,
         ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
@@ -93,7 +93,7 @@ mod imp {
         UIA_ScrollPatternId, UIA_ScrollItemPatternId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
         UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
         UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
-        UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_RangeValuePatternId, UIA_WindowControlTypeId,
+        UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_RangeValuePatternId, UIA_RangeValueValuePropertyId, UIA_WindowControlTypeId,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     use windows::core::{BSTR, Interface};
@@ -1543,7 +1543,7 @@ mod imp {
                 Self::Enabled => Some((UIA_IsEnabledPropertyId, "IsEnabled")),
                 Self::Offscreen => Some((UIA_IsOffscreenPropertyId, "IsOffscreen")),
                 Self::Selected => Some((UIA_SelectionItemIsSelectedPropertyId, "SelectionItem.IsSelected")),
-                Self::Toggle | Self::Expansion => None,
+                Self::Toggle | Self::Expansion | Self::RangeValue => None,
             }
         }
     }
@@ -1555,6 +1555,7 @@ mod imp {
         read_completed: bool,
         raw_state: Option<i32>,
         flag: Option<bool>,
+        range_value: Option<f64>,
         hresult: Option<i32>,
         error: Option<String>,
     }
@@ -1609,6 +1610,35 @@ mod imp {
                 self.error = Some(message.clone());
                 return Err(uia_error("provider_unavailable", message, self.property.action()));
             }
+            Ok(())
+        }
+
+        fn require_range_unprotected(&mut self, result: windows::core::Result<VARIANT>) -> Result<(), ProviderError> {
+            let protection = result.map_err(|error| self.failed(
+                "GetCurrentPropertyValueEx(IsPassword, true)", error,
+            ))?;
+            require_unprotected(Some(protection)).map_err(|reason| {
+                let message = format!("The UIA control must be confirmed unprotected before reading its range value: {reason}.");
+                self.error = Some(message.clone());
+                uia_error(if reason == "protected_control" { "unsupported_target" } else { "provider_unavailable" },
+                    message, self.property.action())
+            })
+        }
+
+        fn complete_range_value(&mut self, result: windows::core::Result<VARIANT>) -> Result<(), ProviderError> {
+            self.read_attempted = true;
+            let value = result.map_err(|error| self.failed(
+                "GetCurrentPropertyValueEx(RangeValue.Value, true)", error,
+            ))?;
+            let value = (value.vt() == VT_R8).then(|| f64::try_from(&value).ok()).flatten()
+                .filter(|value| value.is_finite());
+            let Some(value) = value else {
+                let message = "UIA RangeValue.Value is unsupported or did not return a finite VT_R8.";
+                self.error = Some(message.into());
+                return Err(uia_error("provider_unavailable", message, self.property.action()));
+            };
+            self.range_value = Some(value);
+            self.read_completed = true;
             Ok(())
         }
     }
@@ -1698,6 +1728,17 @@ mod imp {
                         resolved.element.GetCurrentPropertyValueEx(UIA_ExpandCollapseExpandCollapseStatePropertyId, true)
                     });
                 }
+                if matches!(observation.property, StateProperty::RangeValue) {
+                    observation.require_range_unprotected(unsafe {
+                        resolved.element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true)
+                    })?;
+                    let _pattern = unsafe {
+                        resolved.element.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+                    }.map_err(|error| observation.failed("GetCurrentPatternAs(IUIAutomationRangeValuePattern)", error))?;
+                    return observation.complete_range_value(unsafe {
+                        resolved.element.GetCurrentPropertyValueEx(UIA_RangeValueValuePropertyId, true)
+                    });
+                }
                 let pattern = unsafe {
                     resolved
                         .element
@@ -1779,6 +1820,11 @@ mod imp {
                 json!(observation.raw_state.and_then(|raw| expansion_name(ExpandCollapseState(raw)))),
                 json!(observation.raw_state),
             ),
+            StateProperty::RangeValue => {
+                // Numeric samples are content: discard even diagnostic readback after identity loss.
+                let value = if identity_failed { Value::Null } else { json!(observation.range_value) };
+                (value.clone(), value)
+            }
             StateProperty::Enabled | StateProperty::Offscreen | StateProperty::Selected => {
                 // Replace the best-effort target summary with this sample, including null on failure.
                 let flag = json!(observation.flag);
@@ -4028,6 +4074,125 @@ mod imp {
         }
 
         #[test]
+        fn range_value_reader_preserves_finite_values_without_input_or_capture() {
+            assert_eq!(StateProperty::RangeValue.control_flag(), None);
+            for value in [0.0, -25.5, 100.0, f64::MIN, f64::MAX] {
+                let mut observation = StateObservation { property: StateProperty::RangeValue, ..Default::default() };
+                observation.require_range_unprotected(Ok(VARIANT::from(false))).unwrap();
+                observation.complete_range_value(Ok(VARIANT::from(value))).unwrap();
+                let payload = finish_state_read(Ok(state_payload(true)), &observation, 11).unwrap();
+                assert_eq!(payload["rangeValue"], json!(value));
+                assert_eq!(payload["action"], "read_range_value");
+                assert_eq!(payload["observationStatus"], "state_read");
+                assert_eq!(payload["observationCompleted"], true);
+                assert_eq!(payload["rangeValueObservation"], json!({
+                    "method": "IUIAutomationElement.GetCurrentPropertyValueEx(RangeValue.Value, true)",
+                    "readAttempted": true, "readCompleted": true, "rawState": value,
+                    "hresult": null, "error": null, "elapsedMs": 11,
+                }));
+                assert_state_read_only(&payload);
+            }
+        }
+
+        #[test]
+        fn range_value_reader_rejects_defaults_non_numeric_variants_and_non_finite_values() {
+            for value in [VARIANT::default(), VARIANT::from(false), VARIANT::from(0_i32),
+                          VARIANT::from("0"), VARIANT::from(f64::NAN),
+                          VARIANT::from(f64::INFINITY), VARIANT::from(f64::NEG_INFINITY)] {
+                let mut observation = StateObservation { property: StateProperty::RangeValue, ..Default::default() };
+                let mut error = observation.complete_range_value(Ok(value)).unwrap_err();
+                error.payload.extend(state_payload(true));
+                let error = finish_state_read(Err(error), &observation, 11).unwrap_err();
+                assert_eq!(error.code, "provider_unavailable");
+                assert_eq!(error.payload["rangeValue"], Value::Null);
+                assert_eq!(error.payload["rangeValueObservation"]["readAttempted"], true);
+                assert_eq!(error.payload["rangeValueObservation"]["readCompleted"], false);
+                assert_eq!(error.payload["rangeValueObservation"]["rawState"], Value::Null);
+                assert_eq!(error.payload["observationCompleted"], false);
+                assert_eq!(error.payload["observationStatus"], "unavailable");
+                assert_state_read_only(&error.payload);
+            }
+        }
+
+        #[test]
+        fn range_value_reader_requires_confirmed_unprotected_state_before_value_read() {
+            for (value, code) in [(VARIANT::from(true), "unsupported_target"),
+                            (VARIANT::default(), "provider_unavailable"),
+                                  (VARIANT::from(0_i32), "provider_unavailable")] {
+                let mut observation = StateObservation { property: StateProperty::RangeValue, ..Default::default() };
+                let mut error = observation.require_range_unprotected(Ok(value))
+                    .and_then(|_| -> Result<(), ProviderError> {
+                        panic!("protected or unknown range getter must not run")
+                    }).unwrap_err();
+                error.payload.extend(state_payload(true));
+                let error = finish_state_read(Err(error), &observation, 11).unwrap_err();
+                assert_eq!(error.code, code);
+                assert_eq!(error.payload["rangeValue"], Value::Null);
+                assert_eq!(error.payload["rangeValueObservation"]["readAttempted"], false);
+                assert_eq!(error.payload["rangeValueObservation"]["readCompleted"], false);
+                assert_eq!(error.payload["rangeValueObservation"]["rawState"], Value::Null);
+                assert_state_read_only(&error.payload);
+            }
+        }
+
+        #[test]
+        fn range_value_reader_retains_protection_pattern_and_value_hresult_failures() {
+            let hresult = windows::core::HRESULT(-2_147_467_259);
+            for stage in ["protection", "pattern", "value"] {
+                let mut observation = StateObservation { property: StateProperty::RangeValue, ..Default::default() };
+                let failure = windows::core::Error::from_hresult(hresult);
+                let mut error = match stage {
+                    "protection" => observation.require_range_unprotected(Err(failure)).unwrap_err(),
+                    "pattern" => observation.failed("GetCurrentPatternAs(IUIAutomationRangeValuePattern)", failure),
+                    _ => observation.complete_range_value(Err(failure)).unwrap_err(),
+                };
+                error.payload.extend(state_payload(true));
+                let error = finish_state_read(Err(error), &observation, 11).unwrap_err();
+                assert_eq!(error.payload["rangeValue"], Value::Null);
+                assert_eq!(error.payload["rangeValueObservation"]["hresult"], hresult.0);
+                assert_eq!(error.payload["rangeValueObservation"]["readAttempted"], stage == "value");
+                assert_eq!(error.payload["rangeValueObservation"]["readCompleted"], false);
+                assert_eq!(error.payload["rangeValueObservation"]["rawState"], Value::Null);
+                assert_state_read_only(&error.payload);
+            }
+        }
+
+        #[test]
+        fn range_value_reader_identity_loss_discards_numeric_samples_and_target() {
+            let mut observation = StateObservation { property: StateProperty::RangeValue, ..Default::default() };
+            observation.complete_range_value(Ok(VARIANT::from(42.5_f64))).unwrap();
+            let error = finish_state_read(Ok(state_payload(false)), &observation, 11).unwrap_err();
+            assert_eq!(error.code, "stale_target");
+            assert_eq!(error.payload["rangeValue"], Value::Null);
+            assert_eq!(error.payload["rangeValueObservation"]["rawState"], Value::Null);
+            assert_eq!(error.payload["rangeValueObservation"]["readAttempted"], true);
+            assert_eq!(error.payload["rangeValueObservation"]["readCompleted"], true);
+            assert_eq!(error.payload["observationCompleted"], false);
+            assert_eq!(error.payload["targetResolved"], false);
+            assert!(!error.payload.contains_key("target"));
+            assert_state_read_only(&error.payload);
+        }
+
+        #[test]
+        fn range_value_reader_preserves_only_completed_negative_searches() {
+            for complete in [false, true] {
+                let observation = StateObservation { property: StateProperty::RangeValue, ..Default::default() };
+                let mut error = uia_error("target_not_found", "No matching element.", "find");
+                error.payload.extend(state_payload(true));
+                error.payload.remove("target");
+                error.payload.insert("targetResolved".into(), json!(false));
+                error.payload.insert("observationCompleted".into(), json!(complete));
+                error.payload.insert("observationStatus".into(), json!(if complete { "not_found" } else { "incomplete" }));
+                let error = finish_state_read(Err(error), &observation, 11).unwrap_err();
+                assert_eq!(error.payload["rangeValue"], Value::Null);
+                assert_eq!(error.payload["observationCompleted"], complete);
+                assert_eq!(error.payload["observationStatus"], if complete { "not_found" } else { "unavailable" });
+                assert_eq!(error.payload["rangeValueObservation"]["readAttempted"], false);
+                assert_state_read_only(&error.payload);
+            }
+        }
+
+        #[test]
         fn enabled_reader_requires_a_real_boolean_and_never_uses_the_target_default() {
             assert_flag_reader(StateProperty::Enabled, "isEnabled", "enabledObservation", "read_enabled");
         }
@@ -5541,6 +5706,7 @@ pub(crate) enum StateProperty {
     #[default]
     Toggle,
     Expansion,
+    RangeValue,
     Enabled,
     Offscreen,
     Selected,
@@ -5551,6 +5717,7 @@ impl StateProperty {
         match self {
             Self::Toggle => "read_toggle_state",
             Self::Expansion => "read_expansion_state",
+            Self::RangeValue => "read_range_value",
             Self::Enabled => "read_enabled",
             Self::Offscreen => "read_offscreen",
             Self::Selected => "read_selected",
@@ -5561,6 +5728,7 @@ impl StateProperty {
         match self {
             Self::Toggle => "IUIAutomationTogglePattern.CurrentToggleState",
             Self::Expansion => "IUIAutomationElement.GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true)",
+            Self::RangeValue => "IUIAutomationElement.GetCurrentPropertyValueEx(RangeValue.Value, true)",
             Self::Enabled => "IUIAutomationElement.GetCurrentPropertyValueEx(IsEnabled, true)",
             Self::Offscreen => "IUIAutomationElement.GetCurrentPropertyValueEx(IsOffscreen, true)",
             Self::Selected => "IUIAutomationElement.GetCurrentPropertyValueEx(SelectionItem.IsSelected, true)",
@@ -5571,6 +5739,7 @@ impl StateProperty {
         match self {
             Self::Toggle => "toggleState",
             Self::Expansion => "expansionState",
+            Self::RangeValue => "rangeValue",
             Self::Enabled => "isEnabled",
             Self::Offscreen => "isOffscreen",
             Self::Selected => "isSelected",
@@ -5581,6 +5750,7 @@ impl StateProperty {
         match self {
             Self::Toggle => "toggleStateObservation",
             Self::Expansion => "expansionStateObservation",
+            Self::RangeValue => "rangeValueObservation",
             Self::Enabled => "enabledObservation",
             Self::Offscreen => "offscreenObservation",
             Self::Selected => "selectedObservation",
