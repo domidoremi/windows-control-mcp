@@ -681,6 +681,56 @@ mod tests {
     }
 
     #[test]
+    fn set_range_value_stdio_schema_and_workflow_preflight_validate_before_dispatch() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        let list = server.handle(json!(0), "tools/list", &json!({}));
+        let tool = list["result"]["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["name"] == "action.interact").unwrap();
+        assert!(tool["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap().contains(&json!("setRangeValue")));
+        assert_eq!(tool["inputSchema"]["properties"]["rangeValue"]["type"], "number");
+        for (args, code) in [
+            (json!({"action":"setRangeValue","targetId":"missing"}), "validation_failed"),
+            (json!({"action":"setRangeValue","rangeValue":25}), "validation_failed"),
+            (json!({"action":"setRangeValue","targetId":"missing","rangeValue":"25"}), "validation_failed"),
+            (json!({"action":"setRangeValue","targetId":"missing","rangeValue":null}), "validation_failed"),
+            (json!({"action":"click","targetId":"missing","rangeValue":25}), "validation_failed"),
+            (json!({"action":"setRangeValue","targetId":"missing","rangeValue":25,"executionMode":"background"}), "validation_failed"),
+            (json!({"action":"setRangeValue","targetId":"missing","rangeValue":0}), "target_not_found"),
+        ] {
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"action.interact","arguments":args}});
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["error"]["code"], code, "{result}");
+            assert_eq!(result["evidence"]["dispatched"], false);
+            assert_eq!(result["evidence"]["fallbackAttempted"], false);
+        }
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        for (arguments, valid) in [
+            (json!({"action":"setRangeValue","rangeValue":-23.75}), true),
+            (json!({"action":"setRangeValue"}), false),
+            (json!({"action":"setRangeValue","rangeValue":"25"}), false),
+            (json!({"action":"setRangeValue","rangeValue":25,"executionMode":"intrusive"}), false),
+        ] {
+            let response = server.handle(json!(2), "tools/call", &json!({"name":"workflow.run",
+                "arguments":{"dryRun":true,"steps":[
+                    {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture"}},
+                    {"tool":"action.interact","targetFromStep":0,"arguments":arguments}
+                ]}}));
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["ok"], valid, "{result}");
+            assert_eq!(result["evidence"]["stepsRun"], 0);
+            assert_eq!(result["evidence"]["dispatched"], false);
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
     fn target_read_stdio_validates_before_live_reads_and_previews_in_workflows() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);

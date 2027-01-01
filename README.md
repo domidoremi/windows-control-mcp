@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.59.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.60.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -192,6 +192,16 @@ For a resolved window-scoped UIA target, pass `{"targetId":"<targetId>","include
 The sample is returned only in `data.rangeValues[0]`, with `value`, `minimum`, `maximum`, `smallChange`, `largeChange` and `isReadOnly`. Failed, unsupported or non-finite properties are `null`; zero, negative and fractional values are preserved. `rangeValueObservation=observed` means at least one property was read, not that every property is known or that the sequential reads form an atomic snapshot. All unavailable properties produce `read_failed`. An absent pattern produces `unsupported_pattern`.
 
 `includeRangeValue` defaults to `false`; `rangeValueReadAttempted` stays false until the first range property getter. Protected or protection-unknown controls are not sampled. Identity loss discards all samples while retaining the attempt flag. Evidence, default summaries, workflow receipts and replay omit the numeric sample; use standard/debug to receive it directly. `includeValue` and `includeText` remain separate options.
+
+### Set a slider value
+
+For a resolved window-scoped UIA target, call `action.interact` with `{"action":"setRangeValue","targetId":"<targetId>","rangeValue":25.5,"executionMode":"semantic"}`. `rangeValue` must be a finite JSON number. Only auto/semantic are accepted. No string parsing, clamping, rounding, step quantization or fallback to dragging, keys, messages or ValuePattern occurs. Other actions reject this field.
+
+A confirmed unprotected, writable control, finite ordered bounds and an inclusive in-range request are required before one RangeValuePattern.SetValue call. Window and element identity are checked before and after dispatch. These checks are not atomic and synchronous COM calls have no hard deadline. Read-only, unknown, out-of-range or identity-failed states stop without automatic retry.
+
+`rangeValueSetAcknowledged` reports setter acknowledgement; `expectedRangeValueObserved` compares the finite after-value exactly with the request and `rangeValueChangeObserved` compares before/after values. `rangeValueVerified` requires acknowledgement, matching identity and exact after-value equality. Overall `verified=false` does not prove application-level completion. Provider quantization is reported as a mismatch. Unavailable readback leaves comparisons null; identity loss revokes comparisons while retaining dispatch progress. Action receipts omit requested values, samples and bounds. Use explicit `target.read(includeRangeValue=true)` for actual numbers.
+
+Setting the same value again can still have side effects. Use workflow.run below for idempotent recovery; replay does not repeat the setter.
 
 ### Resolve, act and read in one workflow
 

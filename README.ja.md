@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.59.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.60.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -192,6 +192,16 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 サンプルは `data.rangeValues[0]` のみに返り、`value`、`minimum`、`maximum`、`smallChange`、`largeChange`、`isReadOnly` を含みます。失敗・非対応・非有限のプロパティは `null`、ゼロ・負数・小数は保持します。`rangeValueObservation=observed` は少なくとも 1 項目を読み取ったことだけを示し、全項目の取得や逐次読み取りの原子性を保証しません。全項目を取得できない場合は `read_failed`、パターンがない場合は `unsupported_pattern` です。
 
 `includeRangeValue` の既定値は `false` です。`rangeValueReadAttempted` は最初の範囲プロパティ getter に入るまで false です。保護されたコントロールや保護状態が不明な場合は読み取りません。識別が失われた場合はサンプルを破棄し、試行フラグのみ保持します。evidence・既定の要約・ワークフローのレシートとリプレイに数値は含まれません。直接取得するには standard/debug を指定します。`includeValue` と `includeText` は独立したオプションのままです。
+
+### スライダーの値を設定する
+
+解決済みでウィンドウに限定した UIA ターゲットに、`action.interact` と `{"action":"setRangeValue","targetId":"<targetId>","rangeValue":25.5,"executionMode":"semantic"}` を使用します。`rangeValue` は有限 JSON 数値が必須です。auto/semantic のみ受け付けます。文字列の解析、クランプ、丸め、ステップへの量子化、ドラッグ・キー・メッセージ・ValuePattern へのフォールバックは行いません。他のアクションはこのフィールドを拒否します。
+
+保護されていない書き込み可能なコントロール、有限で順序の正しい範囲、閉区間内の要求を確認してから RangeValuePattern.SetValue を一度呼び出します。分発前後にウィンドウと要素の識別を確認しますが、確認は非原子的で、同期 COM 呼び出しのハード期限はありません。読み取り専用・不明・範囲外・識別失敗の場合は停止し、自動再試行しません。
+
+`rangeValueSetAcknowledged` は setter の応答確認、`expectedRangeValueObserved` は有限の後値と要求の厳密一致、`rangeValueChangeObserved` は前後値の比較です。`rangeValueVerified` は応答確認・識別一致・後値の厳密一致を要求します。全体の `verified=false` は業務操作の完了を証明しません。provider が量子化した異なる値は不一致です。読戻しが不明なら比較は null、識別失敗では比較を撤回し分発進捗を保持します。アクションのレシートには要求値・サンプル・上下限を含めません。実数値は明示的な `target.read(includeRangeValue=true)` で取得します。
+
+同じ値の再設定にも副作用があり得ます。冪等な復旧には下記 workflow.run を使用します。リプレイは setter を再実行しません。
 
 ### 同じワークフローで解決・操作・読み取りを行う
 

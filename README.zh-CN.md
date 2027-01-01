@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.59.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.60.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -192,6 +192,16 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 样本仅返回在 `data.rangeValues[0]`，含 `value`、`minimum`、`maximum`、`smallChange`、`largeChange` 和 `isReadOnly`。失败、不支持或非有限数属性为 `null`，保留零、负数和小数。`rangeValueObservation=observed` 仅表示至少一项属性读取成功，不代表全部已知，也不代表顺序读取是原子快照；全部不可读时为 `read_failed`，缺少模式时为 `unsupported_pattern`。
 
 `includeRangeValue` 默认 `false`；`rangeValueReadAttempted` 在进入首个范围属性 getter 前保持 false。受保护或保护状态未知时不采样。身份丢失会丢弃全部样本，保留尝试标记。evidence、默认摘要、工作流回执及重放均不含数值样本，直接获取样本须用 standard/debug。`includeValue`、`includeText` 仍为独立选项。
+
+### 设置滑块数值
+
+对已解析的窗口限定 UIA 目标，调用 `action.interact` 并传入 `{"action":"setRangeValue","targetId":"<targetId>","rangeValue":25.5,"executionMode":"semantic"}`。`rangeValue` 必须是有限 JSON 数字；仅接受 auto/semantic，不解析字符串，不裁剪、取整或按步长修正，不回退到拖动、按键、消息或 ValuePattern。其他动作不接受该字段。
+
+必须明确确认控件非保护、可写、范围有限且有序，并且请求值处于闭区间内，才调用一次 RangeValuePattern.SetValue。分发前后检查窗口和元素身份；这些检查非原子，也不提供同步 COM 调用的硬截止时间。只读、未知状态、越界或身份失效会停止，不自动重试。
+
+`rangeValueSetAcknowledged` 表示 setter 确认；`expectedRangeValueObserved` 比较有限后值是否精确等于请求值，`rangeValueChangeObserved` 比较前后值。`rangeValueVerified` 要求 setter 确认、身份匹配且后值精确相等；整体 `verified=false`，不证明应用完成了业务操作。量化后的不同值如实返回不匹配。读回不可用时比较为 null，身份失效会撤销比较并保留派发进度。动作回执不含请求数值、前后样本或上下限；实际数值须显式 `target.read(includeRangeValue=true)`。
+
+重复设同一值仍可能有副作用。需要幂等恢复时使用下述 workflow.run；重放不再次设值。
 
 ### 在同一工作流中定位、操作并读取
 
