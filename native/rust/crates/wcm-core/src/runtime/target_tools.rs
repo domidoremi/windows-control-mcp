@@ -1362,6 +1362,8 @@ impl Runtime {
                     | "text"
                     | "rangeValue"
                     | "toggleState"
+                    | "horizontalPercent"
+                    | "verticalPercent"
                     | "key"
                     | "keys"
                     | "combo"
@@ -1396,6 +1398,7 @@ impl Runtime {
                         | "scrollIntoView"
                         | "setRangeValue"
                         | "setToggleState"
+                        | "setScrollPercent"
                         | "expand"
                         | "collapse"
                         | "typeText"
@@ -1410,7 +1413,7 @@ impl Runtime {
                     tool,
                     started_at,
                     Some("$.action"),
-                    "action.interact.action must be one of click, doubleClick, rightClick, longPress, drag, hover, scroll, scrollIntoView, setRangeValue, setToggleState, expand, collapse, typeText, pressKey, or hotkey.",
+                    "action.interact.action must be one of click, doubleClick, rightClick, longPress, drag, hover, scroll, scrollIntoView, setRangeValue, setToggleState, setScrollPercent, expand, collapse, typeText, pressKey, or hotkey.",
                 );
             }
         };
@@ -1449,6 +1452,24 @@ impl Runtime {
             }
             None
         };
+        let mut scroll_percent = [None, None];
+        for (index, field) in ["horizontalPercent", "verticalPercent"].iter().enumerate() {
+            if let Some(value) = args.get(*field) {
+                if action != "setScrollPercent" {
+                    return self.action_interact_validation_failure(tool, started_at, Some(&format!("$.{field}")),
+                        "Scroll percentages are only accepted for setScrollPercent.");
+                }
+                let Some(value) = value.as_f64().filter(|value| value.is_finite() && (0.0..=100.0).contains(value)) else {
+                    return self.action_interact_validation_failure(tool, started_at, Some(&format!("$.{field}")),
+                        "Scroll percentages must be finite JSON numbers from 0 through 100.");
+                };
+                scroll_percent[index] = Some(value);
+            }
+        }
+        if action == "setScrollPercent" && scroll_percent.iter().all(Option::is_none) {
+            return self.action_interact_validation_failure(tool, started_at, Some("$.horizontalPercent"),
+                "setScrollPercent requires horizontalPercent or verticalPercent.");
+        }
         let execution_mode = match args.get("executionMode") {
             None => "auto",
             Some(Value::String(raw)) => raw.trim(),
@@ -1556,13 +1577,21 @@ impl Runtime {
             .and_then(Value::as_str)
             .unwrap_or("");
 
-        if matches!(action, "scrollIntoView" | "setRangeValue" | "setToggleState" | "expand" | "collapse")
+        if matches!(action, "scrollIntoView" | "setRangeValue" | "setToggleState" | "setScrollPercent" | "expand" | "collapse")
             && (!matches!(execution_mode, "auto" | "semantic") || target_route != "uia")
         {
             return self.action_interact_validation_failure(
                 tool, started_at, Some("$.action"),
                 "This action requires a resolved UIA target and executionMode auto or semantic; no fallback is available.",
             );
+        }
+
+        if action == "setScrollPercent" && !target.is_some_and(|target|
+            ["windowHandleHash", "runtimeIdHash"].iter().all(|key|
+                target.get(*key).and_then(Value::as_str).is_some_and(|value| !value.trim().is_empty())))
+        {
+            return self.action_interact_validation_failure(tool, started_at, Some("$.targetId"),
+                "setScrollPercent requires an already resolved window-scoped UIA runtime identity.");
         }
 
         // 1. Explicit intrusive mode: strictly gated by intrusive_action_preflight.
@@ -1634,6 +1663,7 @@ impl Runtime {
                 "scrollIntoView" => Some((uia_ops.scroll_into_view)(t, timeout_ms)),
                 "setRangeValue" => range_value.map(|value| (uia_ops.set_range_value)(t, value, timeout_ms)),
                 "setToggleState" => toggle_state.map(|on| (uia_ops.set_toggle_state)(t, on, timeout_ms)),
+                "setScrollPercent" => Some((uia_ops.set_scroll_percent)(t, scroll_percent[0], scroll_percent[1], timeout_ms)),
                 "expand" | "collapse" => Some((uia_ops.set_expansion)(t, action == "expand", timeout_ms)),
                 "click" => match parse_interact_button(action, args) {
                     Ok(bg_input::MouseButton::Left) => Some((uia_ops.invoke)(t, timeout_ms)),
@@ -2354,6 +2384,7 @@ fn parse_legacy_timeout_ms(
 type UiaInvokeFn<'a> = &'a dyn Fn(&JsonObject, u64) -> Result<JsonObject, ProviderError>;
 type UiaSetValueFn<'a> = &'a dyn Fn(&JsonObject, &str, u64) -> Result<JsonObject, ProviderError>;
 type UiaSetRangeValueFn<'a> = &'a dyn Fn(&JsonObject, f64, u64) -> Result<JsonObject, ProviderError>;
+type UiaSetScrollPercentFn<'a> = &'a dyn Fn(&JsonObject, Option<f64>, Option<f64>, u64) -> Result<JsonObject, ProviderError>;
 type UiaSelectFn<'a> = &'a dyn Fn(&JsonObject, &str, u64) -> Result<JsonObject, ProviderError>;
 type UiaScrollFn<'a> =
     &'a dyn Fn(&JsonObject, &str, usize, u64) -> Result<JsonObject, ProviderError>;
@@ -2381,6 +2412,7 @@ struct UiaSemanticOps<'a> {
     set_expansion: &'a dyn Fn(&JsonObject, bool, u64) -> Result<JsonObject, ProviderError>,
     set_toggle_state: &'a dyn Fn(&JsonObject, bool, u64) -> Result<JsonObject, ProviderError>,
     set_range_value: UiaSetRangeValueFn<'a>,
+    set_scroll_percent: UiaSetScrollPercentFn<'a>,
     set_value: UiaSetValueFn<'a>,
     scroll: UiaScrollFn<'a>,
     scroll_into_view: UiaInvokeFn<'a>,
@@ -2393,6 +2425,7 @@ impl UiaSemanticOps<'static> {
             set_expansion: &uia::uia_set_expansion,
             set_toggle_state: &uia::uia_set_toggle_state,
             set_range_value: &uia::uia_set_range_value,
+            set_scroll_percent: &uia::uia_set_scroll_percent,
             set_value: &uia::uia_set_value,
             scroll: &uia::uia_scroll,
             scroll_into_view: &uia::uia_scroll_into_view,
@@ -5169,6 +5202,84 @@ mod tests {
                 }
                 assert!(!Value::Object(view).to_string().contains("fixture text"));
             }
+        }
+    }
+
+    #[test]
+    fn set_scroll_percent_routes_axes_and_preserves_only_comparison_flags() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("action.interact").unwrap();
+        runtime.set_target("scroll", json!({"route":"uia","windowHandleHash":"fixture","runtimeIdHash":"scroll-id"}).as_object().unwrap().clone());
+        let requests = std::cell::RefCell::new(Vec::new());
+        let set = |_: &JsonObject, horizontal: Option<f64>, vertical: Option<f64>, timeout: u64| {
+            requests.borrow_mut().push((horizontal, vertical));
+            assert_eq!(timeout, 250);
+            Ok(json!({"scrollPercentSetAcknowledged":true,"scrollPercentAlreadyMatched":false,
+                "scrollPercentChangeObserved":true,"scrollPercentMatched":true,"scrollPercentVerified":true,
+                "horizontalScrollPercentMatched":horizontal.map(|_| true),"verticalScrollPercentMatched":vertical.map(|_| true),
+                "dispatched":true,"dispatchPrimitiveAttempts":1,"dispatchPrimitiveAcknowledgements":1,"verified":false
+            }).as_object().unwrap().clone())
+        };
+        let ops = UiaSemanticOps { set_scroll_percent: &set, ..UiaSemanticOps::live() };
+        for positions in [json!({"horizontalPercent":0}),json!({"verticalPercent":100}),json!({"horizontalPercent":23.75,"verticalPercent":75.5})] {
+            let mut args = json!({"action":"setScrollPercent","targetId":"scroll","timeoutMs":250});
+            args.as_object_mut().unwrap().extend(positions.as_object().unwrap().clone());
+            let result = runtime.action_interact_dispatch_with_uia(&tool, 0, args.as_object().unwrap(), &mut None, &ops);
+            assert_eq!(result["ok"], true, "{result:?}");
+            for level in ["standard","summary","debug"] {
+                let view = crate::result::apply_evidence_level(result.clone(), Some(level), None);
+                for section in ["evidence",if level == "summary" {"summary"} else {"data"}] {
+                    assert_eq!(view[section]["scrollPercentSetAcknowledged"], true);
+                    assert_eq!(view[section]["scrollPercentVerified"], true);
+                    assert_eq!(view[section]["verified"], false);
+                    for field in ["horizontalPercent","verticalPercent","scrollValues"] { assert!(view[section].get(field).is_none()); }
+                }
+                assert!(!Value::Object(view).to_string().contains("23.75"));
+            }
+        }
+        assert_eq!(*requests.borrow(), vec![(Some(0.0),None),(None,Some(100.0)),(Some(23.75),Some(75.5))]);
+        let failed = |_: &JsonObject, _: Option<f64>, _: Option<f64>, _: u64| Err(ProviderError::new(
+            "stale_target", "Synthetic identity loss after dispatch.", json!({
+                "dispatched":true,"dispatchStage":"partially_dispatched","dispatchPrimitiveAttempts":1,
+                "dispatchPrimitiveAcknowledgements":1,"partialDispatchPossible":true,
+                "scrollPercentSetAcknowledged":true,"scrollPercentVerified":false,"scrollPercentMatched":null
+            }).as_object().unwrap().clone()));
+        let ops = UiaSemanticOps { set_scroll_percent: &failed, ..UiaSemanticOps::live() };
+        let result = runtime.action_interact_dispatch_with_uia(&tool,0,
+            json!({"action":"setScrollPercent","targetId":"scroll","verticalPercent":100}).as_object().unwrap(),&mut None,&ops);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["evidence"]["scrollPercentSetAcknowledged"], true);
+        assert_eq!(result["evidence"]["scrollPercentMatched"], Value::Null);
+        assert_eq!(result["evidence"]["scrollPercentVerified"], false);
+        assert_eq!(result["error"]["recoverable"], false);
+    }
+
+    #[test]
+    fn set_scroll_percent_rejects_invalid_parameters_and_non_uia_routes_without_provider_calls() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("action.interact").unwrap();
+        runtime.set_target("scroll",json!({"route":"uia","windowHandleHash":"fixture","runtimeIdHash":"id"}).as_object().unwrap().clone());
+        let set = |_: &JsonObject, _: Option<f64>, _: Option<f64>, _: u64| -> Result<JsonObject,ProviderError> { panic!("invalid scroll request reached provider") };
+        let ops = UiaSemanticOps { set_scroll_percent: &set, ..UiaSemanticOps::live() };
+        let base=json!({"action":"setScrollPercent","targetId":"scroll","verticalPercent":50});
+        let mut cases=vec![json!({"action":"setScrollPercent","targetId":"scroll"}),json!({"action":"setScrollPercent","verticalPercent":0})];
+        for patch in [json!({"verticalPercent":-1}),json!({"horizontalPercent":101}),json!({"verticalPercent":"50"}),
+            json!({"verticalPercent":null}),json!({"horizontalPercent":true}),json!({"executionMode":"background"}),
+            json!({"executionMode":"intrusive"}),json!({"windowHandleHash":"other"}),json!({"rangeValue":1}),
+            json!({"toggleState":"on"}),json!({"action":"click"})] {
+            let mut args=base.clone(); args.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone()); cases.push(args);
+        }
+        for route in ["dom","point","ocr","image","uia"] {
+            runtime.set_target(route,json!({"route":route}).as_object().unwrap().clone());
+            let mut args=base.clone(); args["targetId"]=json!(route); cases.push(args);
+        }
+        for args in cases {
+            let mut wake=None;
+            let result=runtime.action_interact_dispatch_with_uia(&tool,0,args.as_object().unwrap(),&mut wake,&ops);
+            assert_eq!(result["ok"],false,"{result:?}");
+            assert_eq!(result["evidence"]["dispatched"],false);
+            assert_eq!(result["evidence"]["fallbackAttempted"],false);
+            assert!(wake.is_none());
         }
     }
 

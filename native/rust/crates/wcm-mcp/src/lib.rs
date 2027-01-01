@@ -738,6 +738,128 @@ mod tests {
     }
 
     #[test]
+    fn set_scroll_percent_stdio_schema_and_workflow_preflight_validate_before_dispatch() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let list = server.handle(json!(0), "tools/list", &json!({}));
+        let tool = list["result"]["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["name"] == "action.interact").unwrap();
+        assert!(tool["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap().contains(&json!("setScrollPercent")));
+        for axis in ["horizontalPercent", "verticalPercent"] {
+            assert_eq!(tool["inputSchema"]["properties"][axis]["type"], "number");
+            assert_eq!(tool["inputSchema"]["properties"][axis]["minimum"], 0);
+            assert_eq!(tool["inputSchema"]["properties"][axis]["maximum"], 100);
+        }
+        let call = |name: &str, arguments: Value| {
+            let request = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":name,"arguments":arguments}});
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            response["result"]["structuredContent"].clone()
+        };
+        for (arguments, expected) in [
+            (json!({"action":"setScrollPercent","targetId":"missing"}), "validation_failed"),
+            (json!({"action":"setScrollPercent","horizontalPercent":0}), "validation_failed"),
+            (json!({"action":"setScrollPercent","targetId":"missing","horizontalPercent":null}), "validation_failed"),
+            (json!({"action":"setScrollPercent","targetId":"missing","horizontalPercent":"50"}), "validation_failed"),
+            (json!({"action":"setScrollPercent","targetId":"missing","verticalPercent":false}), "validation_failed"),
+            (json!({"action":"setScrollPercent","targetId":"missing","horizontalPercent":-0.1}), "validation_failed"),
+            (json!({"action":"setScrollPercent","targetId":"missing","verticalPercent":100.1}), "validation_failed"),
+            (json!({"action":"setScrollPercent","targetId":"missing","horizontalPercent":50,"verticalPercent":null}), "validation_failed"),
+            (json!({"action":"setScrollPercent","targetId":"missing","verticalPercent":50,"executionMode":"background"}), "validation_failed"),
+            (json!({"action":"setScrollPercent","targetId":"missing","verticalPercent":50,"executionMode":"intrusive"}), "validation_failed"),
+            (json!({"action":"click","targetId":"missing","horizontalPercent":50}), "validation_failed"),
+            (json!({"action":"scroll","targetId":"missing","verticalPercent":50}), "validation_failed"),
+            (json!({"action":"setScrollPercent","targetId":"missing","horizontalPercent":0,"rangeValue":50}), "validation_failed"),
+            (json!({"action":"setScrollPercent","targetId":"missing","verticalPercent":100,"toggleState":"on"}), "validation_failed"),
+            (json!({"action":"setScrollPercent","targetId":"missing","horizontalPercent":0}), "target_not_found"),
+            (json!({"action":"setScrollPercent","targetId":"missing","verticalPercent":100,"executionMode":"semantic"}), "target_not_found"),
+            (json!({"action":"setScrollPercent","targetId":"missing","horizontalPercent":25.5,"verticalPercent":75.25}), "target_not_found"),
+        ] {
+            let result = call("action.interact", arguments);
+            assert_eq!(result["error"]["code"], expected, "{result}");
+            assert_eq!(result["evidence"]["dispatched"], false);
+            assert_eq!(result["evidence"]["fallbackAttempted"], false);
+        }
+        for (arguments, valid) in [
+            (json!({"action":"setScrollPercent","horizontalPercent":0}), true),
+            (json!({"action":"setScrollPercent","verticalPercent":100,"executionMode":"semantic"}), true),
+            (json!({"action":"setScrollPercent","horizontalPercent":25.5,"verticalPercent":75.25,"executionMode":"auto"}), true),
+            (json!({"action":"setScrollPercent"}), false),
+            (json!({"action":"setScrollPercent","horizontalPercent":null}), false),
+            (json!({"action":"setScrollPercent","verticalPercent":101}), false),
+            (json!({"action":"setScrollPercent","verticalPercent":50,"executionMode":"background"}), false),
+            (json!({"action":"click","verticalPercent":50}), false),
+        ] {
+            let result = call("workflow.run", json!({"dryRun":true,"steps":[
+                {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture"}},
+                {"tool":"action.interact","targetFromStep":0,"arguments":arguments}
+            ]}));
+            assert_eq!(result["ok"], valid, "{result}");
+            assert_eq!(result["evidence"]["stepsRun"], 0);
+            assert_eq!(result["evidence"]["dispatched"], false);
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
+    fn set_scroll_percent_workflow_rejects_patched_values_and_sources_before_execution() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let call = |arguments: Value| {
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"workflow.run","arguments":arguments}});
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            response["result"]["structuredContent"].clone()
+        };
+        let base = json!({"steps":[
+            {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture"}},
+            {"tool":"action.interact","targetFromStep":0,"arguments":{"action":"setScrollPercent","horizontalPercent":50}}
+        ]});
+        for patch in [json!({"horizontalPercent":null}), json!({"horizontalPercent":-1}),
+            json!({"verticalPercent":101}), json!({"verticalPercent":"50"}),
+            json!({"executionMode":"background"}), json!({"executionMode":"intrusive"}),
+            json!({"action":"click"}), json!({"rangeValue":0}), json!({"toggleState":"on"})] {
+            for dry in [false, true] {
+                let mut args = base.clone();
+                args["dryRun"] = json!(dry);
+                args["recoveryPatches"] = json!([{"stepIndex":1,"arguments":patch}]);
+                let result = call(args);
+                assert_eq!(result["error"]["code"], "validation_failed", "{result}");
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert_eq!(result["evidence"]["dispatched"], false);
+            }
+        }
+        for resolve in [json!({"kind":"dom","query":{"selector":"#fixture"}}),
+            json!({"kind":"point"}), json!({"kind":"uia"})] {
+            for dry in [false, true] {
+                let mut args = base.clone();
+                args["dryRun"] = json!(dry);
+                args["steps"][0]["arguments"] = resolve.clone();
+                let result = call(args);
+                assert_eq!(result["error"]["code"], "validation_failed", "{result}");
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert_eq!(result["evidence"]["dispatched"], false);
+            }
+        }
+        for dry in [false, true] {
+            let mut args = base.clone();
+            args["dryRun"] = json!(dry);
+            args["recoveryPatches"] = json!([{"stepIndex":0,"arguments":{"kind":"dom"}}]);
+            let result = call(args);
+            assert_eq!(result["error"]["code"], "validation_failed", "{result}");
+            assert_eq!(result["evidence"]["stepsRun"], 0);
+            assert_eq!(result["evidence"]["dispatched"], false);
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
     fn set_toggle_state_stdio_schema_and_workflow_preflight_validate_before_dispatch() {
         let audit_dir = WorkflowAuditDir::new();
         let runtime = Runtime::new(audit_dir.runtime_env());

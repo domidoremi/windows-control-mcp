@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.75.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.76.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -157,6 +157,8 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 `target.resolve`、`automation.step.resolve` 和 `observe.waitFor` 的 UIA 查询使用 `query.name` 按子串匹配（忽略 ASCII 大小写），如 `{"name":"保存","controlType":"Button"}`。如需排除“保存副本”，使用 `{"nameExact":"保存","controlType":"Button"}`。`nameExact` 区分大小写并保留首尾空格，语义操作重新定位目标时也要求完整匹配。`name` 和 `nameExact` 不能同时指定。还可指定 `automationId`、`className`、`runtimeIdHash`、`windowHandleHash` 和从 0 开始的 `index`。所有筛选条件须同时匹配。不用的字段请省略，`nameContains` 等未知字段及空白字符串会返回 `validation_failed`。仅指定窗口哈希时可能匹配到窗口本身。
 
+UIA 客户端在访问控件前禁用并确认 `AutoSetFocus`。客户端创建或配置失败返回 `provider_unavailable`，不回退到隐式聚焦客户端。该设置阻止 UIA 客户端自动聚焦，不保证应用自身的 Pattern 实现不改变焦点；仍须检查前台／光标证据，并独立核对应用状态。
+
 ### 在指定窗口中查找 UIA 控件
 
 依次单独调用以下工具，设置 `evidenceLevel: "standard"` 查看完整记录。用前面返回的值替换占位符。
@@ -270,6 +272,14 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 样本仅返回在 `data.rangeValues[0]`，含 `value`、`minimum`、`maximum`、`smallChange`、`largeChange` 和 `isReadOnly`。失败、不支持或非有限数属性为 `null`，保留零、负数和小数。读取使用 `GetCurrentPropertyValueEx(..., true)` 并严格检查数值/布尔类型，不接受 UIA 默认值替代。写入前置检查及读回遵循相同规则：未知边界阻止 setter，后值不可用时不能确认设零请求。`rangeValueObservation=observed` 仅表示至少一项属性读取成功，不代表全部已知，也不代表顺序读取是原子快照；全部不可读时为 `read_failed`，缺少模式时为 `unsupported_pattern`。
 
 `includeRangeValue` 默认 `false`；`rangeValueReadAttempted` 在进入首个范围属性 getter 前保持 false。受保护或保护状态未知时不采样。身份丢失会丢弃全部样本，保留尝试标记。evidence、默认摘要、工作流回执及重放均不含数值样本，直接获取样本须用 standard/debug。`includeValue`、`includeText` 仍为独立选项。
+
+### 设置滚动位置
+
+对提供 ScrollPattern 的已解析窗口限定 UIA 目标，调用 action.interact，指定 action=setScrollPercent，以及 horizontalPercent 和／或 verticalPercent。每个已指定轴必须是 0（起点）至 100（终点）的有限 JSON 数字，至少指定一轴；省略轴通过 NoScroll=-1 保持不变。仅支持 auto/semantic；其他动作拒绝这两个字段。不换算像素、不裁剪或取整、不循环滚动，不回退到 DOM、消息或系统输入。
+
+控件必须明确确认非保护；请求轴必须通过禁用 UIA 默认值替代的严格读取确认为可滚动且当前百分比已知。初始位置精确匹配时跳过变更并独立复读，否则最多调用一次 ScrollPattern.SetScrollPercent。scrollPercentAlreadyMatched 要求前后样本均匹配；scrollPercentSetAcknowledged 单独记录调用确认；scrollPercentVerified 要求 setter 确认、窗口／runtime 身份匹配且请求轴精确读回匹配。整体 verified 保持 false。省略轴的匹配字段为 null，读回失败时比较为 null；身份丢失撤销比较并保留派发进度。读回匹配不能弥补失败的 setter。
+
+提供方量化或异步布局可能使已确认调用仍未匹配；须通过 target.read(includeScroll=true) 独立读取位置。查找超时不提供同步 COM 硬截止时间；顺序采样和身份检查非原子，不证明业务完成。动作和工作流回执不含位置数值；工作流重放不再次设置位置。
 
 ### 设置滑块数值
 

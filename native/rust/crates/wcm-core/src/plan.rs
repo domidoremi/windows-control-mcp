@@ -1311,13 +1311,13 @@ pub fn build_workflow_plan_checked(
                     "Form actions require a DOM or UIA target.resolve source.",
                 ));
             }
-            if step.tool == "action.interact" && step.arguments.get("action").and_then(Value::as_str) == Some("setToggleState") {
+            if step.tool == "action.interact" && matches!(step.arguments.get("action").and_then(Value::as_str), Some("setToggleState" | "setScrollPercent")) {
                 let scoped = resolve.window_from_step.is_some() || resolve.session_from_step.is_some()
                     || resolve_window_hash("uia", &resolve.arguments).ok().flatten().is_some();
                 if resolve.arguments.get("kind").and_then(Value::as_str) != Some("uia") || !scoped {
                     return Err(WorkflowPlanError::new(
                         format!("$.steps[{index}].targetFromStep"),
-                        "setToggleState requires a window-scoped UIA target.resolve source.",
+                        "This state-setting action requires a window-scoped UIA target.resolve source.",
                     ));
                 }
             }
@@ -1793,6 +1793,26 @@ mod tests {
         patched["recoveryPatches"] = json!([{"stepIndex":0,"arguments":{"kind":"dom"}},
             {"stepIndex":1,"arguments":{"action":"setToggleState","toggleState":"off"}}]);
         assert_eq!(build_workflow_plan_checked(patched.as_object().unwrap()).unwrap_err().input_path, "$.steps[1].targetFromStep");
+    }
+
+    #[test]
+    fn workflow_scroll_percent_requires_final_scoped_uia_source() {
+        let base=json!({"steps":[
+            {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture"}},
+            {"tool":"action.interact","targetFromStep":0,"arguments":{"action":"setScrollPercent","verticalPercent":100}}
+        ]});
+        assert!(build_workflow_plan_checked(base.as_object().unwrap()).is_ok());
+        for source in [json!({"kind":"dom"}),json!({"kind":"uia"}),json!({"kind":"point"})] {
+            let mut args=base.clone(); args["steps"][0]["arguments"]=source;
+            assert_eq!(build_workflow_plan_checked(args.as_object().unwrap()).unwrap_err().input_path,"$.steps[1].targetFromStep");
+        }
+        let mut patched=base.clone();
+        patched["recoveryPatches"]=json!([{"stepIndex":0,"arguments":{"kind":"dom"}}]);
+        assert_eq!(build_workflow_plan_checked(patched.as_object().unwrap()).unwrap_err().input_path,"$.steps[1].targetFromStep");
+        patched["steps"][1]["arguments"]=json!({"action":"click"});
+        patched["recoveryPatches"]=json!([{"stepIndex":0,"arguments":{"kind":"dom"}},
+            {"stepIndex":1,"arguments":{"action":"setScrollPercent","verticalPercent":100}}]);
+        assert_eq!(build_workflow_plan_checked(patched.as_object().unwrap()).unwrap_err().input_path,"$.steps[1].targetFromStep");
     }
 
     #[test]

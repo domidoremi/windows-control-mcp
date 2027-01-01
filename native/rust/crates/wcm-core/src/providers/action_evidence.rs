@@ -211,6 +211,8 @@ pub(crate) fn copy_dispatch_and_readback(source: &JsonObject, destination: &mut 
         "expectedValueObserved", "valueVerified", "selectionMatchMode", "selectionSearchScope",
         "rangeValueSetAcknowledged", "rangeValueReadBefore", "rangeValueReadAfter",
         "rangeValueChangeObserved", "expectedRangeValueObserved", "rangeValueVerified",
+        "scrollPercentSetAcknowledged", "scrollPercentAlreadyMatched", "scrollPercentChangeObserved",
+        "scrollPercentMatched", "scrollPercentVerified", "horizontalScrollPercentMatched", "verticalScrollPercentMatched",
         "itemSelectedBefore", "itemSelectedAfter", "selectionChangeObserved", "selectionVerified",
         "scrollDirection", "scrollPercentBefore", "scrollPercentAfter", "scrollChangeObserved",
         "expectedScrollDirectionObserved", "scrollDirectionVerified",
