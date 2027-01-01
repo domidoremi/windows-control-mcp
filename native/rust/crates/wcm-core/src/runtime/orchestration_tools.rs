@@ -1244,6 +1244,10 @@ impl Runtime {
                     && let Err(error) = crate::plan::validate_range_wait(&step.arguments)
                 {
                     Err((error.input_path.trim_start_matches("$.").into(), error.message))
+                } else if step.tool == "window.setBounds"
+                    && let Err(error) = crate::plan::parse_window_bounds(&step.arguments)
+                {
+                    Err((error.input_path.trim_start_matches("$.").into(), error.message))
                 } else if uia_query
                     && let Some(value) = arguments["query"].get("index")
                     && let Err(message) = crate::providers::uia::parse_index(value)
@@ -1937,6 +1941,7 @@ fn workflow_step_may_have_side_effect(tool_name: &str, result: &JsonObject) -> b
                 | "clipboard.set"
                 | "window.focus"
                 | "window.restore"
+                | "window.setBounds"
                 | "action.click"
                 | "action.scroll"
                 | "action.interact"
@@ -1983,6 +1988,7 @@ fn workflow_step_may_have_side_effect(tool_name: &str, result: &JsonObject) -> b
             | "clipboard.set"
             | "window.focus"
             | "window.restore"
+            | "window.setBounds"
             | "window.isolation"
             | "action.click"
             | "action.scroll"
@@ -2118,6 +2124,20 @@ mod tests {
     use crate::result::summarize_evidence;
 
     use super::*;
+
+    #[test]
+    fn window_bounds_workflow_tracks_acknowledged_and_unconfirmed_dispatch() {
+        for (evidence, expected) in [
+            (json!({"dispatched":false,"dispatchPrimitiveAttempts":0}), false),
+            (json!({"dispatched":true,"boundsMatched":false}), true),
+            (json!({"dispatched":null,"dispatchPrimitiveAttempts":1}), true),
+        ] {
+            let result = json!({"ok":false,"evidence":evidence});
+            assert_eq!(workflow_step_may_have_side_effect("window.setBounds", result.as_object().unwrap()), expected);
+        }
+        let noop = json!({"ok":true,"evidence":{"dispatched":false,"boundsAlreadyMatched":true}});
+        assert!(workflow_step_may_have_side_effect("window.setBounds", noop.as_object().unwrap()));
+    }
 
     #[test]
     fn dom_list_projects_candidates_only_into_direct_data_without_caching() {

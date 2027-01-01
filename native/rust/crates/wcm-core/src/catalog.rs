@@ -37,6 +37,7 @@ pub const DEFAULT_TOOL_NAMES: &[&str] = &[
     "window.active",
     "window.isolation",
     "clipboard.get",
+    "window.setBounds",
 ];
 
 pub const HIDDEN_TOOL_NAMES: &[&str] = &[
@@ -1116,7 +1117,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "deltaY": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64, "description": "Positive scrolls up. Omitted means zero when deltaX is present, otherwise -120. After parsing, CDP receipts retain both planned deltas in tool coordinates even on failure. Only the CDP request reverses deltaY. Win32 background wheel messages require -32768 through 32767 on both axes before wake or dispatch." },
                     "text": { "type": "string", "description": "Win32 background typeText queues one carriage return per CRLF, CR or LF, without Enter key events. Unicode windows receive UTF-16 WM_CHAR units. Use pressKey for a key action. Queue acknowledgement does not verify the resulting text." },
                     "rangeValue": { "type": "number", "description": "Required only for setRangeValue on a resolved window-scoped UIA target in auto/semantic mode. Calls RangeValuePattern.SetValue once after confirming an unprotected, writable control, finite ordered bounds and an in-range request. Preconditions and readback use strict property reads with UIA defaults disabled; unknown bounds or read-only state stop before dispatch, and an unavailable after-value cannot verify zero. No string parsing, clamping, rounding, step quantization or fallback. Readback compares finite values exactly. Receipts include acknowledgement and comparison flags, not numeric samples. Use target.read(includeRangeValue=true) for an explicit sample." },
-                    "toggleState": { "type": "string", "enum": ["on", "off"], "description": "Required only for setToggleState on a resolved window-scoped UIA target in auto/semantic mode. A matching known state skips Toggle; otherwise at most one Toggle is attempted, followed by an independent strict readback. Unknown or indeterminate initial state stops before dispatch. No cycling or fallback. toggleAlreadySatisfied requires a matching second sample; toggleStateVerified requires an acknowledged mutation and matching readback. Neither proves application-level completion or atomicity." },
+                    "toggleState": { "type": "string", "enum": ["on", "off"], "description": "Required only for setToggleState on a resolved window-scoped UIA target in auto/semantic mode. A matching known state skips Toggle; otherwise at most one Toggle is attempted, followed by independent strict readback. An acknowledged mutation with a known opposite state receives read-only convergence checks at 10 ms intervals, with a 250 ms scheduling budget and at most 26 after-samples. No polling for no-op, failed acknowledgement, unknown or indeterminate state. Identity is rechecked before/after additional samples. The budget is not a hard COM-call deadline. Unknown or indeterminate initial state stops before dispatch. No cycling or fallback. toggleAlreadySatisfied requires a matching second sample; toggleStateVerified requires an acknowledged mutation and matching readback. Neither proves application-level completion or atomicity." },
                     "horizontalPercent": { "type":"number", "minimum":0, "maximum":100, "description":"Only for setScrollPercent on a resolved window-scoped UIA target in auto/semantic mode. At least one axis is required. Omitted axes remain unchanged via ScrollPattern.NoScroll. Specified axes must be confirmed scrollable with a known current percentage. One SetScrollPercent call at most; no clamping, rounding, fallback or pixel conversion. A matching state skips mutation and is sampled again. Readback is strict and compares requested percentages exactly; provider quantization can leave a successful dispatch unmatched. Receipts contain comparison flags only; target.read(includeScroll=true) explicitly samples positions. Samples are sequential, not atomic or proof of application completion." },
                     "verticalPercent": { "type":"number", "minimum":0, "maximum":100, "description":"Vertical setScrollPercent position; 0 is start and 100 is end. See horizontalPercent for shared constraints. Omitted means leave this axis unchanged." },
                     "key": { "type": "string" },
@@ -1324,6 +1325,23 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 }),
                 &["text"],
             ),
+        },
+        ToolDefinition {
+            name: "window.setBounds",
+            title: "Set Window Bounds",
+            description: "Move and resize a visible, non-minimized, non-maximized top-level window once without requesting activation or Z-order changes. Coordinates are physical_screen GetWindowRect outer bounds, including invisible resize borders, not window.list DWM visible bounds. Negative origins are allowed; no clipping, centering, restoration, input or fallback. SetWindowPos acknowledgement and exact independent readback are separate. A matching no-op is not dispatched or verified. Application constraints can cause verification_failed after dispatch; never blindly repeat. Synchronous application window procedures are not hard-cancelled. Layout changes are visible; NOACTIVATE does not guarantee application focus preservation.",
+            capability: "window.geometry",
+            provider: "windows-rust",
+            risk: ToolRisk::LowImpact,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(json!({
+                "windowHandleHash": {"type":"string", "minLength":1},
+                "left": {"type":"integer", "minimum":i32::MIN, "maximum":i32::MAX},
+                "top": {"type":"integer", "minimum":i32::MIN, "maximum":i32::MAX},
+                "width": {"type":"integer", "minimum":1, "maximum":i32::MAX},
+                "height": {"type":"integer", "minimum":1, "maximum":i32::MAX}
+            }), &["windowHandleHash", "left", "top", "width", "height"]),
         },
         ToolDefinition {
             name: "window.focus",
@@ -2240,10 +2258,10 @@ mod tests {
         let env = RuntimeEnv::new();
         let visible = list_visible_tool_definitions(&env);
         let mcp = list_mcp_tool_definitions(&env);
-        assert_eq!(tool_catalog().len(), 40);
-        assert_eq!(DEFAULT_TOOL_NAMES.len(), 23);
-        assert_eq!(visible.len(), 23);
-        assert_eq!(mcp.len(), 23);
+        assert_eq!(tool_catalog().len(), 41);
+        assert_eq!(DEFAULT_TOOL_NAMES.len(), 24);
+        assert_eq!(visible.len(), 24);
+        assert_eq!(mcp.len(), 24);
         let names: Vec<&str> = mcp.iter().map(|tool| tool.name).collect();
         assert_eq!(names.as_slice(), DEFAULT_TOOL_NAMES);
         for &(name, path) in VISUAL_QUERY_PATHS {

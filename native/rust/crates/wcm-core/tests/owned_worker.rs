@@ -56,6 +56,10 @@ fn main() {
             assert_eq!(args.len(), 1);
             windows_test::scroll_percent_fixture();
         }
+        Some("--window-bounds-fixture") => {
+            assert_eq!(args.len(), 1);
+            windows_test::window_bounds_fixture();
+        }
         Some("--set-toggle-state-fixture") => {
             assert_eq!(args.len(), 1);
             windows_test::set_toggle_state_fixture();
@@ -1980,6 +1984,142 @@ mod windows_test {
         OwnedFixture { runtime, created, started, launched, id, hash, desktop, fixture_pid, hwnd }
     }
 
+    pub(super) fn window_bounds_fixture() {
+        // All window geometry mutations stay on the launched fixture's non-input
+        // desktop. The independent reader uses Win32 directly, not tool receipts.
+        let before = SessionEndpoint::capture();
+        let OwnedFixture { runtime, id, hash, desktop, fixture_pid, hwnd, .. } = start_owned_fixture();
+        let session = owned_session_guard(&runtime, &id);
+        let raw_desktop = desktop.0.0 as isize;
+        let raw_hwnd = hwnd.0 as isize;
+        let reader = thread::spawn(move || {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetGUIThreadInfo, GetWindowRect, GUITHREADINFO, GW_HWNDPREV, GW_HWNDNEXT,
+            };
+            let desk = HDESK(raw_desktop as *mut _);
+            unsafe { SetThreadDesktop(desk) }.unwrap();
+            assert_eq!(unsafe { GetThreadDesktop(GetCurrentThreadId()) }.unwrap(), desk);
+            let hwnd = HWND(raw_hwnd as *mut _);
+            let mut pid = 0;
+            let owner_thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            assert_eq!(pid, fixture_pid);
+            assert_ne!(owner_thread, 0);
+            let rect = || {
+                let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+                assert!(!previous.0.is_null());
+                let mut observed = RECT::default();
+                let result = unsafe { GetWindowRect(hwnd, &mut observed) };
+                assert!(!unsafe { SetThreadDpiAwarenessContext(previous) }.0.is_null());
+                assert!(unsafe { AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), previous) }.as_bool());
+                result.unwrap();
+                json!({"left":observed.left,"top":observed.top,
+                    "width":observed.right-observed.left,"height":observed.bottom-observed.top})
+            };
+            let stable_state = || {
+                let mut info = WINDOWINFO { cbSize: std::mem::size_of::<WINDOWINFO>() as u32, ..Default::default() };
+                unsafe { GetWindowInfo(hwnd, &mut info) }.unwrap();
+                let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+                unsafe { GetGUIThreadInfo(owner_thread, &mut gui) }.unwrap();
+                let list = unsafe { GetDlgItem(Some(hwnd), LIST_ID) }.unwrap();
+                json!({
+                    "previous":unsafe { GetWindow(hwnd, GW_HWNDPREV) }.ok().map(|h| h.0 as isize),
+                    "next":unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.ok().map(|h| h.0 as isize),
+                    "topmost":info.dwExStyle.0 & WS_EX_TOPMOST.0,
+                    "focus":gui.hwndFocus.0 as isize,
+                    "active":gui.hwndActive.0 as isize,
+                    "selection":read_message(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)),
+                })
+            };
+            let stable = stable_state();
+            let mut env = RuntimeEnv::new();
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT".into(), "0".into());
+            let runtime = Runtime::new(env);
+            let set = |bounds: Value, no_op: bool| {
+                let mut arguments = bounds.clone();
+                arguments["windowHandleHash"] = json!(hash);
+                let result = runtime.run_tool("window.setBounds", &arguments);
+                assert_eq!(result["ok"], true, "{result:?}");
+                for section in ["data","evidence"] {
+                    assert_eq!(result[section]["boundsMatched"], true, "{result:?}");
+                    assert_eq!(result[section]["targetIdentityMatched"], true);
+                    assert_eq!(result[section]["dpiContextRestored"], true);
+                    assert_eq!(result[section]["boundsAlreadyMatched"], no_op);
+                    assert_eq!(result[section]["boundsVerified"], !no_op);
+                    assert_eq!(result[section]["dispatched"], !no_op);
+                    assert_eq!(result[section]["boundsSetAcknowledged"], !no_op);
+                }
+                assert_eq!(rect(), bounds);
+                assert_eq!(stable_state(), stable);
+                result
+            };
+            let initial = rect();
+            let mut moved = initial.clone();
+            moved["left"] = json!(-100); moved["top"] = json!(40);
+            set(moved.clone(), false);
+            let resized = json!({"left":-100,"top":40,"width":800,"height":600});
+            set(resized.clone(), false);
+            set(resized, true);
+            let workflow_bounds = json!({"left":120,"top":140,"width":820,"height":620});
+            let mut arguments = workflow_bounds.clone();
+            arguments["windowHandleHash"] = json!(hash);
+            let workflow = json!({"idempotencyKey":"owned-window-bounds","steps":[
+                {"tool":"window.setBounds","arguments":arguments}
+            ]});
+            let fresh = runtime.run_tool("workflow.run", &workflow);
+            assert_eq!(fresh["ok"], true, "{fresh:?}");
+            assert_eq!(fresh["evidence"]["stepsRun"], 1);
+            assert_eq!(fresh["evidence"]["stepReceipts"]["0"]["result"]["evidence"]["boundsVerified"], true);
+            assert_eq!(rect(), workflow_bounds);
+            assert_eq!(stable_state(), stable);
+            let current = json!({"left":200,"top":210,"width":840,"height":640});
+            set(current.clone(), false);
+            let replay = runtime.run_tool("workflow.run", &workflow);
+            assert_eq!(replay["ok"], true, "{replay:?}");
+            assert_eq!(replay["data"]["replayed"], true);
+            assert_eq!(replay["evidence"]["stepsRun"], 0);
+            assert_eq!(replay["evidence"]["dispatched"], false);
+            assert!(replay["evidence"].get("stepReceipts").is_none());
+            for key in ["boundsVerified","boundsMatched","boundsSetAcknowledged","boundsAlreadyMatched"] {
+                assert!(!serde_json::to_string(&replay).unwrap().contains(&format!("\"{key}\"")), "{replay:?}");
+            }
+            assert_eq!(rect(), current);
+            assert_eq!(stable_state(), stable);
+            let failed_workflow = json!({"idempotencyKey":"owned-window-bounds-failed","steps":[
+                {"tool":"window.setBounds","arguments":arguments},
+                {"tool":"target.read","arguments":{"targetId":"missing"}}
+            ]});
+            let failed = runtime.run_tool("workflow.run", &failed_workflow);
+            assert_eq!(failed["ok"], false, "{failed:?}");
+            assert_eq!(failed["error"]["recoverable"], false);
+            assert_eq!(failed["evidence"]["stepReceipts"]["0"]["result"]["evidence"]["boundsSetAcknowledged"], true);
+            assert_eq!(rect(), workflow_bounds);
+            set(current.clone(), false);
+            let refused = runtime.run_tool("workflow.run", &failed_workflow);
+            assert_eq!(refused["ok"], false, "{refused:?}");
+            assert_eq!(refused["error"]["code"], "observation_cancelled");
+            assert_eq!(refused["evidence"]["stepsRun"], 0);
+            assert_eq!(refused["evidence"]["dispatched"], false);
+            assert_eq!(rect(), current);
+            assert_eq!(stable_state(), stable);
+        });
+        let outcome = reader.join();
+        desktop.close();
+        let closed = session.close();
+        let after = SessionEndpoint::capture();
+        outcome.unwrap();
+        assert_eq!(closed["data"]["processCleanupVerified"], true);
+        assert_eq!(closed["data"]["workerCleanup"]["workerExitObserved"], true);
+        assert_eq!(closed["data"]["workerCleanup"]["workerIoReleased"], true);
+        assert_eq!(before.foreground.zip(after.foreground).map(|(a,b)| a == b), Some(true));
+        assert_eq!(before.cursor.zip(after.cursor).map(|(a,b)| a == b), Some(true));
+        println!("window-bounds={}", json!({"windowBoundsIndependentWin32Readback":true,
+            "windowBoundsNoopSkippedDispatch":true,"windowBoundsWorkflowReplaySkippedDispatch":true,
+            "windowBoundsFailedWorkflowReplaySkippedDispatch":true,"zOrderPreserved":true,
+            "focusPreserved":true,"selectionPreserved":true,"foregroundPreserved":true,
+            "cursorPreserved":true,"cleanupVerified":true}));
+    }
+
     pub(super) fn document_readback_fixture() {
         // WPF exposes its native TextPattern provider. Classic EDIT does not
         // expose TextPattern on all supported Windows versions. No custom UIA
@@ -3000,7 +3140,12 @@ $window.Add_ContentRendered({
                     assert_eq!(receipt["dispatchPrimitiveAttempts"], usize::from(dispatch));
                     assert_eq!(receipt["dispatched"], dispatch);
                     assert_eq!(receipt["toggleSetAcknowledged"], dispatch);
-                    assert_eq!(receipt["toggleStateVerified"], dispatch);
+                    assert_eq!(receipt["toggleStateVerified"], dispatch, "section={section} requested={requested} result={result:?}");
+                    let samples = receipt["toggleReadbackSamples"].as_u64().unwrap();
+                    assert!((1..=26).contains(&samples), "{result:?}");
+                    if !dispatch { assert_eq!(samples, 1); }
+                    assert_eq!(receipt["toggleReadbackMaxSamples"], 26);
+                    assert_eq!(receipt["toggleReadbackBudgetMs"], 250);
                     assert_eq!(receipt["toggleAlreadySatisfied"], !dispatch);
                     assert_eq!(receipt["toggleStateAfter"], requested);
                     assert_eq!(receipt["targetIdentityMatched"], true, "section={section} requested={requested} result={result:?}");
@@ -3531,6 +3676,7 @@ $window.Add_ContentRendered({
     }
 
     pub(super) fn acceptance() {
+        window_bounds_fixture();
         document_readback_fixture();
         set_toggle_state_fixture();
         workflow_form_binding_fixture();

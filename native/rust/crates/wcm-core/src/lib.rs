@@ -84,10 +84,10 @@ mod tests {
     }
 
     #[test]
-    fn catalog_has_exact_40_tools_and_profile_gates() {
+    fn catalog_has_exact_41_tools_and_profile_gates() {
         let catalog = tool_catalog();
-        assert_eq!(catalog.len(), 40);
-        assert_eq!(DEFAULT_TOOL_NAMES.len(), 23);
+        assert_eq!(catalog.len(), 41);
+        assert_eq!(DEFAULT_TOOL_NAMES.len(), 24);
         assert_eq!(HIDDEN_TOOL_NAMES.len(), 15);
         assert_eq!(EXPLICIT_ENV_ONLY_TOOL_NAMES, &["audit.query", "isolation.session"]);
         let isolation = catalog.iter().find(|tool| tool.name == "isolation.session").unwrap();
@@ -112,11 +112,11 @@ mod tests {
             .as_str().unwrap().contains("non-DOM resolution scope"));
 
         let manual = RuntimeEnv::new();
-        assert_eq!(list_visible_tool_definitions(&manual).len(), 23);
+        assert_eq!(list_visible_tool_definitions(&manual).len(), 24);
 
         let mut desktop = RuntimeEnv::new();
         desktop.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "desktop-auto".to_string());
-        assert_eq!(list_visible_tool_definitions(&desktop).len(), 30);
+        assert_eq!(list_visible_tool_definitions(&desktop).len(), 31);
 
         let mut dev_auto = RuntimeEnv::new();
         dev_auto.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "dev-auto".to_string());
@@ -124,14 +124,14 @@ mod tests {
             .into_iter()
             .map(|t| t.name)
             .collect();
-        assert_eq!(dev_names.len(), 38);
+        assert_eq!(dev_names.len(), 39);
         assert!(!dev_names.contains(&"audit.query"));
         assert!(!dev_names.contains(&"isolation.session"));
 
         dev_auto.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".to_string(), "1".to_string());
-        assert_eq!(list_visible_tool_definitions(&dev_auto).len(), 39);
-        dev_auto.insert("WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION".to_string(), "1".to_string());
         assert_eq!(list_visible_tool_definitions(&dev_auto).len(), 40);
+        dev_auto.insert("WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION".to_string(), "1".to_string());
+        assert_eq!(list_visible_tool_definitions(&dev_auto).len(), 41);
     }
 
     #[test]

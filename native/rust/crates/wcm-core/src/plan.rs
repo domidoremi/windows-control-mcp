@@ -10,6 +10,25 @@ use crate::types::JsonObject;
 
 pub const WORKFLOW_MAX_STEPS: usize = 20;
 
+pub(crate) fn parse_window_bounds(args: &JsonObject) -> Result<[i32; 4], AutomationPlanError> {
+    if !args.get("windowHandleHash").and_then(Value::as_str).is_some_and(|hash| !hash.trim().is_empty()) {
+        return Err(AutomationPlanError::new("$.windowHandleHash", "window.setBounds requires a non-blank windowHandleHash."));
+    }
+    let mut bounds = [0; 4];
+    for (index, field) in ["left", "top", "width", "height"].into_iter().enumerate() {
+        let minimum = if index < 2 { i32::MIN } else { 1 };
+        bounds[index] = args.get(field).and_then(|value| integral_json_i64(value, i64::from(minimum)..=i64::from(i32::MAX)))
+            .ok_or_else(|| AutomationPlanError::new(format!("$.{field}"),
+                format!("window.setBounds.{field} must be an integer between {minimum} and {}.", i32::MAX)))? as i32;
+    }
+    for (origin, size, field) in [(bounds[0], bounds[2], "width"), (bounds[1], bounds[3], "height")] {
+        if origin.checked_add(size).is_none() {
+            return Err(AutomationPlanError::new(format!("$.{field}"), "Window right and bottom coordinates must fit i32."));
+        }
+    }
+    Ok(bounds)
+}
+
 pub(crate) fn validate_value_wait(args: &JsonObject) -> Result<(), AutomationPlanError> {
     let value_wait = args.get("condition").and_then(Value::as_str) == Some("uia_value_equals");
     match args.get("expectedValue") {
@@ -1489,6 +1508,17 @@ pub fn build_workflow_plan_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_bounds_parse_preserves_integral_coordinates_at_i32_edges() {
+        for (args, expected) in [
+            (json!({"windowHandleHash":"fixture","left":-100.0,"top":40.0,"width":800.0,"height":600.0}), [-100,40,800,600]),
+            (json!({"windowHandleHash":"fixture","left":i32::MIN,"top":0,"width":i32::MAX,"height":i32::MAX}), [i32::MIN,0,i32::MAX,i32::MAX]),
+            (json!({"windowHandleHash":"fixture","left":i32::MAX-1,"top":i32::MIN,"width":1,"height":1}), [i32::MAX-1,i32::MIN,1,1]),
+        ] {
+            assert_eq!(parse_window_bounds(args.as_object().unwrap()).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn stable_json_and_plan_id_are_key_order_independent() {

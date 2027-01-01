@@ -2087,10 +2087,24 @@ mod imp {
         strict_i32(value).map(ToggleState).filter(|state| toggle_state_name(*state).is_some())
     }
 
+    const TOGGLE_READBACK_BUDGET_MS: u64 = 250;
+    const TOGGLE_READBACK_MAX_SAMPLES: usize = 26;
+
+    #[cfg(test)]
     fn set_toggle_with_identity(
+        dispatch: &mut DispatchProgress, on: bool, matches: impl FnMut() -> bool,
+        sample: impl FnMut() -> Option<ToggleState>,
+        operation: impl FnOnce() -> Result<(), ProviderError>,
+    ) -> Result<JsonObject, ProviderError> {
+        set_toggle_with_identity_and_poll(dispatch, on, matches, sample, operation, |_| false)
+    }
+
+    fn set_toggle_with_identity_and_poll(
         dispatch: &mut DispatchProgress, on: bool, mut matches: impl FnMut() -> bool,
         mut sample: impl FnMut() -> Option<ToggleState>,
         operation: impl FnOnce() -> Result<(), ProviderError>,
+        // true requests an interval wait; false only rechecks the budget after identity COM calls.
+        mut wait_for_readback: impl FnMut(bool) -> bool,
     ) -> Result<JsonObject, ProviderError> {
         let matched = matches();
         let before = if matched { sample() } else { None };
@@ -2118,8 +2132,22 @@ mod imp {
             dispatch.call("TogglePattern.Toggle", true, operation).map(|()| JsonObject::new())
         };
         let acknowledged = !already_satisfied && result.is_ok();
-        let after = sample();
-        let matched = matches();
+        let mut after = sample();
+        let mut readback_samples = 1;
+        let mut matched = matches();
+        let opposite = if on { ToggleState_Off } else { ToggleState_On };
+        // Only an acknowledged mutation with a known opposite state can converge.
+        // Never mutate again, and never poll an unknown, mixed, failed or no-op result.
+        while acknowledged && matched && after == Some(opposite)
+            && readback_samples < TOGGLE_READBACK_MAX_SAMPLES && wait_for_readback(true)
+        {
+            // Waiting does not retain identity. Check again before entering the provider.
+            matched = matches();
+            if !matched || !wait_for_readback(false) { break; }
+            after = sample();
+            readback_samples += 1;
+            matched = matches();
+        }
         if !matched { result = Err(stale_window_read(result, "setToggleState")); }
         let out = match &mut result { Ok(out) => out, Err(error) => &mut error.payload };
         attach_set_toggle_readback(out, before.filter(|_| matched).and_then(toggle_state_name),
@@ -2129,6 +2157,9 @@ mod imp {
             out.insert("noOpReason".into(), json!("toggle_already_satisfied_at_precheck"));
         }
         out.insert("targetIdentityMatched".into(), json!(matched));
+        out.insert("toggleReadbackSamples".into(), json!(readback_samples));
+        out.insert("toggleReadbackMaxSamples".into(), json!(TOGGLE_READBACK_MAX_SAMPLES));
+        out.insert("toggleReadbackBudgetMs".into(), json!(TOGGLE_READBACK_BUDGET_MS));
         out.insert("targetIdentityCheckPhase".into(), json!(if already_satisfied { "after_read" } else { "after_dispatch" }));
         result
     }
@@ -2159,14 +2190,32 @@ mod imp {
                     .map_err(toggle_search_failure)?;
                 let pattern = unsafe { el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
                     .map_err(|_| uia_error("unsupported_target", "The UIA target does not expose TogglePattern.", "setToggleState"))?;
-                let mut out = set_toggle_with_identity(dispatch, on, || {
+                let sample_count = std::cell::Cell::new(0);
+                let readback_deadline = std::cell::Cell::new(None::<Instant>);
+                let mut out = set_toggle_with_identity_and_poll(dispatch, on, || {
                     TargetIdentity::capture(original.0) == Some(original.1)
                         && visual_target_by_hash(hash) == Some(original)
                         && element_runtime_id_hash(&el).ok().is_some_and(|id| id.eq_ignore_ascii_case(runtime_id))
-                }, || unsafe { el.GetCurrentPropertyValueEx(UIA_ToggleToggleStatePropertyId, true) }.ok()
-                    .as_ref().and_then(strict_toggle_state), || unsafe { pattern.Toggle() }
+                }, || {
+                    let state = unsafe { el.GetCurrentPropertyValueEx(UIA_ToggleToggleStatePropertyId, true) }.ok()
+                        .as_ref().and_then(strict_toggle_state);
+                    sample_count.set(sample_count.get() + 1);
+                    if sample_count.get() == 2 {
+                        // Begin the convergence budget only after the first after-sample.
+                        // COM calls themselves remain synchronous and are not hard-cancelled.
+                        readback_deadline.set(Some(Instant::now() + Duration::from_millis(TOGGLE_READBACK_BUDGET_MS)));
+                    }
+                    state
+                }, || unsafe { pattern.Toggle() }
                     .map_err(|error| uia_error("provider_unavailable",
-                        format!("TogglePattern.Toggle failed (HRESULT 0x{:08X}).", error.code().0 as u32), "setToggleState")))?;
+                        format!("TogglePattern.Toggle failed (HRESULT 0x{:08X}).", error.code().0 as u32), "setToggleState")), |wait| {
+                    let Some(deadline) = readback_deadline.get() else { return false; };
+                    if !wait { return Instant::now() <= deadline; }
+                    let interval = Duration::from_millis(10);
+                    if Instant::now() + interval > deadline { return false; }
+                    std::thread::sleep(interval);
+                    Instant::now() <= deadline
+                })?;
                 out.insert("ok".into(), json!(true));
                 out.insert("provider".into(), json!("windows-rust"));
                 out.insert("mode".into(), json!("rust-uia"));
@@ -4960,6 +5009,122 @@ mod imp {
             assert_eq!(error.payload["partialDispatchPossible"], true);
             assert_eq!(error.payload["toggleStateAfter"], "on");
             assert_eq!(error.payload["toggleStateVerified"], false);
+        }
+
+        #[test]
+        fn set_toggle_state_read_only_convergence_observes_delayed_success_without_retoggling() {
+            for on in [false, true] {
+                let expected = if on { ToggleState_On } else { ToggleState_Off };
+                let opposite = if on { ToggleState_Off } else { ToggleState_On };
+                let mut states = [Some(opposite), Some(opposite), Some(opposite), Some(expected)].into_iter();
+                let toggles = std::cell::Cell::new(0);
+                let waits = std::cell::Cell::new(0);
+                let out = observe_action(&JsonObject::new(), "uia-semantic", "uia_toggle_readback", |dispatch| {
+                    set_toggle_with_identity_and_poll(dispatch, on, || true, || states.next().unwrap(), || {
+                        toggles.set(toggles.get() + 1); Ok(())
+                    }, |wait| { if wait { waits.set(waits.get() + 1); } true })
+                }).unwrap();
+                assert_eq!(toggles.get(), 1);
+                assert_eq!(waits.get(), 2);
+                assert_eq!(out["toggleReadbackSamples"], 3);
+                assert_eq!(out["toggleStateAfter"], json!(toggle_state_name(expected)));
+                assert_eq!(out["toggleStateVerified"], true);
+                assert_eq!(out["toggleSetAcknowledged"], true);
+                assert_eq!(out["toggleAlreadySatisfied"], false);
+                assert_eq!(out["dispatchPrimitiveAttempts"], 1);
+            }
+        }
+
+        #[test]
+        fn set_toggle_state_read_only_convergence_exhaustion_keeps_last_opposite_sample() {
+            for wait_limit in [0, 2, 100] {
+                let waits = std::cell::Cell::new(0);
+                let out = observe_action(&JsonObject::new(), "uia-semantic", "uia_toggle_readback", |dispatch| {
+                    set_toggle_with_identity_and_poll(dispatch, true, || true, || Some(ToggleState_Off), || Ok(()), |wait| {
+                        if !wait { return true; }
+                        let allowed = waits.get() < wait_limit;
+                        waits.set(waits.get() + usize::from(allowed));
+                        allowed
+                    })
+                }).unwrap();
+                assert_eq!(out["toggleReadbackSamples"], 1 + wait_limit.min(25));
+                assert_eq!(out["toggleStateAfter"], "off");
+                assert_eq!(out["toggleStateVerified"], false);
+                assert_eq!(out["toggleSetAcknowledged"], true);
+                assert_eq!(out["dispatchPrimitiveAttempts"], 1);
+            }
+        }
+
+        #[test]
+        fn set_toggle_state_convergence_rechecks_budget_after_identity_before_another_sample() {
+            let mut states = [Some(ToggleState_Off), Some(ToggleState_Off)].into_iter();
+            let decisions = std::cell::Cell::new(0);
+            let out = observe_action(&JsonObject::new(), "uia-semantic", "uia_toggle_readback", |dispatch| {
+                set_toggle_with_identity_and_poll(dispatch, true, || true, || states.next().unwrap(), || Ok(()), |wait| {
+                    decisions.set(decisions.get() + 1);
+                    wait // Permit the interval, then model identity COM calls consuming the remaining budget.
+                })
+            }).unwrap();
+            assert_eq!(decisions.get(), 2);
+            assert_eq!(out["toggleReadbackSamples"], 1);
+            assert_eq!(out["toggleStateAfter"], "off");
+            assert_eq!(out["toggleSetAcknowledged"], true);
+            assert_eq!(out["toggleStateVerified"], false);
+        }
+
+        #[test]
+        fn set_toggle_state_convergence_stops_on_unknown_failed_ack_and_noop() {
+            for after in [None, Some(ToggleState_Indeterminate), Some(ToggleState(99))] {
+                let mut states = [Some(ToggleState_Off), Some(ToggleState_Off), after].into_iter();
+                let waits = std::cell::Cell::new(0);
+                let out = observe_action(&JsonObject::new(), "uia-semantic", "uia_toggle_readback", |dispatch| {
+                    set_toggle_with_identity_and_poll(dispatch, true, || true, || states.next().unwrap(), || Ok(()), |wait| {
+                        if wait { waits.set(waits.get() + 1); } true
+                    })
+                }).unwrap();
+                assert_eq!(waits.get(), 1);
+                assert_eq!(out["toggleReadbackSamples"], 2);
+                assert_eq!(out["toggleStateVerified"], false);
+            }
+            for (initial, acknowledged) in [(ToggleState_Off, false), (ToggleState_On, true)] {
+                let mut states = [Some(initial), Some(ToggleState_Off)].into_iter();
+                let result = observe_action(&JsonObject::new(), "uia-semantic", "uia_toggle_readback", |dispatch| {
+                    set_toggle_with_identity_and_poll(dispatch, true, || true, || states.next().unwrap(), || {
+                        assert!(!acknowledged, "no-op must not call Toggle");
+                        Err(uia_error("provider_unavailable", "controlled failure", "setToggleState"))
+                    }, |_| panic!("failed acknowledgement and no-op must not poll"))
+                });
+                let out = match result { Ok(out) => out, Err(error) => error.payload };
+                assert_eq!(out["toggleReadbackSamples"], 1);
+                assert_eq!(out["toggleStateVerified"], false);
+                assert_eq!(out["toggleSetAcknowledged"], false);
+            }
+        }
+
+        #[test]
+        fn set_toggle_state_convergence_identity_loss_revokes_content_and_retains_ack() {
+            for lost_at in [4, 5] {
+                let checks = std::cell::Cell::new(0);
+                let reads = std::cell::Cell::new(0);
+                let error = observe_action(&JsonObject::new(), "uia-semantic", "uia_toggle_readback", |dispatch| {
+                    set_toggle_with_identity_and_poll(dispatch, true, || {
+                        checks.set(checks.get() + 1); checks.get() < lost_at
+                    }, || {
+                        reads.set(reads.get() + 1);
+                        Some(if reads.get() < 3 { ToggleState_Off } else { ToggleState_On })
+                    }, || Ok(()), |_| true)
+                }).unwrap_err();
+                assert_eq!(error.code, "stale_target");
+                assert_eq!(reads.get(), if lost_at == 4 { 2 } else { 3 });
+                assert_eq!(error.payload["toggleStateBefore"], Value::Null);
+                assert_eq!(error.payload["toggleStateAfter"], Value::Null);
+                assert_eq!(error.payload["toggleStateVerified"], false);
+                assert_eq!(error.payload["toggleSetAcknowledged"], true);
+                assert_eq!(error.payload["dispatchPrimitiveAttempts"], 1);
+                assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], 1);
+                assert_eq!(error.payload["dispatched"], Value::Null);
+                assert_eq!(error.payload["partialDispatchPossible"], true);
+            }
         }
 
         #[test]

@@ -342,6 +342,42 @@ impl Runtime {
         }
     }
 
+    pub(super) fn window_set_bounds(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
+        self.window_set_bounds_with_provider(tool, started_at, args, window::window_set_bounds)
+    }
+
+    fn window_set_bounds_with_provider(
+        &self, tool: &ToolDefinition, started_at: i64, args: &JsonObject,
+        set: impl FnOnce(&str, i32, i32, i32, i32) -> Result<JsonObject, ProviderError>,
+    ) -> JsonObject {
+        let [left, top, width, height] = match crate::plan::parse_window_bounds(args) {
+            Ok(bounds) => bounds,
+            Err(error) => {
+                let mut result = self.validation_failure(tool, started_at, &error.message);
+                if let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut) {
+                    super::populate_pre_dispatch_validation_evidence(
+                        tool, &Value::Object(args.clone()), &error.input_path, evidence,
+                    );
+                }
+                return result;
+            }
+        };
+        let hash = args["windowHandleHash"].as_str().unwrap().trim();
+        match set(hash, left, top, width, height) {
+            Ok(payload) => {
+                // Geometry receipts contain no application text; retain the readback and
+                // dispatch evidence when workflows remove the direct-call data object.
+                let mut evidence = payload.clone();
+                evidence.insert("hostTransport".into(), json!("in-process"));
+                evidence.insert("nativeRuntime".into(), json!("rust"));
+                evidence.insert("nativeHostRoute".into(), json!(true));
+                success(tool, started_at, payload, evidence)
+            }
+            Err(error) => self.windows_provider_failure(tool, started_at, &error,
+                "Inspect the current window state with window.list. Do not restore, retry or adjust geometry automatically after an unconfirmed dispatch."),
+        }
+    }
+
     pub(super) fn window_focus(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
         let hash = match args.get("windowHandleHash") {
             Some(Value::String(raw)) if !raw.trim().is_empty() => raw.trim(),
@@ -1131,6 +1167,44 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_bounds_runtime_validates_before_provider_and_retains_dispatch_evidence() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("window.setBounds").unwrap();
+        let valid = json!({"windowHandleHash":" fixture ","left":-100,"top":40,"width":800,"height":600});
+        for (field, value) in [("width", json!(0)), ("left", json!(i32::MAX)),
+            ("height", json!(1.5)), ("top", json!("40")), ("windowHandleHash", json!(" "))] {
+            let mut args = valid.clone();
+            args[field] = value;
+            let result = runtime.window_set_bounds_with_provider(&tool, now_ms(), args.as_object().unwrap(),
+                |_,_,_,_,_| panic!("invalid geometry reached provider"));
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["evidence"]["dispatched"], false);
+            assert_eq!(result["evidence"]["boundsSetAcknowledged"], false);
+            assert_eq!(result["evidence"]["boundsVerified"], false);
+        }
+        for dispatched in [json!(true), Value::Null] {
+            let payload = json!({"dispatched":dispatched,"boundsSetAcknowledged":false,
+                "boundsMatched":true,"boundsVerified":false,"dpiContextRestored":true});
+            let result = runtime.window_set_bounds_with_provider(&tool, now_ms(), valid.as_object().unwrap(),
+                |hash,left,top,width,height| {
+                    assert_eq!((hash,left,top,width,height), ("fixture",-100,40,800,600));
+                    Err(ProviderError::new("provider_unavailable", "controlled setter failure", payload.as_object().unwrap().clone()))
+                });
+            assert_eq!(result["error"]["recoverable"], false);
+            assert_eq!(result["evidence"]["dispatched"], dispatched);
+            assert_eq!(result["evidence"]["boundsMatched"], true);
+            assert_eq!(result["evidence"]["boundsVerified"], false);
+        }
+        let result = runtime.window_set_bounds_with_provider(&tool, now_ms(), valid.as_object().unwrap(),
+            |_,_,_,_,_| Ok(json!({"dispatched":false,"boundsAlreadyMatched":true,
+                "boundsMatched":true,"boundsVerified":false,"verified":false}).as_object().unwrap().clone()));
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["data"]["boundsAlreadyMatched"], true);
+        assert_eq!(result["evidence"]["boundsAlreadyMatched"], true);
+        assert_eq!(result["evidence"]["verified"], false);
+    }
 
     fn window_list_payload(truncated: bool) -> JsonObject {
         json!({

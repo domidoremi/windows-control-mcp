@@ -221,6 +221,7 @@ pub(crate) fn copy_dispatch_and_readback(source: &JsonObject, destination: &mut 
         "toggleStateBefore", "toggleStateAfter", "toggleChangeObserved", "toggleChangeVerified",
         "expansionStateBefore", "expansionStateAfter", "expectedExpansionState",
         "expectedToggleState", "toggleSetAcknowledged", "toggleStateVerified", "toggleAlreadySatisfied",
+        "toggleReadbackSamples", "toggleReadbackMaxSamples", "toggleReadbackBudgetMs",
         "expansionAlreadySatisfied", "expansionSetAcknowledged",
         "expansionChangeObserved", "expansionVerified",
     ] {
