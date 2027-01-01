@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.84.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.85.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -258,11 +258,13 @@ UIA 文書では `{"targetId":"<targetId>","includeText":true,"textOffset":16384
 
 ### スクロールせずに位置を読み取る
 
-ウィンドウ範囲の UIA ターゲットに `target.read` を呼び出し、`{"targetId":"<targetId>","includeScroll":true,"evidenceLevel":"standard"}` を指定します。既定値は false です。DOM はページアクセス前に true を拒否します。ScrollPattern と保護されていないことの明示的な確認が必要です。スクロール、フォーカス、入力、キャプチャ API は呼び出しません。
+ウィンドウ範囲の UIA ターゲットまたは解決済み DOM 要素に `target.read` を呼び出し、`{"targetId":"<targetId>","includeScroll":true,"evidenceLevel":"standard"}` を指定します。既定値は false です。スクロール、フォーカス、入力、キャプチャ API は呼び出しません。UIA は ScrollPattern と保護されていないことの明示的な確認が必要です。
 
-`data.scrollValues[0]` に `horizontalScrollable`/`verticalScrollable`、位置の `horizontalPercent`/`verticalPercent`、表示割合の `horizontalViewSize`/`verticalViewSize` を返します。割合は 0–100 の有限値だけを受け付け、不明、無効値、NoScroll=-1 は null です。`horizontalAtStart`/`horizontalAtEnd` と縦軸の対応フィールドは、その軸が明示的にスクロール可能で割合が既知の場合だけ真偽値になります。スクロールできない軸を端点到達とは報告しません。
+UIA は `data.scrollValues[0]` に `horizontalScrollable`/`verticalScrollable`、位置の `horizontalPercent`/`verticalPercent`、表示割合の `horizontalViewSize`/`verticalViewSize` を返します。割合は 0–100 の有限値だけを受け付け、不明、無効値、NoScroll=-1 は null です。`horizontalAtStart`/`horizontalAtEnd` と縦軸の対応フィールドは、その軸が明示的にスクロール可能で割合が既知の場合だけ真偽値になります。スクロールできない軸を端点到達とは報告しません。
 
-`scrollObservation` は `not_requested`、`unsupported_pattern`、`protected_control`、`protection_unknown`、`read_failed`、`observed` を区別します。一部のプロパティが失敗しても既知の値は保持し、すべて不明なら read_failed です。`scrollReadAttempted` はプロパティの読み取り開始を示します。順次サンプルであり、原子的な状態や今後コンテンツが増えないことは保証しません。サンプルは要約、証拠、ワークフロー/再生レシートに含めず、識別子の不一致で破棄します。
+UIA の `scrollObservation` は `not_requested`、`unsupported_pattern`、`protected_control`、`protection_unknown`、`read_failed`、`observed` を区別します。一部のプロパティが失敗しても既知の値は保持し、すべて不明なら read_failed です。`scrollReadAttempted` はプロパティの読み取り開始を示します。順次サンプルであり、原子的な状態や今後コンテンツが増えないことは保証しません。サンプルは要約、証拠、ワークフロー/再生レシートに含めず、識別子の不一致で破棄します。
+
+DOM の `data.scrollValues[0]` は代わりに、生の `scrollLeft`、`scrollTop`、`scrollWidth`、`scrollHeight`、`clientWidth`、`clientHeight` と `unit="css_px"`、`scope="resolved_element"` を返します。解決済み要素自体だけを読み取り、スクロール可能な祖先やビューポートを自動選択しません。負数と小数のオフセットを保持し、RTL／逆方向レイアウトでも割合、スクロール可否、開始／終了フラグを導出しません。`documentElement`、`body`、input/textarea/select/option/iframe、編集可能領域、非 HTMLElement は `scrollObservation=unsupported_control` を返します。レイアウトボックスがなければ `no_layout_box`、無効な指標なら `read_failed` とし、部分値やゼロの代入は返しません。六つの有限値は要求されたフォーム／本文状態と同じページ評価で採取し、直接の standard/debug `data.scrollValues` のみに含めます。evidence、要約、監査、ターゲットキャッシュ、ワークフロー／再生レシートには含めません。対象消失、読み取り失敗、期限超過では破棄し、スクロール、書き込み、フォーカス、フォールバックは行いません。
 
 ### DOM 候補の検出
 
@@ -292,7 +294,7 @@ UIA 文書では `{"targetId":"<targetId>","includeText":true,"textOffset":16384
 
 記事領域や状態メッセージを読むには、解決済み DOM target ID に対して `target.read` を呼び出し、`includeText=true` と `evidenceLevel="standard"` を指定します。`textScope` は省略または `document` のみで、ページ全体ではなく解決済み HTMLElement の部分木を意味します。`data.texts[0].text` はフィルター済みテキストノードを DOM 順に返し、空でないノード間に改行を挿入して元の空白を保持します。ブラウザーのレイアウト、ビューポート内表示、非遮蔽の証明ではありません。iframe／shadow tree、HTML、属性、CSS 生成文字は読みません。
 
-input/textarea/select/option、編集可能領域、script/style/template/noscript/iframe、および `hidden`、`display:none`、`visibility:hidden/collapse` の部分木を除外し、ルートの祖先も検査します。読めないルートは `unsupported_control` または `hidden_control` として本文なしで返します。フォーム値は読まず、`includeValue` は独立です。`maxChars` は挿入改行を含む Unicode スカラー数です。`textTruncated=true` は追加文字の検出を、`textScanComplete=false` は未走査部分の存在を示します。本文サンプラーは祖先を含む最大 2048 ノード、祖先と部分木それぞれ深さ 64 を上限とします。この上限は既存のロケーター照合やブラウザー全体の実行を制限しません。走査上限では `textObservation=incomplete` として部分本文を破棄します。完全な空サンプルは空文字を返します。`textObservation`、`textReturnedChars`、`textTruncated`、`textScanComplete` を確認してください。本文は evidence・要約・監査・ターゲットキャッシュ・ワークフロー／再生レシートに含みません。DOM は `textScope=selection`、`includeRangeValue=true`、`includeScroll=true` をページアクセス前に拒否します。
+input/textarea/select/option、編集可能領域、script/style/template/noscript/iframe、および `hidden`、`display:none`、`visibility:hidden/collapse` の部分木を除外し、ルートの祖先も検査します。読めないルートは `unsupported_control` または `hidden_control` として本文なしで返します。フォーム値は読まず、`includeValue` は独立です。`maxChars` は挿入改行を含む Unicode スカラー数です。`textTruncated=true` は追加文字の検出を、`textScanComplete=false` は未走査部分の存在を示します。本文サンプラーは祖先を含む最大 2048 ノード、祖先と部分木それぞれ深さ 64 を上限とします。この上限は既存のロケーター照合やブラウザー全体の実行を制限しません。走査上限では `textObservation=incomplete` として部分本文を破棄します。完全な空サンプルは空文字を返します。`textObservation`、`textReturnedChars`、`textTruncated`、`textScanComplete` を確認してください。本文は evidence・要約・監査・ターゲットキャッシュ・ワークフロー／再生レシートに含みません。DOM は `textScope=selection` と `includeRangeValue=true` をページアクセス前に拒否します。`includeScroll` は上記の要素指標を独立に要求します。
 
 `timeoutMs` は `min(timeoutMs,2500)` ミリ秒のクライアント CDP I/O 予算です。リモート JavaScript の停止やブラウザー実行の厳密な期限は保証しません。期限後のサンプルは破棄します。ワークフローの `targetFromStep` も同じ制約で DOM 解決元を受け付けます。リプレイは再検索せず、値本文を保持しない過去のレシートを返します。
 
@@ -404,7 +406,7 @@ Toggle の応答確認後に明確な反対状態を読んだ場合、10 ms 間�
 }
 ```
 
-プレビューは `targetBindings: {"1":0,"2":0,"3":0}` を返し、コントロールの解決やキャッシュの読み取りを行いません。インデックスは 0 始まりで、待機や操作ではなく、前の `target.resolve` のみを参照できます。読み取り元は DOM またはウィンドウ範囲の UIA ターゲットとし、UIA は直接指定または既存のウィンドウ・セッションのステップ参照で範囲を指定します。DOM はフィルター済み document 本文に対応し、実行前に `textScope=selection`、`includeRangeValue=true`、`includeScroll=true` を拒否します。操作には既存のルート・識別・権限チェックが適用され、参照による権限やフォールバックの追加はありません。後続の読み取りは独立した観測で、操作の成功を自動検証しません。
+プレビューは `targetBindings: {"1":0,"2":0,"3":0}` を返し、コントロールの解決やキャッシュの読み取りを行いません。インデックスは 0 始まりで、待機や操作ではなく、前の `target.resolve` のみを参照できます。読み取り元は DOM またはウィンドウ範囲の UIA ターゲットとし、UIA は直接指定または既存のウィンドウ・セッションのステップ参照で範囲を指定します。DOM はフィルター済み document 本文と生の要素スクロール指標に対応し、実行前に `textScope=selection` と `includeRangeValue=true` を拒否します。操作には既存のルート・識別・権限チェックが適用され、参照による権限やフォールバックの追加はありません。後続の読み取りは独立した観測で、操作の成功を自動検証しません。
 
 フォーム操作では `WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS=1` または対象操作を含むプロファイルを有効にします。`action.setValue` と `action.select` は DOM または UIA の解決元を参照する `targetFromStep` と文字列 `value` を受け付けます。setValue の空文字列は編集可能なコントロールを空にします。DOM は一意で完全一致する選択肢の値、UIA コンテナーは一意で完全一致する項目名を使います。無効／読み取り専用、識別確認、読み戻しの既存チェックは維持されます。未有効の操作やパッチ後の不正な引数は全ステップの実行前に計画を拒否します。
 

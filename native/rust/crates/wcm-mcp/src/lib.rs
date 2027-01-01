@@ -1454,7 +1454,7 @@ mod tests {
             (json!({"includeText":true,"textScope":"document","maxChars":3}), None),
             (json!({"includeText":true,"textScope":"selection"}), Some("textScope")),
             (json!({"includeText":true,"includeRangeValue":true}), Some("includeRangeValue")),
-            (json!({"includeText":true,"includeScroll":true}), Some("includeScroll")),
+            (json!({"includeText":true,"includeScroll":true}), None),
             (json!({"includeText":null}), Some("includeText")),
         ] {
             for dry_run in [false, true] {
@@ -1485,7 +1485,7 @@ mod tests {
     }
 
     #[test]
-    fn target_read_scroll_workflow_rejects_dom_and_invalid_patches_before_dispatch() {
+    fn target_read_scroll_workflow_accepts_dom_and_rejects_invalid_final_flags_before_dispatch() {
         let mut env = RuntimeEnv::new();
         for (key, value) in [("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW", "1"),
             ("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER", "1"), ("WINDOWS_CONTROL_MCP_ENABLE_AUDIT", "0")] {
@@ -1494,22 +1494,30 @@ mod tests {
         let runtime = Runtime::new(env);
         let server = Server::new(&runtime);
         for (kind, include, valid) in [("uia", json!(true), true), ("dom", json!(false), true),
-            ("dom", json!(true), false), ("uia", Value::Null, false)] {
+            ("dom", json!(true), true), ("uia", Value::Null, false),
+            ("dom", Value::Null, false), ("dom", json!(1), false)] {
             for preview in [false, true] {
                 if valid && !preview { continue; }
-                let response = server.handle(json!(1), "tools/call", &json!({"name":"workflow.run",
-                    "arguments":{"dryRun":preview,"steps":[
+                for patched in [false, true] {
+                    let mut arguments = json!({"dryRun":preview,"steps":[
                         {"tool":"target.resolve","arguments":if kind == "dom" {json!({"kind":"dom","query":{"selector":"#fixture"}})}
                             else {json!({"kind":"uia","windowHandleHash":"fixture"})}},
-                        {"tool":"target.read","targetFromStep":0,"arguments":{"includeScroll":false}}],
-                        "recoveryPatches":[{"stepIndex":1,"arguments":{"includeScroll":include}}]}}));
-                let result = &response["result"]["structuredContent"];
-                assert_eq!(result["ok"], valid, "{result}");
-                assert_eq!(result["evidence"]["stepsRun"], 0);
-                assert_eq!(result["evidence"]["dispatched"], false);
-                if !valid {
-                    assert_eq!(result["error"]["code"], "validation_failed");
-                    assert_eq!(result["evidence"]["inputPath"], "$.steps[1].arguments.includeScroll");
+                        {"tool":"target.read","targetFromStep":0,"arguments":{"includeScroll":false}}]});
+                    if patched {
+                        arguments["recoveryPatches"] = json!([{"stepIndex":1,"arguments":{"includeScroll":include}}]);
+                    } else {
+                        arguments["steps"][1]["arguments"]["includeScroll"] = include.clone();
+                    }
+                    let response = server.handle(json!(1), "tools/call", &json!({"name":"workflow.run",
+                        "arguments":arguments}));
+                    let result = &response["result"]["structuredContent"];
+                    assert_eq!(result["ok"], valid, "{result}");
+                    assert_eq!(result["evidence"]["stepsRun"], 0);
+                    assert_eq!(result["evidence"]["dispatched"], false);
+                    if !valid {
+                        assert_eq!(result["error"]["code"], "validation_failed");
+                        assert_eq!(result["evidence"]["inputPath"], "$.steps[1].arguments.includeScroll");
+                    }
                 }
             }
         }

@@ -732,12 +732,12 @@ impl Runtime {
         let include_scroll = args["includeScroll"].as_bool().unwrap_or(false);
         let dom = target.get("kind").and_then(Value::as_str) == Some("dom");
         if dom {
-            for (field, requested) in [("textScope", selection), ("includeRangeValue", include_range_value), ("includeScroll", include_scroll), ("textOffset", args.get("textOffset").is_some())] {
+            for (field, requested) in [("textScope", selection), ("includeRangeValue", include_range_value), ("textOffset", args.get("textOffset").is_some())] {
                 if requested {
                     evidence.insert("inputPath".into(), json!(format!("$.{field}")));
                     return failure(tool, started_at, "validation_failed",
-                        "DOM target.read supports form state and optional value or document text only.",
-                        "Omit textOffset; use textScope=document and omit includeRangeValue/includeScroll or set them to false.", evidence, false);
+                        "DOM target.read supports form state, optional value, document text and element scroll metrics.",
+                        "Omit textOffset; use textScope=document and omit includeRangeValue or set it to false.", evidence, false);
                 }
             }
         } else if target.get("kind").and_then(Value::as_str) != Some("uia")
@@ -6203,7 +6203,7 @@ mod tests {
             "selector":"#entry","text":"","role":""});
         runtime.set_target("dom", target.as_object().unwrap().clone());
         let stored_at = runtime.cached_target("dom").unwrap().stored_at;
-        for field in ["includeRangeValue", "includeScroll"] {
+        for field in ["includeRangeValue"] {
             let result = runtime.target_read(&tool, 0, &json!({"targetId":"dom",(field):true}),
                 |_,_,_,_,_,_,_,_,_| panic!("unsupported DOM content reached provider"));
             assert_eq!(result["error"]["code"], "validation_failed");
@@ -6211,26 +6211,40 @@ mod tests {
             assert_eq!(result["evidence"]["liveReadAttempted"], false);
         }
         let result = runtime.target_read(&tool, 0, &json!({"targetId":"dom","includeValue":true,
-            "includeText":true,"includeRangeValue":false,"maxChars":3,"timeoutMs":100}),
+            "includeText":true,"includeRangeValue":false,"includeScroll":true,"maxChars":3,"timeoutMs":100}),
             |actual, value, text, selection, range, scroll, limit, timeout, offset| {
                 assert_eq!(actual, target.as_object().unwrap()); assert_eq!(offset, 0);
-                assert_eq!((value,text,selection,range,scroll,limit,timeout), (true,true,false,false,false,3,100));
+                assert_eq!((value,text,selection,range,scroll,limit,timeout), (true,true,false,false,true,3,100));
                 Ok(json!({"provider":"dom","identitySemantics":"locator_requery",
                     "isEnabled":true,"valueObservation":"observed","values":[{"text":"私密🪟"}],
-                    "textObservation":"observed","texts":[{"text":"正文🪟"}]}).as_object().unwrap().clone())
+                    "textObservation":"observed","texts":[{"text":"正文🪟"}],
+                    "scrollReadAttempted":true,"scrollObservation":"observed",
+                    "scrollValues":[{"unit":"css_px","scope":"resolved_element","scrollLeft":-47.125,"scrollTop":73.625,
+                        "scrollWidth":840.0,"scrollHeight":1200.0,"clientWidth":420.0,"clientHeight":300.0}]}).as_object().unwrap().clone())
             });
         assert_eq!(result["ok"], true);
         assert_eq!(result["data"]["values"], json!([{"text":"私密🪟"}]));
         assert_eq!(result["data"]["texts"], json!([{"text":"正文🪟"}]));
+        assert_eq!(result["data"]["includeScroll"], true);
+        assert_eq!(result["data"]["scrollValues"][0]["scrollLeft"], -47.125);
+        assert_eq!(result["data"]["scrollValues"][0]["scrollTop"], 73.625);
+        assert_eq!(result["evidence"]["scrollReadAttempted"], true);
+        assert_eq!(result["evidence"]["scrollObservation"], "observed");
+        assert!(result["evidence"].get("scrollValues").is_none());
         assert_eq!(result["evidence"]["identitySemantics"], "locator_requery");
         assert_eq!(result["evidence"]["dispatched"], false);
         assert!(!serde_json::to_string(&result["evidence"]).unwrap().contains("私密"));
         assert!(!serde_json::to_string(&result["evidence"]).unwrap().contains("正文"));
+        assert!(!serde_json::to_string(&result["evidence"]).unwrap().contains("-47.125"));
+        assert!(!serde_json::to_string(&result["evidence"]).unwrap().contains("73.625"));
         let summary = crate::result::apply_evidence_level(result, None, None);
         assert!(!serde_json::to_string(&summary).unwrap().contains("私密"));
         assert!(!serde_json::to_string(&summary).unwrap().contains("正文"));
+        assert!(!serde_json::to_string(&summary).unwrap().contains("-47.125"));
+        assert!(!serde_json::to_string(&summary).unwrap().contains("73.625"));
         assert_eq!(summary["summary"]["textsCount"], 1);
         assert_eq!(summary["summary"]["valuesCount"], 1);
+        assert_eq!(summary["summary"]["scrollValuesCount"], 1);
         assert_eq!(runtime.cached_target("dom").unwrap().stored_at, stored_at);
         assert_eq!(runtime.get_target("dom").unwrap(), target.as_object().unwrap().clone());
     }
