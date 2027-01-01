@@ -231,7 +231,7 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 {"condition":"uia_expansion_state","expectedExpansionState":"expanded","windowHandleHash":"<windowHandleHash>","query":{"automationId":"FolderNode"},"timeoutMs":3000,"evidenceLevel":"standard"}
 ```
 
-この条件だけが `expectedExpansionState` を必須として受け付けます。値は `collapsed`、`expanded`、`partiallyExpanded`、`leafNode` です。ウィンドウ範囲とコントロールセレクターが必要です。毎回 `CurrentExpandCollapseState` を読み取り、pattern 不在、不明な値、読み取り失敗、ウィンドウ同一性の喪失で停止します。完全な検索でコントロールが未検出の場合や、有効な状態が一致しない場合は待機を続けます。展開操作とは異なり、読み取り専用の待機では `leafNode` と照合できます。
+この条件だけが `expectedExpansionState` を必須として受け付けます。値は `collapsed`、`expanded`、`partiallyExpanded`、`leafNode` です。ウィンドウ範囲とコントロールセレクターが必要です。毎回 `GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true)` の厳密な `VT_I4` を要求し、UIA の既定値への置換を拒否します。pattern 不在、不明な値、読み取り失敗、ウィンドウ同一性の喪失で停止します。完全な検索でコントロールが未検出の場合や、有効な状態が一致しない場合は待機を続けます。展開操作とは異なり、読み取り専用の待機では `leafNode` と照合できます。
 
 一致時は `conditionVerified=true`、`verified=false`、`dispatched=false` を返し、先行操作との因果関係は検証しません。`expansionStateObservation` に診断を保持します。入力、画像取得、ウィンドウ復帰は行いません。任意のネイティブ UIA セッションでは展開属性通知で独立読み取りを起こし、定期再確認も行います。通知自体は状態を検証せず、イベントキューを消費しません。同期 COM が期限を超える場合も、遅れて一致した状態では成功しません。ワークフローのウィンドウ／セッション参照と `automation.step.verify.expected`（`query.windowHandleHash` が必要）にも対応します。再実行は過去の結果を返し、読み取りを繰り返しません。
 

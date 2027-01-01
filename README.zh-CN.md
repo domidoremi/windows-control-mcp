@@ -231,7 +231,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 {"condition":"uia_expansion_state","expectedExpansionState":"expanded","windowHandleHash":"<windowHandleHash>","query":{"automationId":"FolderNode"},"timeoutMs":3000,"evidenceLevel":"standard"}
 ```
 
-仅此条件要求并接受 `expectedExpansionState`，值为 `collapsed`、`expanded`、`partiallyExpanded` 或 `leafNode`；必须限定窗口并提供控件选择器。每次观察读取 `CurrentExpandCollapseState`。缺少 pattern、未知值、读取失败或窗口身份丢失时立即停止；完整搜索未找到控件或有效状态不匹配时继续等待。与展开动作不同，只读等待允许匹配 `leafNode`。
+仅此条件要求并接受 `expectedExpansionState`，值为 `collapsed`、`expanded`、`partiallyExpanded` 或 `leafNode`；必须限定窗口并提供控件选择器。每次观察要求 `GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true)` 返回严格的 `VT_I4`，拒绝 UIA 默认值替代。缺少 pattern、未知值、读取失败或窗口身份丢失时立即停止；完整搜索未找到控件或有效状态不匹配时继续等待。与展开动作不同，只读等待允许匹配 `leafNode`。
 
 匹配只设置 `conditionVerified=true`，`verified=false`、`dispatched=false`，不证明先前动作导致该状态。`expansionStateObservation` 保留读取诊断。不派发输入、不截图、不唤醒窗口。可选原生 UIA 会话使用展开属性通知唤醒独立读取，并保留周期检查；通知本身不验证状态，也不消费事件队列。同步 COM 可能超过截止时间，但迟到匹配不能成功。该条件也支持工作流窗口／会话绑定和 `automation.step.verify.expected`（必须提供 `query.windowHandleHash`）；重放返回历史结果，不重新读取。
 

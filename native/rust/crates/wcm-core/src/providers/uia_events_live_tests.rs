@@ -124,6 +124,8 @@ impl IRawElementProviderSimple_Impl for FixtureProvider_Impl {
             Ok(VARIANT::from(offscreen))
         } else if property == UIA_IsPasswordPropertyId {
             Ok(VARIANT::from(false))
+        } else if property == UIA_ExpandCollapseExpandCollapseStatePropertyId {
+            self.ExpandCollapseState().map(|state| VARIANT::from(state.0))
         } else {
             Ok(VARIANT::default())
         }
@@ -1295,7 +1297,7 @@ fn native_expansion_wait_reads_four_states_and_rechecks_signals_without_dispatch
         assert_eq!(payload["matched"], matched);
         assert_eq!(payload["uiaStateIdentityMatched"], true);
         assert_eq!(payload["expansionStateObservation"]["method"],
-            "IUIAutomationExpandCollapsePattern.CurrentExpandCollapseState");
+            "IUIAutomationElement.GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true)");
         assert_eq!(payload["expansionStateObservation"]["readAttempted"], true);
         assert_eq!(payload["expansionStateObservation"]["readCompleted"], true);
         assert_eq!(payload["expansionStateObservation"]["hresult"], Value::Null);
@@ -1384,11 +1386,10 @@ fn native_expansion_wait_reads_four_states_and_rechecks_signals_without_dispatch
         assert_eq!(mismatch["evidence"]["lastObservation"]["observationCompleted"], true);
 
         args["timeoutMs"] = json!(3000);
-        {
-            // Inject unknown raw states at the reader boundary in its unit test,
-            // rather than relying on native UIA to preserve invalid provider enums.
-            fixture.state.expansion_read_error.store(true, Ordering::Release);
-            fixture.state.expansion_state.store(ExpandCollapseState_Collapsed.0, Ordering::Release);
+        args["expectedExpansionState"] = json!("leafNode");
+        for read_error in [true, false] {
+            fixture.state.expansion_read_error.store(read_error, Ordering::Release);
+            fixture.state.expansion_state.store(if read_error { ExpandCollapseState_Collapsed.0 } else { 99 }, Ordering::Release);
             let unavailable = runtime.run_tool("observe.waitFor", &args);
             assert_eq!(unavailable["error"]["code"], "provider_unavailable", "{unavailable:?}");
             let evidence = &unavailable["evidence"];
@@ -1397,12 +1398,15 @@ fn native_expansion_wait_reads_four_states_and_rechecks_signals_without_dispatch
             assert_eq!(evidence["expansionState"], Value::Null);
             assert_eq!(evidence["expansionStateObservation"]["readAttempted"], true);
             assert!(evidence["expansionStateObservation"]["error"].as_str().is_some_and(|error| !error.is_empty()));
-            assert_eq!(evidence["expansionStateObservation"]["readCompleted"], false);
-            assert!(evidence["expansionStateObservation"]["hresult"].as_i64().is_some());
+            if read_error {
+                // UIA can expose a reserved unsupported value instead of the provider's HRESULT.
+                assert_eq!(evidence["expansionStateObservation"]["readCompleted"], false);
+            }
             check_read_only(evidence);
         }
         fixture.state.expansion_read_error.store(false, Ordering::Release);
         fixture.state.expansion_state.store(ExpandCollapseState_Expanded.0, Ordering::Release);
+        args["expectedExpansionState"] = json!("expanded");
         let late_hold = Duration::from_millis(1200);
         let release = fixture.delay_next_expansion_read(late_hold);
         args["timeoutMs"] = json!(800);

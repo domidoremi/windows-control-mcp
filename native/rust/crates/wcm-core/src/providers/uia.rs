@@ -69,7 +69,7 @@ mod imp {
         SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
         SafeArrayUnaccessData,
     };
-    use windows::Win32::System::Variant::{VARIANT, VT_BOOL};
+    use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_I4};
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, ExpandCollapseState, ExpandCollapseState_LeafNode,
         ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
@@ -82,6 +82,7 @@ mod imp {
         UIA_CONTROLTYPE_ID, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
         UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
         UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
+        UIA_ExpandCollapseExpandCollapseStatePropertyId,
         UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
         UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
         UIA_IsSelectionItemPatternAvailablePropertyId,
@@ -1567,13 +1568,19 @@ mod imp {
             Ok(())
         }
 
-        fn complete_expansion(&mut self, result: windows::core::Result<ExpandCollapseState>) -> Result<(), ProviderError> {
+        fn complete_expansion(&mut self, result: windows::core::Result<VARIANT>) -> Result<(), ProviderError> {
             self.read_attempted = true;
-            let state = result.map_err(|error| self.failed("CurrentExpandCollapseState", error))?;
+            let value = result.map_err(|error| self.failed("GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true)", error))?;
+            let state = (value.vt() == VT_I4).then(|| i32::try_from(&value).ok()).flatten();
+            let Some(state) = state.map(ExpandCollapseState) else {
+                let message = "UIA ExpandCollapse.ExpandCollapseState is unsupported or did not return a VT_I4.";
+                self.error = Some(message.into());
+                return Err(uia_error("provider_unavailable", message, self.property.action()));
+            };
             self.read_completed = true;
             self.raw_state = Some(state.0);
             if expansion_name(state).is_none() {
-                let message = format!("CurrentExpandCollapseState returned an unknown state: {}.", state.0);
+                let message = format!("ExpandCollapse.ExpandCollapseState returned an unknown state: {}.", state.0);
                 self.error = Some(message.clone());
                 return Err(uia_error("provider_unavailable", message, self.property.action()));
             }
@@ -1658,11 +1665,13 @@ mod imp {
                     });
                 }
                 if matches!(observation.property, StateProperty::Expansion) {
-                    let pattern = unsafe {
+                    let _pattern = unsafe {
                         resolved.element.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
                     }.map_err(|error| observation.failed("GetCurrentPatternAs(IUIAutomationExpandCollapsePattern)", error))?;
-                    observation.read_attempted = true;
-                    return observation.complete_expansion(unsafe { pattern.CurrentExpandCollapseState() });
+                    // Ignore UIA's default LeafNode when the provider has no usable state.
+                    return observation.complete_expansion(unsafe {
+                        resolved.element.GetCurrentPropertyValueEx(UIA_ExpandCollapseExpandCollapseStatePropertyId, true)
+                    });
                 }
                 let pattern = unsafe {
                     resolved
@@ -4080,14 +4089,14 @@ mod imp {
                 (ExpandCollapseState_LeafNode, "leafNode"),
             ] {
                 let mut observation = StateObservation { property: StateProperty::Expansion, ..Default::default() };
-                observation.complete_expansion(Ok(state)).unwrap();
+                observation.complete_expansion(Ok(VARIANT::from(state.0))).unwrap();
                 let payload = finish_state_read(Ok(state_payload(true)), &observation, 11).unwrap();
                 assert_eq!(payload["action"], "read_expansion_state");
                 assert_eq!(payload["expansionState"], expected);
                 assert_eq!(payload["observationCompleted"], true);
                 assert_eq!(payload["observationStatus"], "state_read");
                 assert_eq!(payload["expansionStateObservation"], json!({
-                    "method":"IUIAutomationExpandCollapsePattern.CurrentExpandCollapseState",
+                    "method":"IUIAutomationElement.GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true)",
                     "readAttempted":true, "readCompleted":true, "rawState":state.0,
                     "hresult":null, "error":null, "elapsedMs":11,
                 }));
@@ -4101,7 +4110,7 @@ mod imp {
         #[test]
         fn expansion_state_reader_rejects_unknown_state_without_confirming_an_observation() {
             let mut observation = StateObservation { property: StateProperty::Expansion, ..Default::default() };
-            let mut error = observation.complete_expansion(Ok(ExpandCollapseState(99))).unwrap_err();
+            let mut error = observation.complete_expansion(Ok(VARIANT::from(99i32))).unwrap_err();
             error.payload.extend(state_payload(true));
             let error = finish_state_read(Err(error), &observation, 11).unwrap_err();
             assert_eq!(error.code, "provider_unavailable");
@@ -4114,6 +4123,24 @@ mod imp {
             assert_eq!(error.payload["observationCompleted"], false);
             assert_eq!(error.payload["observationStatus"], "unavailable");
             assert_state_read_only(&error.payload);
+        }
+
+        #[test]
+        fn expansion_state_reader_rejects_unavailable_and_coercible_non_integer_properties() {
+            for value in [VARIANT::default(), VARIANT::from(false), VARIANT::from(3i64),
+                VARIANT::from(3.0f64), VARIANT::from("3")] {
+                let mut observation = StateObservation { property: StateProperty::Expansion, ..Default::default() };
+                let mut error = observation.complete_expansion(Ok(value)).unwrap_err();
+                error.payload.extend(state_payload(true));
+                let error = finish_state_read(Err(error), &observation, 11).unwrap_err();
+                assert_eq!(error.code, "provider_unavailable");
+                assert_eq!(error.payload["expansionState"], Value::Null);
+                assert_eq!(error.payload["expansionStateObservation"]["readAttempted"], true);
+                assert_eq!(error.payload["expansionStateObservation"]["readCompleted"], false);
+                assert_eq!(error.payload["expansionStateObservation"]["rawState"], Value::Null);
+                assert_eq!(error.payload["observationCompleted"], false);
+                assert_state_read_only(&error.payload);
+            }
         }
 
         #[test]
@@ -4137,7 +4164,7 @@ mod imp {
                 assert_eq!(payload["expansionStateObservation"]["readCompleted"], false);
                 assert_eq!(payload["expansionStateObservation"]["rawState"], Value::Null);
                 assert!(payload["expansionStateObservation"]["error"].as_str().unwrap().contains(
-                    if getter_read { "CurrentExpandCollapseState" } else { "GetCurrentPatternAs" }
+                    if getter_read { "GetCurrentPropertyValueEx" } else { "GetCurrentPatternAs" }
                 ));
                 assert_eq!(payload["observationCompleted"], false);
                 assert_state_read_only(&payload);
@@ -4147,7 +4174,7 @@ mod imp {
         #[test]
         fn expansion_state_reader_identity_loss_revokes_target_and_state_but_keeps_diagnostics() {
             let mut observation = StateObservation { property: StateProperty::Expansion, ..Default::default() };
-            observation.complete_expansion(Ok(ExpandCollapseState_Expanded)).unwrap();
+            observation.complete_expansion(Ok(VARIANT::from(ExpandCollapseState_Expanded.0))).unwrap();
             for operation_failed in [false, true] {
                 let payload = state_payload(false);
                 let result = if operation_failed {
@@ -5390,7 +5417,7 @@ impl StateProperty {
     fn method(self) -> &'static str {
         match self {
             Self::Toggle => "IUIAutomationTogglePattern.CurrentToggleState",
-            Self::Expansion => "IUIAutomationExpandCollapsePattern.CurrentExpandCollapseState",
+            Self::Expansion => "IUIAutomationElement.GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true)",
             Self::Enabled => "IUIAutomationElement.GetCurrentPropertyValueEx(IsEnabled, true)",
             Self::Offscreen => "IUIAutomationElement.GetCurrentPropertyValueEx(IsOffscreen, true)",
             Self::Selected => "IUIAutomationElement.GetCurrentPropertyValueEx(SelectionItem.IsSelected, true)",
