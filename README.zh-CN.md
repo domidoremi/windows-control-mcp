@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.81.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.82.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -190,6 +190,8 @@ UIA 客户端在访问控件前禁用并确认 `AutoSetFocus`。客户端创建�
 每次调用都会重新扫描实时 UIA 树，界面变化可能导致跨页重复或遗漏。跳过的控件仍计入时间和遍历预算。`data.searchComplete` 只说明本次扫描是否完成，不表示已返回跳过的控件。若为 `false`，即使没有 `nextOffset`，也不能据此断定未列出的控件不存在。
 
 控件受保护或保护状态未知时，`labelsOmitted` 说明省略 `name` 和 `automationId` 的原因。超过 128 个字符的标签只返回 `namePreview` 或 `automationIdPreview`，不能将预览前缀用作精确选择器。
+
+`target.list` 还返回 `SelectionItem.IsSelected` 的 `isSelected` 快照，不执行选择。可用 `{"windowHandleHash":"<windowHandleHash>","controlType":"TabItem","isSelected":true,"evidenceLevel":"standard"}` 查找已选中的标签页。`false` 仅匹配已知未选中的项；不支持或不可读的状态仍为 `null`，不视为 false。选择、启用和离屏筛选均在分页前执行；候选项的所需状态未知时以 `state_unknown` 停止本页，不返回续页。
 
 ## 设置窗口位置和尺寸
 

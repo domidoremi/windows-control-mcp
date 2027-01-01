@@ -16,6 +16,7 @@ pub(crate) struct ControlFilter<'a> {
     pub exact_name: bool,
     pub is_enabled: Option<bool>,
     pub is_offscreen: Option<bool>,
+    pub is_selected: Option<bool>,
 }
 
 fn attach_scroll_item_readback(
@@ -360,7 +361,7 @@ mod imp {
     }
 
     // Unsupported properties can be reserved COM objects. Do not coerce them or
-    // accept UIA defaults as observations of a disabled or on-screen control.
+    // accept UIA defaults as observations of a disabled, on-screen or unselected control.
     fn strict_bool(value: VARIANT) -> Option<bool> {
         if value.vt() != VT_BOOL {
             return None;
@@ -371,6 +372,11 @@ mod imp {
     const CONTROL_FLAGS: [(&str, UIA_PROPERTY_ID); 2] = [
         ("isEnabled", UIA_IsEnabledPropertyId),
         ("isOffscreen", UIA_IsOffscreenPropertyId),
+    ];
+
+    const LIST_CONTROL_FLAGS: [(&str, UIA_PROPERTY_ID); 3] = [
+        CONTROL_FLAGS[0], CONTROL_FLAGS[1],
+        ("isSelected", UIA_SelectionItemIsSelectedPropertyId),
     ];
 
     fn control_flag(el: &IUIAutomationElement, property: UIA_PROPERTY_ID) -> Option<bool> {
@@ -1317,9 +1323,9 @@ mod imp {
             if self.filter.control_type.is_some_and(|expected| !kind.eq_ignore_ascii_case(expected)) {
                 return Ok(false);
             }
-            let filters = [self.filter.is_enabled, self.filter.is_offscreen];
+            let filters = [self.filter.is_enabled, self.filter.is_offscreen, self.filter.is_selected];
             let mut unknown = None;
-            for ((key, property), expected) in CONTROL_FLAGS.into_iter().zip(filters) {
+            for ((key, property), expected) in LIST_CONTROL_FLAGS.into_iter().zip(filters) {
                 let Some(expected) = expected else { continue };
                 match budget.read(key, || Ok(flag(property)))? {
                     None => return Ok(false), // deadline
@@ -1377,7 +1383,7 @@ mod imp {
             }
             if let Some(mut row) = read(budget, matched_name, matched_automation_id)? {
                 // A matched state is already known; resampling could contradict the filter.
-                for ((key, property), matched) in CONTROL_FLAGS.into_iter().zip(filters) {
+                for ((key, property), matched) in LIST_CONTROL_FLAGS.into_iter().zip(filters) {
                     let value = match matched {
                         Some(value) => Some(value),
                         None => {
@@ -6794,8 +6800,9 @@ mod imp {
                 );
                 assert_eq!(outcome.found.is_some(), more);
                 assert_eq!(page.controls.len(), expected);
-                assert_eq!(flags, expected * 2);
+                assert_eq!(flags, expected * 3);
                 assert!(page.controls.iter().all(|row| row.get("isEnabled") == Some(&Value::Null)));
+                assert!(page.controls.iter().all(|row| row.get("isSelected") == Some(&Value::Null)));
                 assert_eq!(reads, (1..=expected).map(|i| (i + offset) * 2).collect::<Vec<_>>());
                 if offset == 50 {
                     assert_eq!(page.controls[0]["name"], "Export");
@@ -7070,9 +7077,10 @@ mod imp {
                             _ => unreachable!(),
                         };
                         page.visit(kind, budget, |property| {
-                            let is_enabled = property == UIA_IsEnabledPropertyId;
-                            samples.push((*node, is_enabled));
-                            if is_enabled { enabled } else { offscreen }
+                            samples.push((*node, property));
+                            if property == UIA_IsEnabledPropertyId { enabled }
+                            else if property == UIA_IsOffscreenPropertyId { offscreen }
+                            else { assert_eq!(property, UIA_SelectionItemIsSelectedPropertyId); None }
                         }, |_| panic!("unfiltered name"), |_| panic!("unfiltered automation ID"), |_| panic!("unfiltered class"), |_, _, _| {
                             assert_eq!(*node, 4);
                             Ok(Some(JsonObject::new()))
@@ -7084,15 +7092,120 @@ mod imp {
                         _ => None,
                     }),
                 );
-                assert_eq!(samples, [(2,true),(2,false),(3,true),(3,false),(4,true),(4,false),(5,true)]
-                    .into_iter().chain((last != Some(false)).then_some((5,false))).collect::<Vec<_>>());
-                assert_eq!(page.controls, [json!({"isEnabled":true,"isOffscreen":false})]);
+                assert_eq!(samples, [(2,UIA_IsEnabledPropertyId),(2,UIA_IsOffscreenPropertyId),
+                    (3,UIA_IsEnabledPropertyId),(3,UIA_IsOffscreenPropertyId),
+                    (4,UIA_IsEnabledPropertyId),(4,UIA_IsOffscreenPropertyId),(4,UIA_SelectionItemIsSelectedPropertyId),
+                    (5,UIA_IsEnabledPropertyId)].into_iter()
+                    .chain((last != Some(false)).then_some((5,UIA_IsOffscreenPropertyId))).collect::<Vec<_>>());
+                assert_eq!(page.controls, [json!({"isEnabled":true,"isOffscreen":false,"isSelected":null})]);
                 let mut evidence = JsonObject::new();
                 page.insert_evidence(&outcome, &mut evidence);
                 assert_eq!(evidence["searchComplete"], reason.is_none());
                 assert_eq!(evidence.get("truncationReason").and_then(Value::as_str), reason);
                 assert_eq!(evidence.get("unknownState").and_then(Value::as_str), last.is_none().then_some("isEnabled"));
             }
+        }
+
+        #[test]
+        fn uia_list_selection_filters_before_offset_and_limit_without_resampling_matches() {
+            for selected in [false, true] {
+                let now = Instant::now();
+                let mut page = ControlPage {
+                    filter: ControlFilter { is_selected: Some(selected), ..Default::default() },
+                    unknown_filter: None, skip: 1, limit: 1, controls: Vec::new(),
+                };
+                let mut selection_reads = Vec::new();
+                let mut row_reads = Vec::new();
+                let outcome = walk_breadth_first(
+                    0usize, UiaSearchScope::Descendants, 0,
+                    TraversalBudget::new(now + Duration::from_secs(1), || now),
+                    |node, budget| page.visit("TabItem", budget, |property| {
+                        if property == UIA_SelectionItemIsSelectedPropertyId {
+                            // A returned row must retain the matched sample, not re-read it.
+                            assert!(!selection_reads.contains(node));
+                            selection_reads.push(*node);
+                            Some(if *node == 1 { !selected } else { selected })
+                        } else {
+                            assert!(property == UIA_IsEnabledPropertyId || property == UIA_IsOffscreenPropertyId);
+                            None
+                        }
+                    }, |_| panic!("unfiltered name"), |_| panic!("unfiltered automation ID"),
+                        |_| panic!("unfiltered class"), |_, _, _| {
+                            row_reads.push(*node);
+                            Ok(Some(JsonObject::new()))
+                        }),
+                    |node, step| Ok(match (*node, step) {
+                        (0, WalkStep::FirstChild) => Some(1),
+                        (1..=3, WalkStep::NextSibling) => Some(*node + 1),
+                        _ => None,
+                    }),
+                );
+                assert_eq!(selection_reads, [1,2,3,4]);
+                assert_eq!(row_reads, [3]);
+                assert_eq!(page.skip, 0);
+                assert_eq!(page.controls, [json!({"isEnabled":null,"isOffscreen":null,"isSelected":selected})]);
+                let mut evidence = JsonObject::new();
+                page.insert_evidence(&outcome, &mut evidence);
+                assert_eq!(evidence["searchComplete"], false);
+                assert_eq!(evidence["truncationReason"], "result_limit");
+                assert!(!evidence.contains_key("unknownState"));
+            }
+        }
+
+        #[test]
+        fn uia_list_unknown_selection_never_matches_false_or_consumes_an_offset() {
+            for selected in [false, true] {
+                let now = Instant::now();
+                let mut page = ControlPage {
+                    filter: ControlFilter { is_selected: Some(selected), ..Default::default() },
+                    unknown_filter: None, skip: 1, limit: 1, controls: Vec::new(),
+                };
+                let outcome = walk_breadth_first(
+                    0usize, UiaSearchScope::Descendants, 0,
+                    TraversalBudget::new(now + Duration::from_secs(1), || now),
+                    |_, budget| page.visit("TabItem", budget, |property| {
+                        assert_eq!(property, UIA_SelectionItemIsSelectedPropertyId);
+                        None
+                    }, |_| panic!("unfiltered name"), |_| panic!("unfiltered automation ID"),
+                        |_| panic!("unfiltered class"), |_, _, _| panic!("unknown selection reached row read")),
+                    |node, step| Ok(match (*node, step) {
+                        (0, WalkStep::FirstChild) => Some(1),
+                        _ => panic!("unknown selection must stop paging"),
+                    }),
+                );
+                assert_eq!(page.skip, 1);
+                assert!(page.controls.is_empty());
+                let mut evidence = JsonObject::new();
+                page.insert_evidence(&outcome, &mut evidence);
+                assert_eq!(evidence["searchComplete"], false);
+                assert_eq!(evidence["truncationReason"], "state_unknown");
+                assert_eq!(evidence["unknownState"], "isSelected");
+            }
+        }
+
+        #[test]
+        fn uia_list_selection_known_mismatch_excludes_unknown_peer_conditions() {
+            let now = Instant::now();
+            let mut page = ControlPage {
+                filter: ControlFilter { is_enabled: Some(true), is_selected: Some(true), name:Some("Save"), ..Default::default() },
+                unknown_filter: None, skip: 1, limit: 1, controls: Vec::new(),
+            };
+            let mut budget = TraversalBudget::new(now + Duration::from_secs(1), || now);
+            // Unknown enabled cannot block a definite selection mismatch.
+            assert!(!page.visit("TabItem", &mut budget, |property| {
+                if property == UIA_IsEnabledPropertyId { None }
+                else { assert_eq!(property, UIA_SelectionItemIsSelectedPropertyId); Some(false) }
+            }, |_| panic!("known mismatch must not read the name"), |_| panic!("unfiltered automation ID"),
+                |_| panic!("unfiltered class"), |_, _, _| panic!("mismatch reached row read")).unwrap());
+            // Conversely, a known name mismatch can rule out unknown selection.
+            assert!(!page.visit("TabItem", &mut budget, |property| {
+                if property == UIA_IsEnabledPropertyId { Some(true) }
+                else { assert_eq!(property, UIA_SelectionItemIsSelectedPropertyId); None }
+            }, |_| Ok(Some(Ok(BSTR::from("Open")))), |_| panic!("unfiltered automation ID"),
+                |_| panic!("unfiltered class"), |_, _, _| panic!("mismatch reached row read")).unwrap());
+            assert_eq!(page.skip, 1);
+            assert_eq!(page.unknown_filter, None);
+            assert!(page.controls.is_empty());
         }
 
         #[test]

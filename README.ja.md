@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.81.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.82.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -190,6 +190,8 @@ UIA クライアントはコントロールへのアクセス前に `AutoSetFocu
 呼び出しごとに現在の UIA ツリーを再走査するため、画面が変わるとページ間で重複や抜けが生じることがあります。スキップしたコントロールにも時間と走査件数の制限が適用されます。`data.searchComplete` は今回の走査が完了したかを示し、スキップした項目まで返したことを意味しません。`false` の場合、`nextOffset` がなくても、一覧にないコントロールが存在しないとは判断できません。
 
 保護されたコントロールや保護状態が不明な場合は、`labelsOmitted` に `name` と `automationId` を省略した理由が入ります。128 文字を超えるラベルは `namePreview` または `automationIdPreview` として先頭部分だけを返すため、完全一致のセレクターには使えません。
+
+`target.list` は選択操作をせず、`SelectionItem.IsSelected` の `isSelected` も返します。`{"windowHandleHash":"<windowHandleHash>","controlType":"TabItem","isSelected":true,"evidenceLevel":"standard"}` で選択済みタブを検索できます。`false` は未選択と確認できた項目のみを対象とし、未対応・取得不能は `null` のままです。選択・有効・画面外フィルターはページ分割前に適用され、必要な状態が不明な候補では `state_unknown` でページを終了し、継続位置を返しません。
 
 ## ウィンドウの位置とサイズを設定する
 

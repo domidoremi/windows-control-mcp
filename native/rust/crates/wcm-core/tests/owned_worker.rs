@@ -3618,6 +3618,51 @@ $window.Add_ContentRendered({
         let selected_index = desktop.list_state(hwnd, fixture_pid).0;
         record_session_stage("list-select", started, &mut previous);
         println!("list-select={} independentIndex={selected_index}", semantic_evidence(&select));
+        let raw_desktop = desktop.0.0 as isize;
+        let raw_window = hwnd.0 as isize;
+        let list_hash = hash.clone();
+        let discovery_before = SessionEndpoint::capture();
+        thread::spawn(move || {
+            use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
+            let desk = HDESK(raw_desktop as *mut _);
+            unsafe { SetThreadDesktop(desk) }.unwrap();
+            assert_eq!(unsafe { GetThreadDesktop(GetCurrentThreadId()) }.unwrap(), desk);
+            let hwnd = HWND(raw_window as *mut _);
+            let mut pid = 0;
+            let owner_thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            assert_eq!(pid, fixture_pid);
+            assert_ne!(owner_thread, 0);
+            let list = unsafe { GetDlgItem(Some(hwnd), LIST_ID) }.unwrap();
+            let stable = || {
+                let mut gui = GUITHREADINFO { cbSize:std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+                unsafe { GetGUIThreadInfo(owner_thread, &mut gui) }.unwrap();
+                (read_message(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)),
+                    gui.hwndFocus.0 as isize, gui.hwndActive.0 as isize)
+            };
+            let initial = stable();
+            assert_eq!(initial.0, 4);
+            let mut env = RuntimeEnv::new();
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT".into(), "0".into());
+            let runtime = Runtime::new(env);
+            for (name, selected) in [("Item 04",true), ("Item 03",false)] {
+                let listed = runtime.run_tool("target.list", &json!({"windowHandleHash":list_hash,
+                    "controlType":"ListItem","nameExact":name,"isSelected":selected,
+                    "timeoutMs":5000,"evidenceLevel":"standard"}));
+                assert_eq!(listed["ok"], true, "{listed:?}");
+                assert_eq!(listed["data"]["searchComplete"], true, "{listed:?}");
+                let rows = listed["data"]["controls"].as_array().unwrap();
+                assert_eq!(rows.len(), 1, "{listed:?}");
+                assert_eq!(rows[0]["isSelected"], selected);
+                assert_eq!(listed["evidence"]["targetStored"], false);
+                assert_eq!(stable(), initial);
+            }
+        }).join().unwrap();
+        let discovery_after = SessionEndpoint::capture();
+        assert_eq!(discovery_before.foreground.zip(discovery_after.foreground).map(|(a,b)| a == b), Some(true));
+        assert_eq!(discovery_before.cursor.zip(discovery_after.cursor).map(|(a,b)| a == b), Some(true));
+        println!("selection-discovery={}", json!({"selectedAndUnselectedReadback":true,
+            "independentWin32SelectionUnchanged":true,"focusPreserved":true,
+            "foregroundPreserved":true,"cursorPreserved":true,"targetStored":false}));
         let endpoints = close_semantic_fixture(&runtime, &id, desktop, before);
         record_session_stage("list-close", started, &mut previous);
         let mut steps_preserved = true;
