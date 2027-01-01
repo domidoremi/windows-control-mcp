@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use wcm_core::{AUTOMATION_PROFILE_NAMES, IncomingJson};
 
 use crate::client_entry::{
-    EntrypointInspection, SERVER_NAME, absolutize, command_spec, inspect_entrypoint,
+    CommandSpec, EntryPaths, EntrypointInspection, SERVER_NAME, absolutize, command_spec, inspect_entrypoint,
     normalize_path_text, resolve_paths,
 };
 
@@ -222,6 +222,12 @@ impl EditableConfig {
 }
 
 pub fn install_client(options: InstallOptions) -> Result<InstallResult, String> {
+    install_client_with_command(options, command_spec)
+}
+
+fn install_client_with_command(
+    options: InstallOptions, resolve_command: impl FnOnce(&EntryPaths) -> CommandSpec,
+) -> Result<InstallResult, String> {
     let entry_paths = resolve_paths(options.root.as_deref(), options.entrypoint_path.as_deref())?;
     let profile = options
         .profile
@@ -272,7 +278,12 @@ pub fn install_client(options: InstallOptions) -> Result<InstallResult, String> 
             entry_paths.manifest_path.display()
         ));
     }
-    let spec = command_spec(&entry_paths);
+    let spec = resolve_command(&entry_paths);
+    if !entry_paths.binary_mode && !spec.command_resolved_from_path {
+        return Err(
+            "cargo_command_unresolved: Cargo command could not be resolved from PATH. Make Cargo available to the client process or specify the standalone server executable with --entrypoint-path, then restart the client. No client config was modified.".to_owned(),
+        );
+    }
     let entry_value = json!({
         "command": spec.command,
         "args": spec.args,
@@ -635,6 +646,103 @@ fn commit_config(pending: &Path, path: &Path, existing: bool) -> io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn seed_install_root() -> io::Result<PathBuf> {
+        let root = env::temp_dir().join(format!("wcm-install-runtime-{}", wcm_core::trace_id()));
+        let rust = root.join("native/rust");
+        let source = rust.join("crates/wcm-mcp/src");
+        fs::create_dir_all(&source)?;
+        fs::write(rust.join("Cargo.toml"), "[workspace]\n")?;
+        fs::write(source.join("main.rs"), "fn main() { serve(); }")?;
+        fs::write(root.join("server.exe"), b"fixture")?;
+        Ok(root)
+    }
+
+    fn install_command(paths: &EntryPaths, cargo_available: bool) -> CommandSpec {
+        CommandSpec {
+            runtime: "native-rust".to_owned(),
+            command: if paths.binary_mode {
+                paths.entrypoint_path.to_string_lossy().into_owned()
+            } else {
+                "cargo".to_owned()
+            },
+            args: if paths.binary_mode { Vec::new() } else {
+                vec![
+                    "run".to_owned(), "--quiet".to_owned(), "--manifest-path".to_owned(),
+                    paths.manifest_path.to_string_lossy().into_owned(),
+                    "--bin".to_owned(), crate::client_entry::MCP_BIN_NAME.to_owned(),
+                ]
+            },
+            command_resolved_from_path: cargo_available,
+        }
+    }
+
+    #[test]
+    fn install_client_rejects_unresolved_cargo_before_backup_or_config_write() -> io::Result<()> {
+        for apply in [false, true] {
+            for existing in [false, true] {
+                let root = seed_install_root()?;
+                let config = root.join("client.json");
+                let backups = root.join("backups");
+                let original = br#"{"mcpServers":{"windows-control-mcp":{"command":"previous.exe","args":[]}},"other":true}"#;
+                if existing {
+                    fs::write(&config, original)?;
+                }
+                let result = install_client_with_command(InstallOptions {
+                    root: Some(root.clone()), apply, config_path: Some(config.clone()),
+                    backup_dir: Some(backups.clone()), ..Default::default()
+                }, |paths| install_command(paths, false));
+                let after = config.exists().then(|| fs::read(&config)).transpose()?;
+                let backup_created = backups.exists();
+                fs::remove_dir_all(root)?;
+
+                let error = result.unwrap_err();
+                assert!(error.contains("cargo_command_unresolved"), "{error}");
+                assert!(error.contains("client process"), "{error}");
+                assert!(error.contains("--entrypoint-path"), "{error}");
+                assert_eq!(after.as_deref(), existing.then_some(original.as_slice()));
+                assert!(!backup_created);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn install_client_accepts_available_cargo_and_binary_without_cargo() -> io::Result<()> {
+        for binary_mode in [false, true] {
+            for apply in [false, true] {
+                let root = seed_install_root()?;
+                let config = root.join("client.json");
+                let backups = root.join("backups");
+                let result = install_client_with_command(InstallOptions {
+                    root: Some(root.clone()), apply, config_path: Some(config.clone()),
+                    entrypoint_path: binary_mode.then(|| root.join("server.exe")),
+                    backup_dir: Some(backups.clone()), ..Default::default()
+                }, |paths| install_command(paths, !binary_mode)).map_err(io::Error::other)?;
+                let after = config.exists().then(|| fs::read_to_string(&config)).transpose()?;
+                let backup_created = backups.exists();
+                fs::remove_dir_all(&root)?;
+
+                assert!(result.ok);
+                assert_eq!(result.dry_run, !apply);
+                assert_eq!(result.changed, apply);
+                assert_eq!(after.is_some(), apply);
+                assert!(result.backup_path.is_none());
+                assert!(!backup_created);
+                let expected_command = if binary_mode {
+                    root.join("server.exe").to_string_lossy().into_owned()
+                } else { "cargo".to_owned() };
+                assert_eq!(result.command, expected_command);
+                if let Some(after) = after {
+                    let installed: Value = serde_json::from_str(&after)?;
+                    assert_eq!(installed["mcpServers"][SERVER_NAME]["command"], expected_command);
+                } else {
+                    assert!(!apply);
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn colliding_backups_can_be_rolled_back_independently() -> io::Result<()> {

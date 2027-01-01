@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.55.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.55.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -73,6 +73,8 @@ Claude Desktop などの mcpServers クライアントは JSON で同じ実行�
 有効なプロファイルを照合するには `--expected-profile input-auto` を追加します。大文字と小文字は区別せず、`full-auto` は `dev-auto` として扱います。省略時は特定のプロファイルとの一致を求めません。`expected_profile_invalid` が返されたら、クライアント設定を変更する前にオプションを修正してください。
 
 Cargo 経由で起動する場合、`client-config-check` と `install-client` にはプロジェクトルートの `native/rust/Cargo.toml` ファイルが必要です。`cargo_workspace_missing` が表示されたら、`--root` を確認するか、`--entrypoint-path` で単体のサーバー実行ファイルを指定してください。
+
+`install-client` は、そのプロセスの PATH から Cargo を解決できることも要求します。解決できない場合、プレビューと `--apply` はバックアップの作成やクライアント設定の変更前に `cargo_command_unresolved` で失敗します。クライアントから Cargo を利用可能にするか、`--entrypoint-path` で独立したサーバー EXE を指定してください。EXE のインストールに Cargo は不要です。PATH の解決は Cargo によるビルドやサービス起動の検証ではありません。
 
 ## 画像取得と観測
 
