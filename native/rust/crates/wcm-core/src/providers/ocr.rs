@@ -1649,11 +1649,12 @@ mod tests {
                 let sized = unsafe { GetClientRect(hwnd, &mut rc) }.is_ok();
                 let brush = HBRUSH(unsafe { GetStockObject(WHITE_BRUSH) }.0);
                 let filled = unsafe { FillRect(hdc, &rc, brush) } != 0;
-                // Keep the two Ls separated across full and cropped recognizer inputs.
+                // Physical pixels: keep the successful 60px raster independent of
+                // the process default changed by earlier DPI tests.
                 let font_name: Vec<u16> = "Consolas\0".encode_utf16().collect();
                 let font = unsafe {
                     CreateFontW(
-                        48,
+                        60,
                         0,
                         0,
                         0,
@@ -1669,7 +1670,18 @@ mod tests {
                         PCWSTR(font_name.as_ptr()),
                     )
                 };
+                if font.is_invalid() {
+                    let _ = unsafe { EndPaint(hwnd, &ps) };
+                    LABEL_PAINTED.set(false);
+                    return LRESULT(0);
+                }
                 let prev = unsafe { SelectObject(hdc, HGDIOBJ(font.0)) };
+                if prev.is_invalid() {
+                    let _ = unsafe { DeleteObject(HGDIOBJ(font.0)) };
+                    let _ = unsafe { EndPaint(hwnd, &ps) };
+                    LABEL_PAINTED.set(false);
+                    return LRESULT(0);
+                }
                 let _ = unsafe { SetTextColor(hdc, COLORREF(0x0000_0000)) };
                 let _ = unsafe { SetBkColor(hdc, COLORREF(0x00FF_FFFF)) };
                 let mut label: Vec<u16> = "HELLO".encode_utf16().collect();
@@ -1689,72 +1701,75 @@ mod tests {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let handle = thread::spawn(move || {
-            let class_name: Vec<u16> = format!("WcmOcrTestWnd_{}\0", std::process::id())
-                .encode_utf16()
-                .collect();
-            let title: Vec<u16> = "WCM OCR Test\0".encode_utf16().collect();
-            let wc = WNDCLASSW {
-                lpfnWndProc: Some(ocr_wnd_proc),
-                hbrBackground: HBRUSH(unsafe { GetStockObject(WHITE_BRUSH) }.0),
-                lpszClassName: PCWSTR(class_name.as_ptr()),
-                ..Default::default()
-            };
-            let _ = unsafe { RegisterClassW(&wc) };
-            let Ok(hwnd) = (unsafe {
-                CreateWindowExW(
-                    WS_EX_NOACTIVATE,
-                    PCWSTR(class_name.as_ptr()),
-                    PCWSTR(title.as_ptr()),
-                    WS_OVERLAPPEDWINDOW,
-                    80,
-                    80,
-                    360,
-                    160,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            }) else {
-                let _ = tx.send(Err("OCR fixture window creation failed".into()));
-                return;
-            };
-            let _window_guard = TestWindow(hwnd);
-            let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
-            let _ = unsafe {
-                SetWindowPos(
-                    hwnd,
-                    Some(HWND_BOTTOM),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                )
-            };
-            // Require a fresh synchronous WM_PAINT and compositor flush before WGC starts.
-            LABEL_PAINTED.set(false);
-            if !unsafe { InvalidateRect(Some(hwnd), None, false) }.as_bool()
-                || !unsafe { UpdateWindow(hwnd) }.as_bool()
-                || !LABEL_PAINTED.get()
-                || !unsafe { GdiFlush() }.as_bool()
-            {
-                let _ = tx.send(Err("OCR fixture label paint or GDI flush failed".into()));
-                return;
-            }
-            if let Err(err) = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() } {
-                let _ = tx.send(Err(format!("OCR fixture DwmFlush failed: {err}")));
-                return;
-            }
-            let _ = tx.send(Ok(hwnd.0 as isize));
-            let mut msg = MSG::default();
-            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
-                while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-                    let _ = unsafe { TranslateMessage(&msg) };
-                    unsafe { DispatchMessageW(&msg) };
+            let rendered = crate::providers::dpi::with_per_monitor_v2_observed(|| {
+                let class_name: Vec<u16> = format!("WcmOcrTestWnd_{}\0", std::process::id())
+                    .encode_utf16()
+                    .collect();
+                let title: Vec<u16> = "WCM OCR Test\0".encode_utf16().collect();
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(ocr_wnd_proc),
+                    hbrBackground: HBRUSH(unsafe { GetStockObject(WHITE_BRUSH) }.0),
+                    lpszClassName: PCWSTR(class_name.as_ptr()),
+                    ..Default::default()
+                };
+                let _ = unsafe { RegisterClassW(&wc) };
+                let Ok(hwnd) = (unsafe {
+                    CreateWindowExW(
+                        WS_EX_NOACTIVATE,
+                        PCWSTR(class_name.as_ptr()),
+                        PCWSTR(title.as_ptr()),
+                        WS_OVERLAPPEDWINDOW,
+                        80,
+                        80,
+                        360,
+                        160,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                }) else {
+                    let _ = tx.send(Err("OCR fixture window creation failed".into()));
+                    return;
+                };
+                let _window_guard = TestWindow(hwnd);
+                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        Some(HWND_BOTTOM),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
+                };
+                // Require a fresh synchronous WM_PAINT and compositor flush before WGC starts.
+                LABEL_PAINTED.set(false);
+                if !unsafe { InvalidateRect(Some(hwnd), None, false) }.as_bool()
+                    || !unsafe { UpdateWindow(hwnd) }.as_bool()
+                    || !LABEL_PAINTED.get()
+                    || !unsafe { GdiFlush() }.as_bool()
+                {
+                    let _ = tx.send(Err("OCR fixture label paint or GDI flush failed".into()));
+                    return;
                 }
-                thread::sleep(Duration::from_millis(5));
-            }
+                if let Err(err) = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() } {
+                    let _ = tx.send(Err(format!("OCR fixture DwmFlush failed: {err}")));
+                    return;
+                }
+                let _ = tx.send(Ok(hwnd.0 as isize));
+                let mut msg = MSG::default();
+                while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                    while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                        let _ = unsafe { TranslateMessage(&msg) };
+                        unsafe { DispatchMessageW(&msg) };
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            });
+            assert_eq!(rendered, Some(((), true)), "OCR fixture DPI scope failed");
         });
         let mut resources = TestResources { stop, worker: Some(handle) };
 
@@ -1793,7 +1808,14 @@ mod tests {
             "cursorBefore": before.cursor, "cursorAfter": after.cursor,
             "strictSessionAcceptancePerformed": false, "realApplicationAcceptancePerformed": false,
         }));
-        let found = result.unwrap();
+        let found = result.unwrap_or_else(|error| {
+            // Only this self-owned fixture may disclose recognized text for a failed
+            // assertion. Production not-found payloads must remain text-free.
+            let mut diagnostic_query = q.clone();
+            diagnostic_query.remove("text");
+            let diagnostic = ocr_read_window(&diagnostic_query);
+            panic!("OCR fixture query failed: {error:?}; independent fixture read={diagnostic:?}");
+        });
         assert_eq!(found.get("ok"), Some(&serde_json::json!(true)));
         assert_eq!(found.get("route"), Some(&serde_json::json!("winrt-ocr")));
         assert_eq!(found["dispatched"], false);

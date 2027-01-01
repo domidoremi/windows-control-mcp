@@ -3092,14 +3092,21 @@ fn native_uia_provider_signals_are_observed_but_do_not_verify_the_expected_resul
     let expired_read = runtime.run_tool("observe.snapshot", &json!({"sessionId": session_id}));
     assert_eq!(expired_read["error"]["code"], json!("target_not_found"));
 
-    // TTL cleanup must finish without a polling MCP request and suppress later callbacks.
-    let ttl = subscribe("fixture-ttl", &hash, Duration::from_millis(100)).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // Use the public observe.start minimum TTL. This verifies autonomous expiry,
+    // not an unsupported 100ms budget for native COM registration. Setup expiry
+    // is covered separately by the controlled registration tests.
+    let ttl_duration = Duration::from_secs(1);
+    let ttl_started = Instant::now();
+    let ttl = subscribe("fixture-ttl", &hash, ttl_duration).unwrap();
+    assert_eq!(ttl.status()["registrationAcknowledgements"], json!(2));
+    let deadline = ttl_started + ttl_duration + Duration::from_secs(2);
     while ttl.status()["registrationState"] != json!("closed") && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(ttl.status()["registrationState"], json!("closed"));
+    assert!(ttl_started.elapsed() >= ttl_duration);
     assert_eq!(ttl.status()["pendingHandlerCount"], json!(0));
+    assert_eq!(ttl.status()["cleanupAcknowledgements"], json!(2));
     assert_eq!(
         ttl.status()["cancellationReason"],
         json!("session_ttl_expired")

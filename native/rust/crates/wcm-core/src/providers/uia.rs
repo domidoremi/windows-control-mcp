@@ -31,6 +31,44 @@ fn attach_scroll_item_readback(
 }
 
 type RangeValueSample = Result<f64, &'static str>;
+type ScrollPercentSample = (Option<f64>, Option<f64>);
+
+fn validate_scroll_percent_input(horizontal: Option<f64>, vertical: Option<f64>) -> Result<(), crate::providers::ProviderError> {
+    let invalid = if horizontal.is_none() && vertical.is_none() { Some("$.horizontalPercent") }
+        else if horizontal.is_some_and(|value| !value.is_finite() || !(0.0..=100.0).contains(&value)) { Some("$.horizontalPercent") }
+        else if vertical.is_some_and(|value| !value.is_finite() || !(0.0..=100.0).contains(&value)) { Some("$.verticalPercent") }
+        else { None };
+    if let Some(path) = invalid {
+        let mut payload = crate::types::JsonObject::new();
+        payload.insert("inputPath".into(), serde_json::json!(path));
+        return Err(crate::providers::ProviderError::new("validation_failed",
+            "Specify at least one finite scroll percentage within the inclusive axis bounds.", payload));
+    }
+    Ok(())
+}
+
+fn attach_scroll_percent_readback(
+    out: &mut crate::types::JsonObject, requested: ScrollPercentSample,
+    before: ScrollPercentSample, after: ScrollPercentSample, acknowledged: bool, already_matched: bool,
+) {
+    use serde_json::json;
+    let valid = |value: Option<f64>| value.filter(|value| value.is_finite() && (0.0..=100.0).contains(value));
+    let axes = [(requested.0, valid(before.0), valid(after.0)), (requested.1, valid(before.1), valid(after.1))];
+    let matched = axes.map(|(expected, _, after)| expected.zip(after).map(|(expected, after)| expected == after));
+    let changed = axes.map(|(expected, before, after)| expected.and_then(|_| before.zip(after)).map(|(before, after)| before != after));
+    let active: Vec<usize> = (0..2).filter(|index| axes[*index].0.is_some()).collect();
+    let all_matched = if active.iter().any(|index| matched[*index] == Some(false)) { Some(false) }
+        else if !active.is_empty() && active.iter().all(|index| matched[*index] == Some(true)) { Some(true) } else { None };
+    let any_changed = if active.iter().any(|index| changed[*index] == Some(true)) { Some(true) }
+        else if !active.is_empty() && active.iter().all(|index| changed[*index] == Some(false)) { Some(false) } else { None };
+    out.insert("scrollPercentSetAcknowledged".into(), json!(acknowledged));
+    out.insert("scrollPercentAlreadyMatched".into(), json!(already_matched && all_matched == Some(true)));
+    out.insert("scrollPercentChangeObserved".into(), json!(any_changed));
+    out.insert("scrollPercentMatched".into(), json!(all_matched));
+    out.insert("scrollPercentVerified".into(), json!(acknowledged && all_matched == Some(true)));
+    out.insert("horizontalScrollPercentMatched".into(), json!(matched[0]));
+    out.insert("verticalScrollPercentMatched".into(), json!(matched[1]));
+}
 
 fn attach_set_toggle_readback(
     out: &mut crate::types::JsonObject, before: Option<&str>, after: Option<&str>,
@@ -70,7 +108,8 @@ fn attach_range_value_readback(
 
 #[cfg(windows)]
 mod imp {
-    use super::{ControlFilter, MAX_TRAVERSAL_NODES, StateProperty, RangeValueSample,
+    use super::{ControlFilter, MAX_TRAVERSAL_NODES, StateProperty, RangeValueSample, ScrollPercentSample,
+        validate_scroll_percent_input, attach_scroll_percent_readback,
         attach_range_value_readback, attach_scroll_item_readback, attach_set_toggle_readback};
     use std::collections::VecDeque;
     use std::time::{Duration, Instant};
@@ -87,9 +126,9 @@ mod imp {
     };
     use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_I4, VT_R8};
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, ExpandCollapseState, ExpandCollapseState_LeafNode,
+        CUIAutomation8, ExpandCollapseState, ExpandCollapseState_LeafNode,
         ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
-        ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomationElement,
+        ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomation2, IUIAutomationElement,
         IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationRangeValuePattern,
         IUIAutomationScrollPattern, IUIAutomationScrollItemPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
         IUIAutomationTreeWalker, IUIAutomationValuePattern, IUIAutomationTextPattern, UIA_TextPatternId, ScrollAmount_NoAmount,
@@ -192,8 +231,18 @@ mod imp {
     }
 
     pub(crate) fn create_automation() -> Result<IUIAutomation, ProviderError> {
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|e| ProviderError::unavailable(format!("CoCreateInstance(CUIAutomation) failed: {e}")))
+        // The legacy client implicitly focuses controls before some pattern calls.
+        // Disable that client behavior before exposing any element or pattern.
+        let automation: IUIAutomation2 = unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| ProviderError::unavailable(format!("CoCreateInstance(CUIAutomation8) failed: {e}")))?;
+        unsafe { automation.SetAutoSetFocus(false) }
+            .map_err(|e| ProviderError::unavailable(format!("Disabling UIA automatic focus failed: {e}")))?;
+        if unsafe { automation.AutoSetFocus() }
+            .map_err(|e| ProviderError::unavailable(format!("Reading UIA automatic focus configuration failed: {e}")))?.as_bool()
+        {
+            return Err(ProviderError::unavailable("UIA automatic focus remains enabled; no UIA operation was started."));
+        }
+        automation.cast().map_err(|e| ProviderError::unavailable(format!("Querying configured IUIAutomation failed: {e}")))
     }
 
     #[allow(non_upper_case_globals)]
@@ -2570,6 +2619,128 @@ mod imp {
         Ok(out)
     }
 
+    pub fn uia_set_scroll_percent(
+        target: &JsonObject, horizontal: Option<f64>, vertical: Option<f64>, timeout_ms: u64,
+    ) -> Result<JsonObject, ProviderError> {
+        let requested = (horizontal, vertical);
+        observe_action(target, "uia-semantic", "uia_set_scroll_percent_readback", |dispatch| {
+            let mut result = validate_scroll_percent_input(horizontal, vertical).and_then(|()|
+                uia_set_scroll_percent_dispatch(target, requested, timeout_ms, dispatch));
+            let out = match &mut result { Ok(out) => out, Err(error) => &mut error.payload };
+            if !out.contains_key("scrollPercentSetAcknowledged") {
+                attach_scroll_percent_readback(out, requested, (None, None), (None, None), false, false);
+            }
+            result
+        })
+    }
+
+    fn prepare_scroll_percent_write(
+        protection: Option<VARIANT>, requested: ScrollPercentSample,
+        mut read: impl FnMut(UIA_PROPERTY_ID) -> Option<VARIANT>,
+    ) -> Result<ScrollPercentSample, ProviderError> {
+        require_unprotected(protection).map_err(|reason| uia_error(
+            if reason == "protected_control" { "unsupported_target" } else { "provider_unavailable" },
+            "The UIA control must be confirmed unprotected before setting scroll percentages.", "setScrollPercent",
+        ))?;
+        let mut axis = |expected: Option<f64>, scrollable, percent| -> Result<Option<f64>, ProviderError> {
+            if expected.is_none() { return Ok(None); }
+            match read(scrollable).and_then(strict_bool) {
+                Some(true) => {}
+                Some(false) => return Err(uia_error("unsupported_target", "The requested UIA axis is not scrollable.", "setScrollPercent")),
+                None => return Err(uia_error("provider_unavailable", "The requested UIA axis scrollability is unavailable.", "setScrollPercent")),
+            }
+            scroll_percentage(read(percent)).map(Some).ok_or_else(|| uia_error(
+                "provider_unavailable", "The requested UIA axis percentage is unavailable.", "setScrollPercent",
+            ))
+        };
+        let horizontal = axis(requested.0, UIA_ScrollHorizontallyScrollablePropertyId, UIA_ScrollHorizontalScrollPercentPropertyId)?;
+        let vertical = axis(requested.1, UIA_ScrollVerticallyScrollablePropertyId, UIA_ScrollVerticalScrollPercentPropertyId)?;
+        Ok((horizontal, vertical))
+    }
+
+    fn set_scroll_percent_with_identity(
+        dispatch: &mut DispatchProgress, requested: ScrollPercentSample, mut matches: impl FnMut() -> bool,
+        prepare: impl FnOnce() -> Result<ScrollPercentSample, ProviderError>,
+        sample_after: impl FnOnce() -> ScrollPercentSample, operation: impl FnOnce() -> Result<(), ProviderError>,
+    ) -> Result<JsonObject, ProviderError> {
+        let stale = || {
+            let mut error = stale_window_read(Ok(JsonObject::new()), "setScrollPercent");
+            attach_scroll_percent_readback(&mut error.payload, requested, (None, None), (None, None), false, false);
+            error.payload.insert("targetIdentityMatched".into(), json!(false));
+            error.payload.insert("targetIdentityCheckPhase".into(), json!("before_dispatch"));
+            error
+        };
+        if !matches() { return Err(stale()); }
+        let before = prepare()?;
+        if !matches() { return Err(stale()); }
+        let already_matched = requested.0.is_none_or(|value| before.0 == Some(value))
+            && requested.1.is_none_or(|value| before.1 == Some(value));
+        let mut result = if already_matched { Ok(JsonObject::new()) } else {
+            dispatch.call("ScrollPattern.SetScrollPercent", true, operation).map(|()| JsonObject::new())
+        };
+        let acknowledged = !already_matched && result.is_ok();
+        let after = sample_after();
+        let matched = matches();
+        if !matched { result = Err(stale_window_read(result, "setScrollPercent")); }
+        let out = match &mut result { Ok(out) => out, Err(error) => &mut error.payload };
+        attach_scroll_percent_readback(out, requested, if matched { before } else { (None, None) },
+            if matched { after } else { (None, None) }, acknowledged, already_matched && matched);
+        if already_matched {
+            out.insert("noOp".into(), json!(true));
+            out.insert("noOpReason".into(), json!("scroll_percent_already_matched_at_precheck"));
+        }
+        out.insert("targetIdentityMatched".into(), json!(matched));
+        out.insert("targetIdentityCheckPhase".into(), json!(if already_matched { "after_read" } else { "after_dispatch" }));
+        result
+    }
+
+    fn uia_set_scroll_percent_dispatch(
+        target: &JsonObject, requested: ScrollPercentSample, timeout_ms: u64, dispatch: &mut DispatchProgress,
+    ) -> Result<JsonObject, ProviderError> {
+        let required = |key: &str| target.get(key).and_then(Value::as_str).filter(|value| !value.trim().is_empty());
+        let hash = required("windowHandleHash").ok_or_else(|| uia_error(
+            "unsupported_target", "Setting scroll percentages requires a window-scoped UIA target.", "setScrollPercent",
+        ))?;
+        let runtime_id = required("runtimeIdHash").ok_or_else(|| uia_error(
+            "unsupported_target", "Setting scroll percentages requires a resolved UIA runtime identity.", "setScrollPercent",
+        ))?;
+        let original = visual_target_by_hash(hash).ok_or_else(|| uia_error(
+            "stale_target", "The original UIA window is unavailable.", "setScrollPercent",
+        ))?;
+        let _com = ComGuard::init()?;
+        let automation = create_automation()?;
+        let ResolvedElement { element: el, .. } = refind_or_stale(&automation, target, "setScrollPercent", timeout_ms)
+            .map_err(|error| {
+                let mut error = target_read_search_failure(error);
+                error.message = "The UIA target could not be revalidated for scroll-percentage writing.".into();
+                error.payload.insert("message".into(), json!(error.message));
+                error.payload.insert("action".into(), json!("setScrollPercent"));
+                error
+            })?;
+        let pattern = unsafe { el.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) }
+            .map_err(|_| uia_error("unsupported_target", "The UIA target does not expose ScrollPattern.", "setScrollPercent"))?;
+        let sample = || prepare_scroll_percent_write(
+            unsafe { el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok(), requested,
+            |property| unsafe { el.GetCurrentPropertyValueEx(property, true) }.ok(),
+        );
+        let mut out = set_scroll_percent_with_identity(dispatch, requested, || {
+            TargetIdentity::capture(original.0) == Some(original.1)
+                && visual_target_by_hash(hash) == Some(original)
+                && element_runtime_id_hash(&el).ok().is_some_and(|id| id.eq_ignore_ascii_case(runtime_id))
+        }, sample, || sample().unwrap_or((None, None)), || {
+            // UIA NoScroll is -1: the omitted axis is neither moved nor compared.
+            unsafe { pattern.SetScrollPercent(requested.0.unwrap_or(-1.0), requested.1.unwrap_or(-1.0)) }
+                .map_err(|error| uia_error("provider_unavailable",
+                    format!("ScrollPattern.SetScrollPercent failed: {:?}", error.code()), "setScrollPercent"))
+        })?;
+        out.insert("ok".into(), json!(true));
+        out.insert("provider".into(), json!("windows-rust"));
+        out.insert("mode".into(), json!("rust-uia"));
+        out.insert("action".into(), json!("setScrollPercent"));
+        out.insert("pattern".into(), json!("ScrollPattern"));
+        Ok(out)
+    }
+
     pub fn uia_set_range_value(
         target: &JsonObject, value: f64, timeout_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
@@ -4401,6 +4572,143 @@ mod imp {
                 }
             }
             assert!(validate_range_value_write(0.0, Some(false), Some(0.0), Some(0.0)).is_ok());
+        }
+
+        #[test]
+        fn automation_client_disables_implicit_focus_before_use() {
+            let _com = ComGuard::init().unwrap();
+            let automation = create_automation().unwrap();
+            let configured: IUIAutomation2 = automation.cast().unwrap();
+            assert!(!unsafe { configured.AutoSetFocus() }.unwrap().as_bool());
+        }
+
+        #[test]
+        fn scroll_percent_write_rejects_invalid_axes_and_requires_scoped_identity() {
+            for requested in [(None, None), (Some(-0.01), None), (None, Some(100.01)),
+                (Some(f64::NAN), None), (None, Some(f64::INFINITY)), (Some(f64::NEG_INFINITY), None)] {
+                let error = uia_set_scroll_percent(&JsonObject::new(), requested.0, requested.1, 50).unwrap_err();
+                assert_eq!(error.code, "validation_failed");
+                assert_eq!(error.payload["dispatchPrimitiveAttempts"], 0);
+                assert_eq!(error.payload["scrollPercentSetAcknowledged"], false);
+                assert_eq!(error.payload["scrollPercentMatched"], Value::Null);
+            }
+            for requested in [(Some(0.0), None), (None, Some(100.0)), (Some(23.75), Some(52.5))] {
+                assert!(validate_scroll_percent_input(requested.0, requested.1).is_ok());
+                for target in [json!({}), json!({"windowHandleHash":"fixture"})] {
+                    let error = uia_set_scroll_percent(target.as_object().unwrap(), requested.0, requested.1, 50).unwrap_err();
+                    assert_eq!(error.code, "unsupported_target");
+                    assert_eq!(error.payload["dispatchPrimitiveAttempts"], 0);
+                    assert_eq!(error.payload["scrollPercentVerified"], false);
+                }
+            }
+        }
+
+        #[test]
+        fn scroll_percent_write_preflight_requires_strict_unprotected_scrollable_axes() {
+            for protection in [None, Some(VARIANT::from(true)), Some(VARIANT::from(0i32))] {
+                let error = prepare_scroll_percent_write(protection, (Some(23.75), None), |_| panic!("protected axis getter")).unwrap_err();
+                assert!(matches!(error.code.as_str(), "unsupported_target" | "provider_unavailable"));
+            }
+            for (scrollable, percent, code) in [
+                (None, Some(VARIANT::from(52.5f64)), "provider_unavailable"),
+                (Some(VARIANT::from(false)), Some(VARIANT::from(52.5f64)), "unsupported_target"),
+                (Some(VARIANT::from(1i32)), Some(VARIANT::from(52.5f64)), "provider_unavailable"),
+                (Some(VARIANT::from(true)), None, "provider_unavailable"),
+                (Some(VARIANT::from(true)), Some(VARIANT::from(-1.0f64)), "provider_unavailable"),
+                (Some(VARIANT::from(true)), Some(VARIANT::from(101.0f64)), "provider_unavailable"),
+                (Some(VARIANT::from(true)), Some(VARIANT::from(f64::NAN)), "provider_unavailable"),
+                (Some(VARIANT::from(true)), Some(VARIANT::from(52i32)), "provider_unavailable"),
+            ] {
+                let error = observe_action(&JsonObject::new(), "uia-semantic", "uia_set_scroll_percent_readback", |dispatch| {
+                    set_scroll_percent_with_identity(dispatch, (None, Some(23.75)), || true, || {
+                        prepare_scroll_percent_write(Some(VARIANT::from(false)), (None, Some(23.75)), |property| {
+                            if property == UIA_ScrollVerticallyScrollablePropertyId { scrollable.clone() }
+                            else { assert_eq!(property, UIA_ScrollVerticalScrollPercentPropertyId); percent.clone() }
+                        })
+                    }, || panic!("blocked readback"), || panic!("blocked setter"))
+                }).unwrap_err();
+                assert_eq!(error.code, code);
+                assert_eq!(error.payload["dispatchPrimitiveAttempts"], 0);
+                assert!(!Value::Object(error.payload).to_string().contains("52.5"));
+            }
+            let sample = prepare_scroll_percent_write(Some(VARIANT::from(false)), (Some(23.75), None), |property| {
+                if property == UIA_ScrollHorizontallyScrollablePropertyId { Some(VARIANT::from(true)) }
+                else { assert_eq!(property, UIA_ScrollHorizontalScrollPercentPropertyId); Some(VARIANT::from(0.0f64)) }
+            }).unwrap();
+            assert_eq!(sample, (Some(0.0), None));
+        }
+
+        #[test]
+        fn scroll_percent_write_single_dual_axis_exact_readback_and_no_op_are_sample_free() {
+            for (requested, before, after, no_op, matched) in [
+                ((Some(23.75), None), (Some(0.0), None), (Some(23.75), Some(99.0)), false, Some(true)),
+                ((None, Some(100.0)), (None, Some(0.0)), (Some(99.0), Some(100.0)), false, Some(true)),
+                ((Some(23.75), Some(52.5)), (Some(0.0), Some(100.0)), (Some(23.75), Some(52.5)), false, Some(true)),
+                ((Some(23.75), Some(52.5)), (Some(0.0), Some(100.0)), (Some(23.75), Some(52.0)), false, Some(false)),
+                ((Some(23.75), None), (Some(23.75), None), (Some(23.75), None), true, Some(true)),
+                ((Some(23.75), None), (Some(23.75), None), (Some(52.5), None), true, Some(false)),
+                ((Some(23.75), None), (Some(0.0), None), (None, None), false, None),
+            ] {
+                let calls = std::cell::Cell::new(0);
+                let out = observe_action(&JsonObject::new(), "uia-semantic", "uia_set_scroll_percent_readback", |dispatch| {
+                    set_scroll_percent_with_identity(dispatch, requested, || true, || Ok(before), || after, || {
+                        calls.set(calls.get()+1); Ok(())
+                    })
+                }).unwrap();
+                assert_eq!(calls.get(), usize::from(!no_op));
+                assert_eq!(out["dispatchPrimitiveAttempts"], usize::from(!no_op));
+                assert_eq!(out["scrollPercentSetAcknowledged"], !no_op);
+                assert_eq!(out["scrollPercentMatched"], json!(matched));
+                assert_eq!(out["scrollPercentVerified"], !no_op && matched == Some(true));
+                assert_eq!(out["scrollPercentAlreadyMatched"], no_op && matched == Some(true));
+                assert_eq!(out["verified"], false);
+                assert_eq!(out["fallbackAttempted"], false);
+                if requested.0.is_none() { assert_eq!(out["horizontalScrollPercentMatched"], Value::Null); }
+                if requested.1.is_none() { assert_eq!(out["verticalScrollPercentMatched"], Value::Null); }
+                let serialized = Value::Object(out).to_string();
+                assert!(!serialized.contains("23.75"));
+                assert!(!serialized.contains("52.5"));
+            }
+        }
+
+        #[test]
+        fn scroll_percent_write_identity_loss_revokes_samples_and_failed_setter_never_verifies() {
+            for states in [[false, false, false], [true, false, false], [true, true, false]] {
+                let mut checks = states.into_iter();
+                let calls = std::cell::Cell::new(0);
+                let error = observe_action(&JsonObject::new(), "uia-semantic", "uia_set_scroll_percent_readback", |dispatch| {
+                    set_scroll_percent_with_identity(dispatch, (Some(23.75), None), || checks.next().unwrap(),
+                        || Ok((Some(0.0), None)), || (Some(23.75), None), || { calls.set(calls.get()+1); Ok(()) })
+                }).unwrap_err();
+                assert_eq!(error.code, "stale_target");
+                assert_eq!(calls.get(), usize::from(states[0] && states[1]));
+                assert_eq!(error.payload["scrollPercentMatched"], Value::Null);
+                assert_eq!(error.payload["scrollPercentChangeObserved"], Value::Null);
+                assert_eq!(error.payload["scrollPercentAlreadyMatched"], false);
+                assert_eq!(error.payload["scrollPercentVerified"], false);
+                assert_eq!(error.payload["targetIdentityMatched"], false);
+            }
+            let mut checks = [true, true, false].into_iter();
+            let error = observe_action(&JsonObject::new(), "uia-semantic", "uia_set_scroll_percent_readback", |dispatch| {
+                set_scroll_percent_with_identity(dispatch, (Some(23.75), None), || checks.next().unwrap(),
+                    || Ok((Some(23.75), None)), || (Some(23.75), None), || panic!("matched precheck must not write"))
+            }).unwrap_err();
+            assert_eq!(error.code, "stale_target");
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], 0);
+            assert_eq!(error.payload["scrollPercentAlreadyMatched"], false);
+            assert_eq!(error.payload["scrollPercentMatched"], Value::Null);
+            assert_eq!(error.payload["scrollPercentChangeObserved"], Value::Null);
+            let error = observe_action(&JsonObject::new(), "uia-semantic", "uia_set_scroll_percent_readback", |dispatch| {
+                set_scroll_percent_with_identity(dispatch, (Some(23.75), None), || true, || Ok((Some(0.0), None)),
+                    || (Some(23.75), None), || Err(uia_error("provider_unavailable", "Setter acknowledgement unavailable.", "setScrollPercent")))
+            }).unwrap_err();
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], 1);
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], 0);
+            assert_eq!(error.payload["dispatched"], Value::Null);
+            assert_eq!(error.payload["scrollPercentSetAcknowledged"], false);
+            assert_eq!(error.payload["scrollPercentMatched"], true);
+            assert_eq!(error.payload["scrollPercentVerified"], false);
+            assert_eq!(error.payload["verified"], false);
         }
 
         #[test]
@@ -6619,7 +6927,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{uia_find, uia_invoke, uia_read, uia_read_with_options, uia_read_with_text_scope, uia_scroll, uia_scroll_into_view, uia_select, uia_set_expansion, uia_set_toggle_state, uia_set_range_value, uia_set_value};
+pub use imp::{uia_find, uia_invoke, uia_read, uia_read_with_options, uia_read_with_text_scope, uia_scroll, uia_scroll_into_view, uia_select, uia_set_expansion, uia_set_toggle_state, uia_set_scroll_percent, uia_set_range_value, uia_set_value};
 
 #[cfg(windows)]
 pub(crate) use imp::{ComGuard, WaitReader, create_automation, uia_list};
@@ -6853,6 +7161,18 @@ pub fn uia_set_expansion(
         error.payload.insert("expansionVerified".into(), serde_json::json!(false));
         error.payload.insert("expansionSetAcknowledged".into(), serde_json::json!(false));
         error.payload.insert("expansionAlreadySatisfied".into(), serde_json::json!(false));
+        Err(error)
+    })
+}
+
+#[cfg(not(windows))]
+pub fn uia_set_scroll_percent(
+    target: &crate::types::JsonObject, horizontal: Option<f64>, vertical: Option<f64>, _timeout_ms: u64,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    super::action_evidence::observe_action(target, "uia-semantic", "uia_set_scroll_percent_readback", |_| {
+        let mut error = validate_scroll_percent_input(horizontal, vertical).err().unwrap_or_else(||
+            crate::providers::ProviderError::unavailable("COM IUIAutomation provider is only available on Windows."));
+        attach_scroll_percent_readback(&mut error.payload, (horizontal, vertical), (None, None), (None, None), false, false);
         Err(error)
     })
 }

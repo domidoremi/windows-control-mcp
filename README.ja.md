@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.75.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.76.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -157,6 +157,8 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 
 `target.resolve`、`automation.step.resolve`、`observe.waitFor` の UIA 検索では、`query.name` で部分一致を指定します（ASCII の大文字と小文字を区別しません）。例：`{"name":"保存","controlType":"Button"}`。「保存して閉じる」を除外するには `{"nameExact":"保存","controlType":"Button"}` を指定します。`nameExact` は大文字・小文字と前後の空白を区別し、セマンティック操作で対象を再検索するときも完全一致を要求します。`name` と `nameExact` は併用できません。ほかに `automationId`、`className`、`runtimeIdHash`、`windowHandleHash`、0 始まりの `index` が使えます。すべての条件が一致する必要があります。未使用の項目は省略してください。`nameContains` などの未知の項目や空白のみの文字列は `validation_failed` になります。ウィンドウハッシュだけを指定するとウィンドウ自体が一致する場合があります。
 
+UIA クライアントはコントロールへのアクセス前に `AutoSetFocus` を無効化し、設定を確認します。作成や設定に失敗すると `provider_unavailable` を返し、暗黙にフォーカスするクライアントへは戻りません。UIA クライアント側の自動フォーカスを抑止する設定であり、アプリ自身の Pattern 実装によるフォーカス変更は保証しません。前景／カーソルの証拠と独立したアプリ状態の確認が必要です。
+
 ### 指定したウィンドウで UIA コントロールを探す
 
 各ツールを順番に個別に呼び出します。`evidenceLevel: "standard"` で各行の詳細を取得し、前の呼び出しで得た値をプレースホルダーに入れます。
@@ -270,6 +272,14 @@ DOM provider を有効にし、ループバック CDP を設定してから `obs
 サンプルは `data.rangeValues[0]` のみに返り、`value`、`minimum`、`maximum`、`smallChange`、`largeChange`、`isReadOnly` を含みます。失敗・非対応・非有限のプロパティは `null`、ゼロ・負数・小数は保持します。`GetCurrentPropertyValueEx(..., true)` と厳密な数値/真偽値型を使用し、UIA の既定値への置換を受け入れません。書き込み前の確認と読戻しにも同じ規則を適用し、境界不明なら setter を呼び出さず、後値が不明ならゼロ設定を確認できません。`rangeValueObservation=observed` は少なくとも 1 項目を読み取ったことだけを示し、全項目の取得や逐次読み取りの原子性を保証しません。全項目を取得できない場合は `read_failed`、パターンがない場合は `unsupported_pattern` です。
 
 `includeRangeValue` の既定値は `false` です。`rangeValueReadAttempted` は最初の範囲プロパティ getter に入るまで false です。保護されたコントロールや保護状態が不明な場合は読み取りません。識別が失われた場合はサンプルを破棄し、試行フラグのみ保持します。evidence・既定の要約・ワークフローのレシートとリプレイに数値は含まれません。直接取得するには standard/debug を指定します。`includeValue` と `includeText` は独立したオプションのままです。
+
+### スクロール位置を設定する
+
+ScrollPattern を公開する解決済みのウィンドウ限定 UIA ターゲットに、action.interact と action=setScrollPercent、horizontalPercent または verticalPercent を指定します。各軸は 0（先頭）から 100（末尾）の有限 JSON 数値で、少なくとも一軸が必須です。省略軸は NoScroll=-1 で変更しません。auto/semantic のみ対応し、他のアクションは両フィールドを拒否します。ピクセル変換、丸め、反復スクロール、DOM・メッセージ・入力へのフォールバックはありません。
+
+非保護状態を確認し、指定軸のスクロール可否と現在の百分率を UIA 既定値なしで厳密に読み取ります。初期位置が完全一致すれば変更を省略して独立に再読し、そうでなければ ScrollPattern.SetScrollPercent を最大一回呼びます。scrollPercentAlreadyMatched は前後の一致を要求します。scrollPercentSetAcknowledged は呼び出し確認を、scrollPercentVerified はその確認とウィンドウ／runtime 身元・指定軸の完全一致を要求します。全体の verified は false です。省略軸や不明な読取比較は null で、身元喪失時は比較を破棄して派発進捗を保持します。失敗した setter は一致した読取でも検証済みになりません。
+
+量子化や非同期レイアウトにより呼び出し確認後も不一致になり得ます。位置は target.read(includeScroll=true) で別に取得します。検索タイムアウトは同期 COM 呼び出しの上限ではなく、順次読取と身元確認は非原子的で業務完了を証明しません。アクション／ワークフローのレシートは位置数値を含まず、再生で位置を再設定しません。
 
 ### スライダーの値を設定する
 

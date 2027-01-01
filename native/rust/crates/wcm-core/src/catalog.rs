@@ -92,15 +92,15 @@ fn observation_start_schema(properties: Value) -> JsonObject {
 
 fn interaction_schema(properties: Value) -> JsonObject {
     let mut schema = object_schema(properties, &["action"]);
-    schema.insert("if".into(), json!({
+    let range_condition = json!({
         "required":["action"], "properties":{"action":{"const":"setRangeValue"}}
-    }));
-    schema.insert("then".into(), json!({
+    });
+    let range_requirements = json!({
         "required":["targetId","rangeValue"],
         "not":{"required":["toggleState"]},
         "properties":{"executionMode":{"enum":["auto","semantic"]}}
-    }));
-    schema.insert("else".into(), json!({
+    });
+    let other_actions = json!({
         "not":{"required":["rangeValue"]},
         "if":{"required":["action"],"properties":{"action":{"const":"setToggleState"}}},
         "then":{"required":["targetId","toggleState"],"properties":{"executionMode":{"enum":["auto","semantic"]}}},
@@ -109,7 +109,21 @@ fn interaction_schema(properties: Value) -> JsonObject {
             "if":{"required":["action"],"properties":{"action":{"enum":["expand","collapse"]}}},
             "then":{"required":["targetId"],"properties":{"executionMode":{"enum":["auto","semantic"]}}}
         }
+    });
+    let legacy = json!({
+        "if":range_condition,
+        "then":range_requirements,
+        "else":other_actions,
+        "not":{"anyOf":[{"required":["horizontalPercent"]},{"required":["verticalPercent"]}]}
+    });
+    schema.insert("if".into(), json!({"properties":{"action":{"const":"setScrollPercent"}},"required":["action"]}));
+    schema.insert("then".into(), json!({
+        "required":["targetId"],
+        "anyOf":[{"required":["horizontalPercent"]},{"required":["verticalPercent"]}],
+        "not":{"anyOf":[{"required":["rangeValue"]},{"required":["toggleState"]}]},
+        "properties":{"executionMode":{"enum":["auto","semantic"]}}
     }));
+    schema.insert("else".into(), legacy);
     schema
 }
 
@@ -1062,6 +1076,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                             "scrollIntoView",
                             "setRangeValue",
                             "setToggleState",
+                            "setScrollPercent",
                             "expand",
                             "collapse",
                             "typeText",
@@ -1102,6 +1117,8 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "text": { "type": "string", "description": "Win32 background typeText queues one carriage return per CRLF, CR or LF, without Enter key events. Unicode windows receive UTF-16 WM_CHAR units. Use pressKey for a key action. Queue acknowledgement does not verify the resulting text." },
                     "rangeValue": { "type": "number", "description": "Required only for setRangeValue on a resolved window-scoped UIA target in auto/semantic mode. Calls RangeValuePattern.SetValue once after confirming an unprotected, writable control, finite ordered bounds and an in-range request. Preconditions and readback use strict property reads with UIA defaults disabled; unknown bounds or read-only state stop before dispatch, and an unavailable after-value cannot verify zero. No string parsing, clamping, rounding, step quantization or fallback. Readback compares finite values exactly. Receipts include acknowledgement and comparison flags, not numeric samples. Use target.read(includeRangeValue=true) for an explicit sample." },
                     "toggleState": { "type": "string", "enum": ["on", "off"], "description": "Required only for setToggleState on a resolved window-scoped UIA target in auto/semantic mode. A matching known state skips Toggle; otherwise at most one Toggle is attempted, followed by an independent strict readback. Unknown or indeterminate initial state stops before dispatch. No cycling or fallback. toggleAlreadySatisfied requires a matching second sample; toggleStateVerified requires an acknowledged mutation and matching readback. Neither proves application-level completion or atomicity." },
+                    "horizontalPercent": { "type":"number", "minimum":0, "maximum":100, "description":"Only for setScrollPercent on a resolved window-scoped UIA target in auto/semantic mode. At least one axis is required. Omitted axes remain unchanged via ScrollPattern.NoScroll. Specified axes must be confirmed scrollable with a known current percentage. One SetScrollPercent call at most; no clamping, rounding, fallback or pixel conversion. A matching state skips mutation and is sampled again. Readback is strict and compares requested percentages exactly; provider quantization can leave a successful dispatch unmatched. Receipts contain comparison flags only; target.read(includeScroll=true) explicitly samples positions. Samples are sequential, not atomic or proof of application completion." },
+                    "verticalPercent": { "type":"number", "minimum":0, "maximum":100, "description":"Vertical setScrollPercent position; 0 is start and 100 is end. See horizontalPercent for shared constraints. Omitted means leave this axis unchanged." },
                     "key": { "type": "string" },
                     "keys": {
                         "type": "array",

@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.75.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.76.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -157,6 +157,8 @@ The active window or a screen region is never substituted for a requested target
 
 For UIA lookups in `target.resolve`, `automation.step.resolve` and `observe.waitFor`, use `query.name` for substring matches (ASCII case-insensitive), e.g. `{"name":"Save","controlType":"Button"}`. Use `{"nameExact":"Save","controlType":"Button"}` to exclude `Save As`. `nameExact` preserves case and surrounding spaces, including when a semantic action locates the target again. Specify at most one of `name` and `nameExact`. Other supported fields are `automationId`, `className`, `runtimeIdHash`, `windowHandleHash` and zero-based `index`. All filters must match. Omit unused selectors: unknown fields such as `nameContains` and blank strings return `validation_failed`. A window hash alone can match the window itself.
 
+UIA clients disable `AutoSetFocus` and confirm the setting before accessing controls. Client creation or configuration failure returns `provider_unavailable`; there is no fallback to an implicitly focusing client. This prevents UIA's client-side automatic focus, not focus changes initiated by an application's own pattern implementation. Foreground/cursor evidence and independent application-state checks remain necessary.
+
 ### Find a UIA control in one window
 
 Call each tool separately with `evidenceLevel: "standard"` to see the full rows. Substitute the values from the preceding results.
@@ -270,6 +272,14 @@ For a resolved window-scoped UIA target, pass `{"targetId":"<targetId>","include
 The sample is returned only in `data.rangeValues[0]`, with `value`, `minimum`, `maximum`, `smallChange`, `largeChange` and `isReadOnly`. Failed, unsupported or non-finite properties are `null`; zero, negative and fractional values are preserved. Reads use `GetCurrentPropertyValueEx(..., true)` with strict numeric/boolean types, without UIA default-value substitution. The same rule applies to write preconditions and readback: an unknown bound blocks the setter, and an unavailable after-value cannot verify a request for zero. `rangeValueObservation=observed` means at least one property was read, not that every property is known or that the sequential reads form an atomic snapshot. All unavailable properties produce `read_failed`. An absent pattern produces `unsupported_pattern`.
 
 `includeRangeValue` defaults to `false`; `rangeValueReadAttempted` stays false until the first range property getter. Protected or protection-unknown controls are not sampled. Identity loss discards all samples while retaining the attempt flag. Evidence, default summaries, workflow receipts and replay omit the numeric sample; use standard/debug to receive it directly. `includeValue` and `includeText` remain separate options.
+
+### Set a scroll position
+
+For a resolved window-scoped UIA target exposing ScrollPattern, call action.interact with action=setScrollPercent and horizontalPercent and/or verticalPercent. Each supplied axis is a finite JSON number from 0 (start) through 100 (end); at least one is required. Omitted axes use NoScroll=-1 and remain unchanged. Only auto/semantic modes are supported. Other actions reject these fields. There is no pixel conversion, clamping, rounding, scrolling loop, DOM route, message or input fallback.
+
+The control must be confirmed unprotected. Each requested axis must be confirmed scrollable and have a known current percentage using strict property reads without UIA default-value substitution. An exact initial match skips mutation and is independently sampled again; otherwise one ScrollPattern.SetScrollPercent call is attempted. scrollPercentAlreadyMatched requires both samples to match. scrollPercentSetAcknowledged records setter acknowledgement separately; scrollPercentVerified requires acknowledgement, matched window/runtime identity and an exact requested-axis readback. Overall verified stays false. An omitted-axis match is null; unavailable readback produces null comparisons, and identity loss revokes comparisons while retaining dispatch progress. A failed setter cannot be verified by matching readback.
+
+Provider quantization or asynchronous layout can leave an acknowledged request unmatched. Use target.read(includeScroll=true) for a separate position sample. Lookup timeout is not a hard synchronous COM deadline; samples and identity checks are sequential, not atomic or proof of business completion. Action and workflow receipts omit numeric positions. Workflow replay returns historical receipts without setting the position again.
 
 ### Set a slider value
 
