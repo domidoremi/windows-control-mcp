@@ -58,6 +58,35 @@ pub fn run_core_smoke(options: CoreSmokeOptions) -> Result<SmokeReport, String> 
         ],
     )?;
     let server_desc = client.server_desc.clone();
+    let outcome = run_core_checks(&mut client);
+    let cleanup_started = Instant::now();
+    let cleanup = client.finish_checked(outcome.is_err());
+    let steps = match (outcome, cleanup) {
+        (Ok(steps), Ok(cleanup)) => {
+            let mut steps = steps;
+            steps.push(SmokeStep {
+                name: "mcp.shutdown".to_owned(),
+                ok: true,
+                duration_ms: cleanup_started.elapsed().as_millis(),
+                detail: Some(cleanup),
+            });
+            steps
+        }
+        (Err(error), Ok(cleanup)) => return Err(format!("{error}; cleanup={cleanup}")),
+        (Ok(_), Err(cleanup)) => return Err(cleanup),
+        (Err(error), Err(cleanup)) => return Err(format!("{error}; {cleanup}")),
+    };
+    Ok(SmokeReport {
+        ok: true,
+        suite: "core".to_owned(),
+        server: server_desc,
+        duration_ms: started.elapsed().as_millis(),
+        step_count: steps.len(),
+        steps,
+    })
+}
+
+fn run_core_checks(client: &mut McpStdioClient) -> Result<Vec<SmokeStep>, String> {
     let mut steps = Vec::new();
 
     // 1. initialize
@@ -488,23 +517,7 @@ pub fn run_core_smoke(options: CoreSmokeOptions) -> Result<SmokeReport, String> 
         });
     }
 
-    let t0 = Instant::now();
-    let cleanup = client.finish()?;
-    steps.push(SmokeStep {
-        name: "mcp.shutdown".to_string(),
-        ok: true,
-        duration_ms: t0.elapsed().as_millis(),
-        detail: Some(cleanup),
-    });
-
-    Ok(SmokeReport {
-        ok: true,
-        suite: "core".to_owned(),
-        server: server_desc,
-        duration_ms: started.elapsed().as_millis(),
-        step_count: steps.len(),
-        steps,
-    })
+    Ok(steps)
 }
 
 pub fn run_install_rollback_smoke(root: Option<&Path>) -> Result<SmokeReport, String> {
@@ -1593,6 +1606,9 @@ fn http_exchange(port: u16, request: &str) -> Result<String, String> {
 }
 
 pub(crate) fn initialized_server_info(response: &Value) -> Result<Value, String> {
+    if let Some(error) = response.get("error") {
+        return Err(format!("initialize returned JSON-RPC error: {error}"));
+    }
     let name = response
         .pointer("/result/serverInfo/name")
         .and_then(Value::as_str)
@@ -2288,6 +2304,15 @@ mod tests {
         assert_eq!(
             details["serverName"],
             json!("windows-control-mcp-native-rust")
+        );
+    }
+
+    #[test]
+    fn initialization_preserves_server_error_instead_of_reporting_a_missing_identity() {
+        let error = json!({"code":-32603, "message":"controlled startup error"});
+        assert_eq!(
+            initialized_server_info(&json!({"error":error})).unwrap_err(),
+            format!("initialize returned JSON-RPC error: {error}"),
         );
     }
 

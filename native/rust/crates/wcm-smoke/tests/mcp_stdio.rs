@@ -62,6 +62,29 @@ fn fixture(mode: &str) {
     let mut input = stdin.lock();
     let stdout = io::stdout();
     let mut output = stdout.lock();
+    if mode.starts_with("core-") {
+        assert_eq!(env::var("WINDOWS_CONTROL_MCP_PROFILE").unwrap(), "desktop-auto");
+        assert_eq!(env::var("WINDOWS_CONTROL_MCP_ENABLE_AUDIT").unwrap(), "0");
+        writeln!(io::stderr(), "core startup diagnostic marker").unwrap();
+        let request = read_message(&mut input, "initialize");
+        let response = if mode == "core-error" {
+            json!({"jsonrpc":"2.0", "id":request["id"],
+                "error":{"code":-32603, "message":"controlled startup error"}})
+        } else {
+            json!({"jsonrpc":"2.0", "id":request["id"], "result":{
+                "protocolVersion":"2025-03-26", "capabilities":{},
+                "serverInfo":{"name":"wrong-server", "version":"fixture"}}})
+        };
+        writeln!(output, "{response}").unwrap();
+        output.flush().unwrap();
+        if mode != "core-error" {
+            read_message(&mut input, "notifications/initialized");
+        }
+        let mut trailing = String::new();
+        assert_eq!(input.read_line(&mut trailing).unwrap(), 0, "failed startup must close stdin without calling tools");
+        if mode == "core-lingering" { thread::sleep(FIXTURE_LIFETIME); }
+        return;
+    }
     if mode == "stderr-startup" || mode == "stderr-success" {
         let mut stderr = io::stderr().lock();
         stderr.write_all(&vec![b'x'; 64 * 1024]).unwrap();
@@ -426,7 +449,35 @@ fn handshake_case(mode: &str) {
     }
 }
 
+fn core_failure_case(mode: &str) {
+    let started = Instant::now();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_windows-control-smoke"))
+        .args(["core", "--server-bin"])
+        .arg(env::current_exe().unwrap())
+        .env(FIXTURE_MODE_ENV, mode)
+        .output().unwrap();
+    assert_elapsed(mode, started.elapsed(), 1);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "failed core startup must not produce a successful report");
+    let error = String::from_utf8_lossy(&output.stderr);
+    if mode == "core-error" {
+        assert!(error.contains("initialize returned JSON-RPC error"), "{error}");
+        assert!(error.contains("controlled startup error"), "{error}");
+        assert!(!error.contains("unexpected serverInfo.name"), "{error}");
+    } else {
+        assert!(error.contains("unexpected serverInfo.name"), "{error}");
+    }
+    let cleanup: Value = serde_json::from_str(error.split_once("; cleanup=").unwrap().1.trim()).unwrap();
+    assert_cleanup(&cleanup);
+    assert_eq!(cleanup["cleanupCompleted"], true);
+    assert_eq!(cleanup["serverTerminationAttempted"], mode == "core-lingering");
+    if mode != "core-lingering" { assert_eq!(cleanup["serverExitCode"], 0); }
+    assert_eq!(cleanup["serverStderr"]["tail"], "core startup diagnostic marker\n");
+    assert_eq!(cleanup["serverStderr"]["readComplete"], true);
+}
+
 fn acceptance() {
+    for mode in ["core-invalid", "core-error", "core-lingering"] { core_failure_case(mode); }
     for mode in ["handshake-success", "handshake-nonzero", "handshake-lingering", "handshake-invalid"] {
         handshake_case(mode);
     }
@@ -446,6 +497,6 @@ fn acceptance() {
     for mode in failures {
         failed_case(mode);
     }
-    let cases = failures.len() + handshakes.len() + 8;
+    let cases = failures.len() + handshakes.len() + 11;
     eprintln!("MCP stdio lifecycle acceptance passed ({cases} cases).");
 }
