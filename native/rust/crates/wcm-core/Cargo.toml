@@ -23,3 +23,8 @@ windows-core.workspace = true
 name = "owned-worker"
 path = "tests/owned_worker.rs"
 harness = false
+
+[[test]]
+name = "clipboard-station"
+path = "tests/clipboard_station.rs"
+harness = false

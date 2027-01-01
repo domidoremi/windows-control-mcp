@@ -75,3 +75,8 @@ jobs:
           }
           exit $LASTEXITCODE
         working-directory: native/rust
+      - name: Test clipboard in a new private window station
+        # This requires named-station permission and fails if it is unavailable.
+        # Ordinary local runs skip it rather than requesting elevated permissions.
+        run: cargo test --locked -j 1 -p wcm-core --test clipboard-station -- --ignored
+        working-directory: native/rust
