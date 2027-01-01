@@ -1986,7 +1986,7 @@ if ($desk -eq [IntPtr]::Zero -or -not [DocumentDesktop]::GetUserObjectInformatio
 Add-Type -AssemblyName PresentationFramework
 $window = [System.Windows.Window]::new()
 $window.Title = 'Wcm owned worker fixture ready'
-$window.Width = 360; $window.Height = 220
+$window.Width = 360; $window.Height = 300
 $window.ShowActivated = $false
 $panel = [System.Windows.Controls.StackPanel]::new()
 foreach ($id in @('83','84')) {
@@ -1996,6 +1996,15 @@ foreach ($id in @('83','84')) {
     if ($id -eq '83') { $box.Text = "A😀中文`r`nsecond line" }
     [void]$panel.Children.Add($box)
 }
+$slider = [System.Windows.Controls.Slider]::new()
+$slider.Minimum = -40; $slider.Maximum = 100; $slider.Value = -23.75
+$slider.SmallChange = 0.5; $slider.LargeChange = 5
+[System.Windows.Automation.AutomationProperties]::SetAutomationId($slider, '85')
+[void]$panel.Children.Add($slider)
+$progress = [System.Windows.Controls.ProgressBar]::new()
+$progress.Minimum = 0; $progress.Maximum = 200; $progress.Value = 72.5
+[System.Windows.Automation.AutomationProperties]::SetAutomationId($progress, '86')
+[void]$panel.Children.Add($progress)
 $window.Content = $panel
 [void]$window.ShowDialog()
 "#;
@@ -2025,6 +2034,43 @@ $window.Content = $panel
             };
             let document = resolve(DOCUMENT_ID);
             let empty = resolve(EMPTY_DOCUMENT_ID);
+            let slider = resolve(85);
+            let progress = resolve(86);
+            let cached = runtime.run_tool("target.preview", &json!({"targetId":slider}));
+            assert!(cached["data"]["target"]["supportedPatterns"].as_array().unwrap().contains(&json!("RangeValue")), "{cached:?}");
+            let omitted_range = runtime.run_tool("target.read", &json!({"targetId":slider}));
+            assert_eq!(omitted_range["data"]["rangeValueObservation"], "not_requested");
+            assert_eq!(omitted_range["data"]["rangeValueReadAttempted"], false);
+            assert!(omitted_range["data"].get("rangeValues").is_none());
+            for (target, value, min, max, read_only) in [
+                (&slider, -23.75, -40.0, 100.0, false),
+                (&progress, 72.5, 0.0, 200.0, true),
+            ] {
+                let result = runtime.run_tool("target.read", &json!({"targetId":target,"includeRangeValue":true,"evidenceLevel":"standard"}));
+                assert_eq!(result["ok"], true, "{result:?}");
+                assert_eq!(result["data"]["rangeValueObservation"], "observed");
+                assert_eq!(result["data"]["rangeValueReadAttempted"], true);
+                assert_eq!(result["data"]["rangeValues"][0]["value"].as_f64(), Some(value));
+                assert_eq!(result["data"]["rangeValues"][0]["minimum"].as_f64(), Some(min));
+                assert_eq!(result["data"]["rangeValues"][0]["maximum"].as_f64(), Some(max));
+                assert_eq!(result["data"]["rangeValues"][0]["isReadOnly"], read_only);
+                if target == &slider {
+                    assert_eq!(result["data"]["rangeValues"][0]["smallChange"].as_f64(), Some(0.5));
+                    assert_eq!(result["data"]["rangeValues"][0]["largeChange"].as_f64(), Some(5.0));
+                }
+                assert_eq!(result["data"]["valueReadAttempted"], false);
+                assert_eq!(result["data"]["textReadAttempted"], false);
+                assert!(result["evidence"].get("rangeValues").is_none());
+                let summary = wcm_core::result::apply_evidence_level(result, None, None);
+                assert_eq!(summary["summary"]["rangeValuesCount"], 1);
+                assert!(summary["summary"].get("rangeValues").is_none());
+                assert!(!serde_json::to_string(&summary).unwrap().contains(&value.to_string()));
+            }
+            let unsupported = runtime.run_tool("target.read", &json!({"targetId":document,"includeRangeValue":true}));
+            assert_eq!(unsupported["ok"], true, "{unsupported:?}");
+            assert_eq!(unsupported["data"]["rangeValueObservation"], "unsupported_pattern");
+            assert_eq!(unsupported["data"]["rangeValueReadAttempted"], false);
+            assert!(unsupported["data"].get("rangeValues").is_none());
             let omitted = runtime.run_tool("target.read", &json!({"targetId":document}));
             assert_eq!(omitted["ok"], true, "{omitted:?}");
             assert_eq!(omitted["data"]["textReadAttempted"], false);
@@ -2072,7 +2118,7 @@ $window.Content = $panel
         assert_eq!(closed["data"]["processCleanupVerified"], true);
         assert_eq!(before.foreground.zip(after.foreground).map(|(a,b)| a == b), Some(true));
         assert_eq!(before.cursor.zip(after.cursor).map(|(a,b)| a == b), Some(true));
-        println!("document-readback={}", json!({"documentCasesPassed":cases,
+        println!("document-readback={}", json!({"documentCasesPassed":cases,"rangeValueCasesPassed":3,
             "cleanupVerified":true, "foregroundPreserved":true, "cursorPreserved":true}));
     }
 

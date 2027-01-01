@@ -803,7 +803,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "target.read",
             title: "Read UIA Control State",
-            description: "Read current state of one cached, window-scoped UIA target without clicking, focusing, writing, waking or capturing. Re-finds the control and checks its identity. Unknown or unsupported properties return null. includeValue is false by default; explicit true reads ValuePattern only after a confirmed non-password check. includeText is independently opt-in and reads a bounded TextPattern DocumentRange sample. Body text is returned only in data.values/data.texts with evidenceLevel standard/debug, never evidence, summaries or workflow receipts. No OCR or clipboard fallback. timeoutMs bounds target search, not a hard COM-call deadline.",
+            description: "Read current state of one cached, window-scoped UIA target without clicking, focusing, writing, waking or capturing. Re-finds the control and checks its identity. Unknown or unsupported properties return null. includeValue is false by default; explicit true reads ValuePattern only after a confirmed non-password check. includeText is independently opt-in and reads a bounded TextPattern DocumentRange sample. includeRangeValue is independently opt-in for RangeValuePattern numeric state. Sampled content is returned only in data.values/data.texts/data.rangeValues with evidenceLevel standard/debug, never evidence, summaries or workflow receipts. No OCR or clipboard fallback. timeoutMs bounds target search, not a hard COM-call deadline.",
             capability: "target.read",
             provider: "resolver",
             risk: ToolRisk::Read,
@@ -813,6 +813,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 "targetId":{"type":"string","minLength":1,"pattern":"\\S"},
                 "includeValue":{"type":"boolean","default":false},
                 "includeText":{"type":"boolean","default":false,"description":"Read a bounded TextPattern DocumentRange sample after confirming the control is unprotected. No fallback. Text is returned only in data.texts at standard/debug evidence level."},
+                "includeRangeValue":{"type":"boolean","default":false,"description":"Read RangeValuePattern value, minimum, maximum, smallChange, largeChange and isReadOnly after confirming the control is unprotected. Independent of includeValue/includeText. Numeric properties are returned only in data.rangeValues at standard/debug level, never evidence, summaries or workflow receipts. Unsupported, failed or non-finite properties are null. This is a sequential sample, not an atomic snapshot. No fallback or write."},
                 "maxChars":{"type":"integer","minimum":1,"maximum":16384,"default":4096},
                 "timeoutMs":{"type":"integer","minimum":50,"maximum":5000,"default":1000}
             }), &["targetId"]),

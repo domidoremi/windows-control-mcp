@@ -3939,9 +3939,10 @@ mod tests {
     fn workflow_document_receipts_and_idempotent_replay_omit_body() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let read = json!({"ok":true, "capability":"target.read",
-            "data":{"texts":[{"text":"synthetic-private-document"}]},
+            "data":{"texts":[{"text":"synthetic-private-document"}],"rangeValues":[{"value":-23.75}]},
             "evidence":{"textReadAttempted":true, "textObservation":"observed",
-                "textReturnedChars":26, "textTruncated":true, "dispatched":false}
+                "textReturnedChars":26, "textTruncated":true, "rangeValueReadAttempted":true,
+                "rangeValueObservation":"observed", "dispatched":false}
         }).as_object().unwrap().clone();
         let receipt = workflow_step_receipt(0, "target.read", &read);
         let evidence = workflow_run_evidence("document-plan",
@@ -3949,6 +3950,8 @@ mod tests {
         let text = serde_json::to_string(&evidence).unwrap();
         assert!(!text.contains("synthetic-private-document"));
         assert!(!text.contains("texts"));
+        assert!(!text.contains("rangeValues"));
+        assert!(!text.contains("-23.75"));
         assert_eq!(evidence["stepReceipts"]["0"]["result"]["evidence"]["textTruncated"], true);
         let tool = crate::catalog::tool_by_name("workflow.run").unwrap();
         let result = runtime.run_idempotent_plan(&tool, 0, "document-key", "document-plan", false, || {
@@ -3959,10 +3962,12 @@ mod tests {
         assert_eq!(replay["ok"], true);
         for result in [result, replay] {
             assert!(!serde_json::to_string(&result).unwrap().contains("synthetic-private-document"));
+            assert!(!serde_json::to_string(&result).unwrap().contains("-23.75"));
         }
         let state = runtime.state.read().unwrap();
         let CachedPlan::Completed { record, .. } = state.cached_plans.get("workflow.run:document-key").unwrap() else { panic!("missing completion") };
         assert!(!serde_json::to_string(&record.data).unwrap().contains("synthetic-private-document"));
+        assert!(!serde_json::to_string(&record.data).unwrap().contains("-23.75"));
     }
 
     #[test]

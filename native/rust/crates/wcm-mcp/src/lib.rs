@@ -689,13 +689,17 @@ mod tests {
             .find(|tool| tool["name"] == "target.read").unwrap();
         assert_eq!(read_tool["inputSchema"]["properties"]["includeText"]["type"], "boolean");
         assert_eq!(read_tool["inputSchema"]["properties"]["includeText"]["default"], false);
+        assert_eq!(read_tool["inputSchema"]["properties"]["includeRangeValue"]["type"], "boolean");
+        assert_eq!(read_tool["inputSchema"]["properties"]["includeRangeValue"]["default"], false);
         for (args, code) in [(json!({}), "validation_failed"),
             (json!({"targetId":" "}), "validation_failed"),
             (json!({"targetId":"missing","includeValue":null}), "validation_failed"),
             (json!({"targetId":"missing","includeText":null}), "validation_failed"),
+            (json!({"targetId":"missing","includeRangeValue":1}), "validation_failed"),
             (json!({"targetId":"missing","maxChars":0}), "validation_failed"),
             (json!({"targetId":"missing","timeoutMs":5001}), "validation_failed"),
             (json!({"targetId":"missing","includeText":true}), "target_not_found"),
+            (json!({"targetId":"missing","includeRangeValue":true}), "target_not_found"),
             (json!({"targetId":"missing"}), "target_not_found")] {
             let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
                 "params":{"name":"target.read","arguments":args}});
@@ -704,7 +708,7 @@ mod tests {
             let response: Value = serde_json::from_slice(&output).unwrap();
             let result = &response["result"]["structuredContent"];
             assert_eq!(result["error"]["code"], code, "{result}");
-            for key in ["liveReadAttempted","valueReadAttempted","textReadAttempted","captureAttempted","dispatched","verified"] {
+            for key in ["liveReadAttempted","valueReadAttempted","textReadAttempted","rangeValueReadAttempted","captureAttempted","dispatched","verified"] {
                 assert_eq!(result["evidence"][key], false, "{result}");
             }
         }

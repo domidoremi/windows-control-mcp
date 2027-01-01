@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.58.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.59.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -184,6 +184,14 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 读取文档正文时，显式传入 `{"targetId":"<targetId>","includeText":true,"maxChars":4096,"evidenceLevel":"standard"}`。`includeText` 默认 `false`，与 `includeValue` 独立；确认控件未受保护后，仅读取 TextPattern 的 `DocumentRange`，在 `data.texts[0].text` 返回样本。`textObservation` 返回 `not_requested`、`observed`、`unsupported_pattern`、`protected_control`、`protection_unknown` 或 `read_failed`。`textReadAttempted` 标记已进入 DocumentRange 读取；不支持时不回退到其他正文来源。
 
 `textReturnedChars` 为返回的 Unicode 标量数；`textTruncated` 标记样本超出 `maxChars`。未获得样本时两者均为 `null`。向 provider 传递有限 UTF-16 预算并预留一个额外标量作为截断探针，不报告全文长度。成功读取空文档返回 `""`。正文不进入摘要、evidence 或工作流及重放回执。DocumentRange 可能不包含页眉、脚注、批注等辅助内容。
+
+### 读取滑块或进度指示器
+
+对已定位且限定窗口的 UIA 目标，向 `target.read` 传入 `{"targetId":"<targetId>","includeRangeValue":true,"evidenceLevel":"standard"}`，独立启用 RangeValuePattern 读取，不设值，不回退到文本、OCR 或输入。可用时 `supportedPatterns` 包含 `RangeValue`。
+
+样本仅返回在 `data.rangeValues[0]`，含 `value`、`minimum`、`maximum`、`smallChange`、`largeChange` 和 `isReadOnly`。失败、不支持或非有限数属性为 `null`，保留零、负数和小数。`rangeValueObservation=observed` 仅表示至少一项属性读取成功，不代表全部已知，也不代表顺序读取是原子快照；全部不可读时为 `read_failed`，缺少模式时为 `unsupported_pattern`。
+
+`includeRangeValue` 默认 `false`；`rangeValueReadAttempted` 在进入首个范围属性 getter 前保持 false。受保护或保护状态未知时不采样。身份丢失会丢弃全部样本，保留尝试标记。evidence、默认摘要、工作流回执及重放均不含数值样本，直接获取样本须用 standard/debug。`includeValue`、`includeText` 仍为独立选项。
 
 ### 在同一工作流中定位、操作并读取
 
