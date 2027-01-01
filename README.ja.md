@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.64.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.65.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -170,6 +170,8 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 名前で絞り込む場合、保護されたコントロールは対象外です。保護状態や名前を取得できず、他の条件でも除外できない場合は、`truncationReason="name_unavailable"`、`searchComplete=false` でページを終了し、`nextOffset` は返しません。名前の条件を外すと取得可能な項目を確認できます。
 
 安定した ID で調べるには `"automationId":"SaveCommand"` を指定します。`target.resolve` と同様に検索値の前後の空白を除き、ASCII の大文字と小文字を区別せず完全な AutomationId と照合します。名前、型、状態の条件と併用でき、すべての条件をページ分割前に適用します。`automationIdPreview` ではなく完全な ID を使い、保護されたコントロールは除外します。一致する可能性があるコントロールの保護状態や ID が取得できない場合、`truncationReason="automation_id_unavailable"`、`searchComplete=false` で終了し、`nextOffset` は返しません。この条件を外すと取得可能な項目を確認できます。複数条件では最初に判明した不明条件を返すため、`state_unknown` または `name_unavailable` が優先される場合があります。
+
+アプリ固有の UIA クラスを絞り込むには、`target.list` に `"className":"Button"` を指定します。`target.resolve` と同様、検索値のみ前後の空白を除き、ASCII の大文字と小文字を区別せず完全一致させます。他の条件と組み合わせ、ページ分割前に適用します。クラス情報だけの条件では保護されたコントロールを除外せず、名前と AutomationId の保護チェックは維持します。一致する可能性のあるクラスが取得不能または未対応の場合、`truncationReason="class_name_unavailable"`、`searchComplete=false` で終了し、`nextOffset` は返しません。複数条件では最初の不明条件を優先します。この条件は出力行にクラス名を追加しません。
 
 `target.list` の各行と `target.resolve` の UIA ターゲットで、`isEnabled`（有効）と `isOffscreen`（画面外）を確認できます。`null` は真偽値を取得できなかったことを示します。どちらも読み取り時点の状態で、`target.preview` はキャッシュ値を返します。有効になるまで待つには、`observe.waitFor` に `condition="uia_enabled"` を指定します。
 
