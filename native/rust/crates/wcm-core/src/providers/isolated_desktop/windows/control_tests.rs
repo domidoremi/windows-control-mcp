@@ -258,6 +258,23 @@ fn owned_desktop_native_capture_and_semantic_probe() {
             let button = found["target"].as_object().ok_or_else(|| {
                 ProviderError::unavailable("Controlled UIA query did not return a target.")
             })?;
+            let class_name = button.get("className").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| ProviderError::unavailable("Controlled button class name missing."))?;
+            for (class, matches) in [(format!(" {} ", class_name.to_ascii_uppercase()), true),
+                (format!("{class_name} no-match"), false)] {
+                let filtered = runtime.run_tool("target.list", &json!({
+                    "windowHandleHash":hash, "controlType":"Button", "nameExact":"Commit marker",
+                    "className":class, "timeoutMs":3_000, "evidenceLevel":"standard",
+                }));
+                let expected = if matches { json!([discovered]) } else { json!([]) };
+                if filtered["ok"] != true || filtered["data"]["searchComplete"] != true
+                    || filtered["data"]["controls"] != expected
+                    || filtered["evidence"]["dispatched"] != false
+                    || filtered["evidence"]["targetStored"] != false
+                {
+                    return Err(ProviderError::new("verification_failed", "Button class filter differed from discovery.", filtered));
+                }
+            }
             if discovered["isEnabled"] != true || discovered["isOffscreen"].as_bool().is_none()
                 || button.get("isEnabled") != discovered.get("isEnabled")
                 || button.get("isOffscreen") != discovered.get("isOffscreen")

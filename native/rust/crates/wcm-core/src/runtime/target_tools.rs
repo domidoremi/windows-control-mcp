@@ -113,6 +113,7 @@ impl Runtime {
         let window = args["windowHandleHash"].as_str().expect("validated window scope").trim();
         let filter = uia::ControlFilter {
             control_type: args["controlType"].as_str().map(str::trim),
+            class_name: args["className"].as_str().map(str::trim),
             automation_id: args["automationId"].as_str().map(str::trim),
             name: args["nameExact"].as_str().or_else(|| args["name"].as_str().map(str::trim)),
             exact_name: args.get("nameExact").is_some(),
@@ -3023,12 +3024,14 @@ mod tests {
             (json!({"windowHandleHash":"fixture", "name":" Fix "}), (None, 0, 20, 1000)),
             (json!({"windowHandleHash":"fixture", "nameExact":" Fixture label "}), (None, 0, 20, 1000)),
             (json!({"windowHandleHash":"fixture", "automationId":" sAvE "}), (None, 0, 20, 1000)),
+            (json!({"windowHandleHash":"fixture", "className":" bUtToN "}), (None, 0, 20, 1000)),
         ] {
             let result = runtime.target_list(&tool, crate::result::now_ms(), &args, |window, filter, offset, limit, timeout| {
                 assert_eq!(window, "fixture");
                 assert_eq!((filter.control_type, offset, limit, timeout), expected);
                 assert_eq!(filter.exact_name, args.get("nameExact").is_some());
                 assert_eq!(filter.automation_id, args["automationId"].as_str().map(str::trim));
+                assert_eq!(filter.class_name, args["className"].as_str().map(str::trim));
                 assert_eq!(filter.name, args["nameExact"].as_str().or(args["name"].as_str().map(|_| "Fix")));
                 assert_eq!(json!(filter.is_enabled), args["isEnabled"]);
                 assert_eq!(json!(filter.is_offscreen), args["isOffscreen"]);
@@ -3129,6 +3132,24 @@ mod tests {
             });
         assert_eq!(result["data"]["searchComplete"], false);
         assert_eq!(result["data"]["truncationReason"], "automation_id_unavailable");
+        assert!(result["data"].get("nextOffset").is_none());
+        assert_eq!(result["evidence"]["targetStored"], false);
+    }
+
+    #[test]
+    fn target_list_unknown_class_preserves_incomplete_scan_without_next_offset() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("target.list").unwrap();
+        let result = runtime.target_list(&tool, crate::result::now_ms(),
+            &json!({"windowHandleHash":"fixture", "className":" Button ", "offset":5, "limit":1}),
+            |_, filter, _, _, _| {
+                assert_eq!(filter.class_name, Some("Button"));
+                Ok((vec![], json!({
+                    "searchComplete":false, "truncated":true, "truncationReason":"class_name_unavailable",
+                }).as_object().unwrap().clone()))
+            });
+        assert_eq!(result["data"]["searchComplete"], false);
+        assert_eq!(result["data"]["truncationReason"], "class_name_unavailable");
         assert!(result["data"].get("nextOffset").is_none());
         assert_eq!(result["evidence"]["targetStored"], false);
     }

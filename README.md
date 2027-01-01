@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.64.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.65.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -170,6 +170,8 @@ If `target.resolve` returns `stale_target` with `uiaFailureStage="target_readbac
 Name filters exclude protected controls. If the protection state or name cannot be read and the row might match, the page ends with `truncationReason="name_unavailable"`, `searchComplete=false` and no `nextOffset`. Remove the name filter to inspect the available fields.
 
 To inspect controls by a stable ID, add `"automationId":"SaveCommand"`. This matches the entire AutomationId, ignoring ASCII case and trimming the requested ID, as in `target.resolve`. Combine it with name, type and state filters; all filters apply before pagination. Matching uses the full ID, not `automationIdPreview`. Protected controls are excluded. An unreadable protection state or ID on a possible match ends the page with `truncationReason="automation_id_unavailable"`, `searchComplete=false` and no `nextOffset`; omit this filter to inspect available fields. Combined filters report the first unknown condition, so `state_unknown` or `name_unavailable` can take precedence.
+
+For an application-specific UIA class, add `"className":"Button"` to `target.list`. This matches the full class name, trims only the query and ignores only ASCII case, as in `target.resolve`. Combine it with the other filters before pagination. Class metadata alone does not exclude protected controls; name and AutomationId filters retain their protection checks. A possible match with an unreadable or unsupported class ends the page with `truncationReason="class_name_unavailable"`, `searchComplete=false` and no `nextOffset`. The existing first-unknown-filter precedence applies. This filter does not add class names to output rows.
 
 Check `isEnabled` and `isOffscreen` in each `target.list` row or resolved UIA target. `null` means the property could not be read as a boolean. These are snapshots: `target.preview` returns cached values. To wait for an enabled control, use `observe.waitFor` with `condition="uia_enabled"`.
 

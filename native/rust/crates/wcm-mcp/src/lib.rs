@@ -834,7 +834,7 @@ mod tests {
             .find(|tool| tool["name"] == "target.list").unwrap();
         let schema = &tool["inputSchema"];
         assert_eq!(schema["required"], json!(["windowHandleHash"]));
-        for key in ["name", "nameExact", "automationId"] {
+        for key in ["name", "nameExact", "automationId", "className"] {
             let field = &schema["properties"][key];
             assert_eq!(field["type"], "string");
             assert_eq!(field["minLength"], 1);
@@ -868,6 +868,11 @@ mod tests {
             (json!({"windowHandleHash":"fixture", "automationId":" \t "}), "automationId"),
             (json!({"windowHandleHash":"fixture", "automationId":false}), "automationId"),
             (json!({"windowHandleHash":"fixture", "automationId":null}), "automationId"),
+            (json!({"windowHandleHash":"fixture", "className":""}), "className"),
+            (json!({"windowHandleHash":"fixture", "className":" \t "}), "className"),
+            (json!({"windowHandleHash":"fixture", "className":null}), "className"),
+            (json!({"windowHandleHash":"fixture", "className":1}), "className"),
+            (json!({"windowHandleHash":"fixture", "className":["Button"]}), "className"),
             (json!({"windowHandleHash":"fixture", "name":"Save", "nameExact":"Save"}), "nameExact"),
             (json!({"windowHandleHash":"fixture", "isEnabled":null}), "isEnabled"),
             (json!({"windowHandleHash":"fixture", "isEnabled":"false"}), "isEnabled"),
@@ -916,12 +921,16 @@ mod tests {
         let invalid_id = preview(json!({"windowHandleHash":"fixture", "automationId":" \t"}));
         assert_eq!(invalid_id["error"]["code"], "validation_failed");
         assert_eq!(invalid_id["evidence"]["inputPath"], "$.steps[0].arguments.automationId");
+        let invalid_class = preview(json!({"windowHandleHash":"fixture", "className":null}));
+        assert_eq!(invalid_class["error"]["code"], "validation_failed");
+        assert_eq!(invalid_class["evidence"]["inputPath"], "$.steps[0].arguments.className");
         let unknown = preview(json!({"windowHandleHash":"fixture", "isOffscreen":null}));
         assert_eq!(unknown["evidence"]["inputPath"], "$.steps[0].arguments.isOffscreen");
         let conflict = preview(json!({"windowHandleHash":"fixture", "name":"Save", "nameExact":"Save"}));
         assert_eq!(conflict["error"]["code"], "validation_failed");
         assert_eq!(conflict["evidence"]["inputPath"], "$.steps[0].arguments.nameExact");
         for args in [
+            json!({"windowHandleHash":"fixture", "className":" bUtToN ", "controlType":"Button", "offset":1, "limit":1}),
             json!({"windowHandleHash":"fixture", "name":" SaV ", "controlType":"Button", "limit":1}),
             json!({"windowHandleHash":"fixture", "nameExact":" Save ", "isEnabled":true}),
             json!({"windowHandleHash":"fixture", "automationId":" SaveCommand ", "nameExact":"Save", "controlType":"Button", "isEnabled":true, "offset":1, "limit":1}),
