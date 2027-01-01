@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.86.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.87.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -83,6 +83,10 @@ JSON/TOML 的每个 `env` 成员都必须为字符串，自定义键也不例外
 通过 Cargo 启动时，`client-config-check` 和 `install-client` 要求项目根目录下存在 `native/rust/Cargo.toml` 文件。遇到 `cargo_workspace_missing` 时请检查 `--root`，或用 `--entrypoint-path` 指向独立的服务端可执行文件。
 
 `install-client` 还要求其进程的 PATH 能解析 Cargo；否则预览和 `--apply` 均在创建备份或修改客户端配置前返回 `cargo_command_unresolved`。须让客户端进程能找到 Cargo，或用 `--entrypoint-path` 选择独立服务端 EXE；EXE 安装不依赖 Cargo。PATH 解析通过不表示 Cargo 编译或服务启动已验证。
+
+`install-client` 仅修复所选服务的启动命令和参数，保留已有客户端字段、环境变量及自定义字段中的数值字面量。未传入 `--profile` 时，现有模式不变，原本缺失的键也不添加；新条目默认 `manual`。显式指定时只更新该环境键，不移除优先级更高的 trusted full-auto 覆盖。条目或 env 结构无效、环境值不是字符串时，预览和应用均在备份或写入前停止。预览模板只列出启动字段及显式请求或新条目的模式，不回显保留的自定义字段和环境值，不可用作整体替换条目。修改已有文件时生成可回滚备份；匹配的条目不重写。
+
+JSON 修复建议使用当前实际 `windows-control-dev` 可执行文件及 PowerShell 字面量引用，无 Cargo 源码的独立安装也可运行。未指定 `--expected-profile` 时不改变现有模式。保留的环境数据无效，或与 `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` 冲突时，返回显式检查环境的提示，不建议破坏性或无效重装。检查不会自动修复，也不检查客户端当前会话。
 
 ### 验证 stdio 连接
 

@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Map, Value, json};
-use wcm_core::{AUTOMATION_PROFILE_NAMES, IncomingJson};
+use wcm_core::{AUTOMATION_PROFILE_NAMES, IncomingJson, RuntimeEnv, resolve_automation_profile};
 
 use crate::client_entry::{
     CommandSpec, EntryPaths, EntrypointInspection, SERVER_NAME, absolutize, command_spec, inspect_entrypoint,
@@ -225,15 +225,25 @@ pub fn install_client(options: InstallOptions) -> Result<InstallResult, String> 
     install_client_with_command(options, command_spec)
 }
 
+fn set_entry_field(fields: &mut RawFields, key: &str, value: Value) -> Result<bool, String> {
+    let previous = fields.get(key).map(|raw| serde_json::from_str::<Value>(raw.get()))
+        .transpose().map_err(|_| format!("invalid client entry field {key}"))?;
+    if previous.as_ref() == Some(&value) {
+        return Ok(false);
+    }
+    fields.insert(key.to_owned(), to_raw_value(&value).map_err(|err| format!("serialize JSON: {err}"))?);
+    Ok(true)
+}
+
 fn install_client_with_command(
     options: InstallOptions, resolve_command: impl FnOnce(&EntryPaths) -> CommandSpec,
 ) -> Result<InstallResult, String> {
     let entry_paths = resolve_paths(options.root.as_deref(), options.entrypoint_path.as_deref())?;
-    let profile = options
+    let requested_profile = options
         .profile
-        .filter(|p| !p.trim().is_empty())
-        .unwrap_or_else(|| "manual".to_owned());
-    if !AUTOMATION_PROFILE_NAMES.contains(&profile.as_str()) {
+        .filter(|p| !p.trim().is_empty());
+    if let Some(profile) = &requested_profile
+        && !AUTOMATION_PROFILE_NAMES.contains(&profile.as_str()) {
         return Err(format!("unsupported automation profile {profile:?}"));
     }
 
@@ -284,16 +294,53 @@ fn install_client_with_command(
             "cargo_command_unresolved: Cargo command could not be resolved from PATH. Make Cargo available to the client process or specify the standalone server executable with --entrypoint-path, then restart the client. No client config was modified.".to_owned(),
         );
     }
-    let entry_value = json!({
-        "command": spec.command,
-        "args": spec.args,
-        "env": {
-            "WINDOWS_CONTROL_MCP_PROFILE": profile
+    let mut config_obj = if config_file_exists(&config_path)? {
+        EditableConfig::read(&config_path)?
+    } else {
+        EditableConfig::default()
+    };
+    let current = config_obj.servers.get(SERVER_NAME);
+    let new_entry = current.is_none();
+    let mut entry: RawFields = match current {
+        Some(raw) => serde_json::from_str(raw.get()).map_err(|_|
+            format!("mcpServers.{SERVER_NAME} must be a JSON object; client config was not modified"))?,
+        None => RawFields::new(),
+    };
+    let mut environment: RawFields = match entry.get("env") {
+        Some(raw) => serde_json::from_str(raw.get()).map_err(|_|
+            "Client env must be a JSON object; client config was not modified".to_owned())?,
+        None => RawFields::new(),
+    };
+    let mut profile_env = RuntimeEnv::new();
+    for (key, raw) in &environment {
+        let value = serde_json::from_str::<String>(raw.get()).map_err(|_|
+            "Client environment values must be strings; client config was not modified".to_owned())?;
+        profile_env.insert(key.clone(), value);
+    }
+    let profile_update = requested_profile.as_deref().or(new_entry.then_some("manual"));
+    let mut changed = new_entry;
+    changed |= set_entry_field(&mut entry, "command", json!(spec.command))?;
+    changed |= set_entry_field(&mut entry, "args", json!(spec.args))?;
+    if let Some(profile) = profile_update {
+        if set_entry_field(&mut environment, "WINDOWS_CONTROL_MCP_PROFILE", json!(profile))? {
+            entry.insert("env".to_owned(), to_raw_value(&environment)
+                .map_err(|err| format!("serialize JSON: {err}"))?);
+            changed = true;
         }
+        profile_env.insert("WINDOWS_CONTROL_MCP_PROFILE".to_owned(), profile.to_owned());
+    }
+    let profile = resolve_automation_profile(&profile_env).to_owned();
+    // Preview only owned fields; never echo preserved custom fields or env values.
+    let mut entry_patch = json!({
+        "command": spec.command,
+        "args": spec.args
     });
+    if let Some(profile) = profile_update {
+        entry_patch["env"] = json!({"WINDOWS_CONTROL_MCP_PROFILE":profile});
+    }
     let template = json!({
         "mcpServers": {
-            SERVER_NAME: entry_value
+            SERVER_NAME: entry_patch
         }
     });
 
@@ -313,23 +360,13 @@ fn install_client_with_command(
             profile,
             backup_path: None,
             backup_dir: None,
-            message: Some("No client config was modified. Re-run with --apply to write the mcpServers JSON client config.".to_owned()),
+            message: Some("No client config was modified. Template contains launch fields and an explicitly requested or new-entry profile only; existing client fields and environment are preserved, not shown. Re-run with --apply to update the mcpServers JSON client config.".to_owned()),
             template: Some(template),
         });
     }
 
-    let mut config_obj = if config_file_exists(&config_path)? {
-        EditableConfig::read(&config_path)?
-    } else {
-        EditableConfig::default()
-    };
-    let current = config_obj.servers.get(SERVER_NAME)
-        .map(|raw| serde_json::from_str::<Value>(raw.get()))
-        .transpose()
-        .map_err(|err| format!("parse JSON {}: {err}", config_path.display()))?;
-    let changed = current.as_ref() != Some(&entry_value);
     let backup_path = if changed {
-        let entry = to_raw_value(&entry_value).map_err(|err| format!("serialize JSON: {err}"))?;
+        let entry = to_raw_value(&entry).map_err(|err| format!("serialize JSON: {err}"))?;
         config_obj.servers.insert(SERVER_NAME.to_owned(), entry);
         config_obj.save(&config_path, &backup_dir, "claude_desktop_config")?
     } else {
@@ -742,6 +779,121 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn install_repairs_launch_fields_without_replacing_client_settings() -> io::Result<()> {
+        for existing_profile in [false, true] {
+            for explicit_profile in [false, true] {
+                let root = seed_install_root()?;
+                let config = root.join("client.json");
+                let backups = root.join("backups");
+                let profile_field = if existing_profile {
+                    r#","WINDOWS_CONTROL_MCP_PROFILE":"Desktop-Auto""#
+                } else { "" };
+                let original = format!(r#"{{"mcpServers":{{"windows-control-mcp":{{"command":"old.exe","args":["old"],"env":{{"CUSTOM":"synthetic-private-setting"{profile_field}}},"disabled":true,"numbers":[18446744073709551617,0.123456789012345678901,1.00e-12]}},"other":{{"command":"unchanged"}}}},"top":{{"keep":true}}}}"#);
+                fs::write(&config, &original)?;
+                let options = InstallOptions {
+                    root: Some(root.clone()), config_path: Some(config.clone()),
+                    entrypoint_path: Some(root.join("server.exe")), backup_dir: Some(backups.clone()),
+                    profile: explicit_profile.then(|| "input-auto".to_owned()), ..Default::default()
+                };
+                let install = |options| install_client_with_command(options, |paths| install_command(paths, false))
+                    .map_err(io::Error::other);
+                let preview = install(options.clone())?;
+                assert!(preview.dry_run && !preview.changed);
+                assert_eq!(fs::read_to_string(&config)?, original);
+                assert!(!backups.exists());
+                let rendered = serde_json::to_string(&preview)?;
+                assert!(!rendered.contains("synthetic-private-setting"));
+                assert!(!rendered.contains("numbers"));
+                let patch = &preview.template.as_ref().unwrap()["mcpServers"][SERVER_NAME];
+                assert_eq!(patch.get("env").is_some(), explicit_profile);
+                let applied = install(InstallOptions { apply: true, ..options.clone() })?;
+                assert!(applied.changed);
+                let after = fs::read_to_string(&config)?;
+                let document: Value = serde_json::from_str(&after)?;
+                let entry = &document["mcpServers"][SERVER_NAME];
+                assert_eq!(entry["command"], patch["command"]);
+                assert_eq!(entry["args"], json!([]));
+                assert_eq!(entry["env"]["CUSTOM"], "synthetic-private-setting");
+                assert_eq!(entry["disabled"], true);
+                let expected_profile = if explicit_profile { Some("input-auto") }
+                    else if existing_profile { Some("Desktop-Auto") } else { None };
+                assert_eq!(entry["env"]["WINDOWS_CONTROL_MCP_PROFILE"].as_str(), expected_profile);
+                assert_eq!(applied.profile, if explicit_profile { "input-auto" }
+                    else if existing_profile { "desktop-auto" } else { "manual" });
+                assert_eq!(document["mcpServers"]["other"], json!({"command":"unchanged"}));
+                assert_eq!(document["top"], json!({"keep":true}));
+                for literal in ["18446744073709551617", "0.123456789012345678901", "1.00e-12"] {
+                    assert!(after.contains(literal), "{literal}");
+                }
+                let backup = applied.backup_path.unwrap();
+                assert_eq!(fs::read_to_string(&backup)?, original);
+                let retry = install(InstallOptions { apply: true, ..options })?;
+                assert!(!retry.changed && retry.backup_path.is_none());
+                assert_eq!(fs::read_to_string(&config)?, after);
+                assert_eq!(fs::read_dir(&backups)?.count(), 1);
+                rollback_client(Path::new(&backup), &config).map_err(io::Error::other)?;
+                assert_eq!(fs::read_to_string(&config)?, original);
+                fs::remove_dir_all(root)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn install_preserves_absent_environment_and_trusted_profile_override() -> io::Result<()> {
+        for environment in [None, Some(json!({"WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO":"1"}))] {
+            let root = seed_install_root()?;
+            let config = root.join("client.json");
+            let mut entry = json!({"command":"old.exe"});
+            if let Some(environment) = &environment { entry["env"] = environment.clone(); }
+            fs::write(&config, json!({"mcpServers":{SERVER_NAME:entry}}).to_string())?;
+            for profile in [None, Some("manual")] {
+                let result = install_client_with_command(InstallOptions {
+                    root: Some(root.clone()), config_path: Some(config.clone()), apply: true,
+                    entrypoint_path: Some(root.join("server.exe")),
+                    profile: profile.map(str::to_owned), ..Default::default()
+                }, |paths| install_command(paths, false)).map_err(io::Error::other)?;
+                let after: Value = serde_json::from_str(&fs::read_to_string(&config)?)?;
+                let env = &after["mcpServers"][SERVER_NAME]["env"];
+                if environment.is_some() {
+                    assert_eq!(env["WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO"], "1");
+                    assert_eq!(result.profile, "dev-auto");
+                } else if profile.is_none() {
+                    assert!(after["mcpServers"][SERVER_NAME].get("env").is_none());
+                }
+            }
+            fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn install_rejects_invalid_entry_or_environment_without_backup_or_write() -> io::Result<()> {
+        let root = seed_install_root()?;
+        let config = root.join("client.json");
+        let backups = root.join("backups");
+        for entry in [json!(null), json!([]), json!("invalid"),
+            json!({"env":null}), json!({"env":[]}), json!({"env":"invalid"}),
+            json!({"env":{"CUSTOM":42}}), json!({"env":{"WINDOWS_CONTROL_MCP_PROFILE":true}})] {
+            let original = json!({"mcpServers":{SERVER_NAME:entry}}).to_string();
+            fs::write(&config, &original)?;
+            for apply in [false, true] {
+                for profile in [None, Some("manual")] {
+                    let result = install_client_with_command(InstallOptions {
+                        root: Some(root.clone()), config_path: Some(config.clone()), apply,
+                        entrypoint_path: Some(root.join("server.exe")), backup_dir: Some(backups.clone()),
+                        profile: profile.map(str::to_owned), ..Default::default()
+                    }, |paths| install_command(paths, false));
+                    assert!(result.unwrap_err().contains("client config was not modified"));
+                    assert_eq!(fs::read_to_string(&config)?, original);
+                    assert!(!backups.exists());
+                }
+            }
+        }
+        fs::remove_dir_all(root)
     }
 
     #[test]

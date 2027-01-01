@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.86.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.87.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -83,6 +83,10 @@ JSON/TOML の `env` は、カスタムキーを含め、すべて文字列であ
 Cargo 経由で起動する場合、`client-config-check` と `install-client` にはプロジェクトルートの `native/rust/Cargo.toml` ファイルが必要です。`cargo_workspace_missing` が表示されたら、`--root` を確認するか、`--entrypoint-path` で単体のサーバー実行ファイルを指定してください。
 
 `install-client` は、そのプロセスの PATH から Cargo を解決できることも要求します。解決できない場合、プレビューと `--apply` はバックアップの作成やクライアント設定の変更前に `cargo_command_unresolved` で失敗します。クライアントから Cargo を利用可能にするか、`--entrypoint-path` で独立したサーバー EXE を指定してください。EXE のインストールに Cargo は不要です。PATH の解決は Cargo によるビルドやサービス起動の検証ではありません。
+
+`install-client` は選択したサーバーの起動コマンドと引数のみを修復し、既存のクライアントフィールド、環境変数、カスタムフィールドの数値リテラルを保持します。`--profile` 省略時は既存のプロファイルとキーの未設定状態を保持し、新規エントリーは `manual` になります。明示時はその環境キーのみを更新し、優先する trusted full-auto オーバーライドも保持します。不正なエントリーや env 構造、文字列以外の環境値がある場合、プレビューと適用はバックアップや書き込み前に停止します。プレビューテンプレートは起動フィールドと明示指定または新規プロファイルのみを示し、保持するカスタムフィールドや環境値を表示しません。エントリー全体の置換には使用できません。既存ファイルの変更時はロールバック用バックアップを作成し、一致するエントリーは書き換えません。
+
+JSON の修復ヒントは実行中の `windows-control-dev` と PowerShell のリテラル引用を使い、Cargo ソースのない独立インストールでも実行できます。`--expected-profile` がなければ既存プロファイルを変更しません。不正な保持対象の環境データや `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` との競合には、破壊的または無効な再インストールではなく明示的な環境確認を案内します。チェックは修復を適用せず、現在のクライアントセッションを検査しません。
 
 ### stdio 接続を検証する
 
