@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.71.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.72.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -268,6 +268,14 @@ A confirmed unprotected, writable control, finite ordered bounds and an inclusiv
 `rangeValueSetAcknowledged` reports setter acknowledgement; `expectedRangeValueObserved` compares the finite after-value exactly with the request and `rangeValueChangeObserved` compares before/after values. `rangeValueVerified` requires acknowledgement, matching identity and exact after-value equality. Overall `verified=false` does not prove application-level completion. Provider quantization is reported as a mismatch. Unavailable readback leaves comparisons null; identity loss revokes comparisons while retaining dispatch progress. Action receipts omit requested values, samples and bounds. Use explicit `target.read(includeRangeValue=true)` for actual numbers.
 
 Setting the same value again can still have side effects. Use workflow.run below for idempotent recovery; replay does not repeat the setter.
+
+### Set a checkbox or switch state
+
+For a resolved window-scoped UIA target exposing TogglePattern, call `action.interact` with `{"action":"setToggleState","targetId":"<targetId>","toggleState":"on","executionMode":"semantic"}`. `toggleState` accepts only `on` or `off`, is required for this action and rejected by other actions. Only auto/semantic are supported. DOM, coordinate, OCR and image targets and background/intrusive modes stop before dispatch; no click, key, message or input fallback occurs. Existing `click` still toggles.
+
+Strict VT_I4 reads with UIA defaults disabled must establish an initial on/off state. Unknown or indeterminate states stop without cycling. A matching initial state skips Toggle and reports `noOp=true` with zero dispatch attempts; otherwise at most one Toggle call is attempted, even if a three-state control subsequently reports indeterminate. An independent second sample determines `toggleAlreadySatisfied` for a no-op. `toggleStateVerified` requires an acknowledged mutation, matching window/runtime identity and the requested after-state. `toggleSetAcknowledged` records acknowledgement separately. Overall `verified` remains false.
+
+Samples and identity checks are sequential, not atomic. Identity loss discards state samples while retaining dispatch progress; failed acknowledgement is not upgraded by matching readback. Lookup timeout does not bound synchronous COM calls. Inspect uncertain dispatch before retrying. Matching control state does not prove application-level completion. Workflow replay returns the previous receipt without another Toggle.
 
 ### Expand or collapse a control
 

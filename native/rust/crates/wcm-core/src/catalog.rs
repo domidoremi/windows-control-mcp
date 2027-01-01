@@ -97,12 +97,18 @@ fn interaction_schema(properties: Value) -> JsonObject {
     }));
     schema.insert("then".into(), json!({
         "required":["targetId","rangeValue"],
+        "not":{"required":["toggleState"]},
         "properties":{"executionMode":{"enum":["auto","semantic"]}}
     }));
     schema.insert("else".into(), json!({
         "not":{"required":["rangeValue"]},
-        "if":{"required":["action"],"properties":{"action":{"enum":["expand","collapse"]}}},
-        "then":{"required":["targetId"],"properties":{"executionMode":{"enum":["auto","semantic"]}}}
+        "if":{"required":["action"],"properties":{"action":{"const":"setToggleState"}}},
+        "then":{"required":["targetId","toggleState"],"properties":{"executionMode":{"enum":["auto","semantic"]}}},
+        "else":{
+            "not":{"required":["toggleState"]},
+            "if":{"required":["action"],"properties":{"action":{"enum":["expand","collapse"]}}},
+            "then":{"required":["targetId"],"properties":{"executionMode":{"enum":["auto","semantic"]}}}
+        }
     }));
     schema
 }
@@ -1020,6 +1026,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                             "scroll",
                             "scrollIntoView",
                             "setRangeValue",
+                            "setToggleState",
                             "expand",
                             "collapse",
                             "typeText",
@@ -1059,6 +1066,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "deltaY": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64, "description": "Positive scrolls up. Omitted means zero when deltaX is present, otherwise -120. After parsing, CDP receipts retain both planned deltas in tool coordinates even on failure. Only the CDP request reverses deltaY. Win32 background wheel messages require -32768 through 32767 on both axes before wake or dispatch." },
                     "text": { "type": "string", "description": "Win32 background typeText queues one carriage return per CRLF, CR or LF, without Enter key events. Unicode windows receive UTF-16 WM_CHAR units. Use pressKey for a key action. Queue acknowledgement does not verify the resulting text." },
                     "rangeValue": { "type": "number", "description": "Required only for setRangeValue on a resolved window-scoped UIA target in auto/semantic mode. Calls RangeValuePattern.SetValue once after confirming an unprotected, writable control, finite ordered bounds and an in-range request. Preconditions and readback use strict property reads with UIA defaults disabled; unknown bounds or read-only state stop before dispatch, and an unavailable after-value cannot verify zero. No string parsing, clamping, rounding, step quantization or fallback. Readback compares finite values exactly. Receipts include acknowledgement and comparison flags, not numeric samples. Use target.read(includeRangeValue=true) for an explicit sample." },
+                    "toggleState": { "type": "string", "enum": ["on", "off"], "description": "Required only for setToggleState on a resolved window-scoped UIA target in auto/semantic mode. A matching known state skips Toggle; otherwise at most one Toggle is attempted, followed by an independent strict readback. Unknown or indeterminate initial state stops before dispatch. No cycling or fallback. toggleAlreadySatisfied requires a matching second sample; toggleStateVerified requires an acknowledged mutation and matching readback. Neither proves application-level completion or atomicity." },
                     "key": { "type": "string" },
                     "keys": {
                         "type": "array",

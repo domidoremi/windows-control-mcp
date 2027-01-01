@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.71.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.72.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -268,6 +268,14 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 `rangeValueSetAcknowledged` は setter の応答確認、`expectedRangeValueObserved` は有限の後値と要求の厳密一致、`rangeValueChangeObserved` は前後値の比較です。`rangeValueVerified` は応答確認・識別一致・後値の厳密一致を要求します。全体の `verified=false` は業務操作の完了を証明しません。provider が量子化した異なる値は不一致です。読戻しが不明なら比較は null、識別失敗では比較を撤回し分発進捗を保持します。アクションのレシートには要求値・サンプル・上下限を含めません。実数値は明示的な `target.read(includeRangeValue=true)` で取得します。
 
 同じ値の再設定にも副作用があり得ます。冪等な復旧には下記 workflow.run を使用します。リプレイは setter を再実行しません。
+
+### チェックボックスやスイッチの状態を指定する
+
+TogglePattern を公開する解決済みのウィンドウ限定 UIA ターゲットに、`action.interact` と `{"action":"setToggleState","targetId":"<targetId>","toggleState":"on","executionMode":"semantic"}` を使用します。`toggleState` は必須で、`on`／`off` のみ受け付けます。他のアクションはこのフィールドを拒否します。auto/semantic のみ対応します。DOM、座標、OCR、画像ターゲットや background/intrusive は派発前に停止し、クリック、キー、メッセージ、システム入力へのフォールバックはありません。既存の `click` は引き続き状態を切り替えます。
+
+UIA の既定値への置換を無効にした厳密な VT_I4 読み取りで、初期状態を on/off と確認する必要があります。不明または indeterminate では循環しません。初期状態が一致すれば Toggle を省略し、`noOp=true` と試行数 0 を返します。それ以外は最大 1 回だけ Toggle を試行し、三状態コントロールが indeterminate になっても繰り返しません。無操作時の `toggleAlreadySatisfied` は独立した再読み取りでの一致を要求します。`toggleStateVerified` は変更の応答確認、ウィンドウ／runtime 同一性、一致する事後状態を要求します。`toggleSetAcknowledged` は応答確認を別に記録し、全体の `verified` は false のままです。
+
+読み取りと同一性チェックは逐次実行で、アトミックではありません。同一性を失うと状態サンプルを破棄し、派発の進捗は保持します。事後状態が一致しても失敗した応答確認を成功に変更しません。検索タイムアウトは同期 COM 呼び出しを制限しません。派発が不確実な場合は状態を確認してから再試行してください。状態一致はアプリケーション処理の完了を証明しません。ワークフロー再実行は過去の結果を返し、Toggle を繰り返しません。
 
 ### コントロールを展開・折りたたみする
 

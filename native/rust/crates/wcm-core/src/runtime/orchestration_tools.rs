@@ -3797,7 +3797,7 @@ mod tests {
 
     #[test]
     fn semantic_workflow_failures_keep_dispatch_side_effect_state() {
-        for action in ["scrollIntoView", "setRangeValue", "expand", "collapse"] {
+        for action in ["scrollIntoView", "setRangeValue", "setToggleState", "expand", "collapse"] {
             for (dispatched, possible, expected) in [(Some(false), false, false), (Some(true), false, true), (None, true, true)] {
                 let result = json!({"ok":false, "evidence":{
                     "action":action, "dispatched":dispatched, "partialDispatchPossible":possible,

@@ -52,6 +52,10 @@ fn main() {
             assert_eq!(args.len(), 1);
             windows_test::scroll_state_fixture();
         }
+        Some("--set-toggle-state-fixture") => {
+            assert_eq!(args.len(), 1);
+            windows_test::set_toggle_state_fixture();
+        }
         Some("--physical-cursor-fixture") => windows_test::cursor_fixture(),
         Some("--frame-comparison-fixture") => {
             assert_eq!(args.len(), 1);
@@ -2795,6 +2799,78 @@ $window.Add_ContentRendered({
         assert_eq!(endpoints, (Some(true), Some(true)));
     }
 
+    pub(super) fn set_toggle_state_fixture() {
+        let before = SessionEndpoint::capture();
+        let OwnedFixture { runtime, id, hash, desktop, fixture_pid, hwnd, .. } =
+            start_owned_fixture_with_args(&["--owned-control-fixture", "--checkbox"]);
+        let session = owned_session_guard(&runtime, &id);
+        let raw_desktop = desktop.0.0 as isize;
+        let raw_checkbox = desktop.child(hwnd, fixture_pid, CHECKBOX_ID).0 as isize;
+        let reader = thread::spawn(move || {
+            let desk = HDESK(raw_desktop as *mut _);
+            unsafe { SetThreadDesktop(desk) }.unwrap();
+            assert_eq!(unsafe { GetThreadDesktop(GetCurrentThreadId()) }.unwrap(), desk);
+            let mut env = RuntimeEnv::new();
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT".into(), "0".into());
+            let runtime = Runtime::new(env);
+            let found = runtime.run_tool("target.resolve", &json!({"kind":"uia","windowHandleHash":hash,
+                "query":{"controlType":"CheckBox","automationId":CHECKBOX_ID.to_string()}}));
+            assert_eq!(found["ok"], true, "{found:?}");
+            let target = found["data"]["targetId"].as_str().unwrap();
+            let checkbox = HWND(raw_checkbox as *mut _);
+            // Independent BM_GETCHECK reads the fixture state without invoking
+            // the UIA observation path. The controller retains the desktop.
+            let state = || read_message(checkbox, BM_GETCHECK, WPARAM(0), LPARAM(0));
+            assert_eq!(state(), 0);
+            for (requested, dispatch, expected) in [("off",false,0), ("on",true,1), ("on",false,1), ("off",true,0)] {
+                let result = runtime.run_tool("action.interact", &json!({"action":"setToggleState",
+                    "targetId":target,"toggleState":requested,"executionMode":"semantic","evidenceLevel":"standard"}));
+                assert_eq!(result["ok"], true, "{result:?}");
+                assert_eq!(state(), expected);
+                for section in ["data","evidence"] {
+                    let receipt = &result[section];
+                    assert_eq!(receipt["dispatchPrimitiveAttempts"], usize::from(dispatch));
+                    assert_eq!(receipt["dispatched"], dispatch);
+                    assert_eq!(receipt["toggleSetAcknowledged"], dispatch);
+                    assert_eq!(receipt["toggleStateVerified"], dispatch);
+                    assert_eq!(receipt["toggleAlreadySatisfied"], !dispatch);
+                    assert_eq!(receipt["toggleStateAfter"], requested);
+                    assert_eq!(receipt["targetIdentityMatched"], true);
+                    assert_eq!(receipt["verified"], false);
+                    assert_eq!(receipt["foregroundPreserved"], true);
+                    assert_eq!(receipt["cursorPreserved"], true);
+                }
+            }
+            let workflow = json!({"idempotencyKey":"owned-set-toggle-state","steps":[
+                {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":hash,"query":{"automationId":CHECKBOX_ID.to_string()}}},
+                {"tool":"action.interact","targetFromStep":0,"arguments":{"action":"setToggleState","toggleState":"on"}}
+            ]});
+            let fresh = runtime.run_tool("workflow.run", &workflow);
+            assert_eq!(fresh["ok"], true, "{fresh:?}");
+            assert_eq!(state(), 1);
+            let changed = runtime.run_tool("action.interact", &json!({"action":"setToggleState","targetId":target,"toggleState":"off"}));
+            assert_eq!(changed["ok"], true, "{changed:?}");
+            assert_eq!(state(), 0);
+            let replay = runtime.run_tool("workflow.run", &workflow);
+            assert_eq!(replay["ok"], true, "{replay:?}");
+            assert_eq!(replay["data"]["replayed"], true);
+            assert_eq!(replay["evidence"]["stepsRun"], 0);
+            assert_eq!(state(), 0);
+        });
+        let outcome = reader.join();
+        desktop.close();
+        let closed = session.close();
+        let after = SessionEndpoint::capture();
+        outcome.unwrap();
+        assert_eq!(closed["data"]["processCleanupVerified"], true);
+        assert_eq!(closed["data"]["workerCleanup"]["workerExitObserved"], true);
+        assert_eq!(closed["data"]["workerCleanup"]["workerIoReleased"], true);
+        assert_eq!(before.foreground.zip(after.foreground).map(|(a,b)| a == b), Some(true));
+        assert_eq!(before.cursor.zip(after.cursor).map(|(a,b)| a == b), Some(true));
+        println!("set-toggle-state={}", json!({"stateCasesPassed":4,"workflowReplaySkippedMutation":true,"cleanupVerified":true}));
+    }
+
     pub(super) fn toggle_readback_fixture() {
         let before = SessionEndpoint::capture();
         let OwnedFixture { runtime, id, hash, desktop, fixture_pid, hwnd, .. } =
@@ -3135,6 +3211,7 @@ $window.Add_ContentRendered({
 
     pub(super) fn acceptance() {
         document_readback_fixture();
+        set_toggle_state_fixture();
         scroll_state_fixture();
         scroll_into_view_fixture();
         let foreground_before = unsafe { GetForegroundWindow() }.0 as isize;
