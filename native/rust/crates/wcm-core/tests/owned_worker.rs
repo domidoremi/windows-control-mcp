@@ -1990,7 +1990,7 @@ public static class DocumentDesktop {
 $desk = [DocumentDesktop]::GetThreadDesktop([DocumentDesktop]::GetCurrentThreadId())
 $inputDesktop = 1
 if ($desk -eq [IntPtr]::Zero -or -not [DocumentDesktop]::GetUserObjectInformationW($desk, 6, [ref]$inputDesktop, 4, [IntPtr]::Zero) -or $inputDesktop -ne 0) {
-    throw 'Document fixture requires a non-input desktop.'
+    throw 'Input desktop.'
 }
 Add-Type -AssemblyName PresentationFramework
 $window = [System.Windows.Window]::new()
@@ -2033,10 +2033,19 @@ $leaf.Header = 'Leaf child'
 [void]$panel.Children.Add($tree)
 $window.Content = $panel
 $window.Add_ContentRendered({
-    $script:selectionStart = $script:documentBox.Text.IndexOf('second')
-    $script:selectionLength = 'second 😀'.Length
+    $script:selectionStart = $script:documentBox.GetCharacterIndexFromLineIndex(1)
+    $script:selectedDocumentText = 'second 😀'
+    $script:selectionLength = $script:selectedDocumentText.Length
     $script:documentBox.Select($script:selectionStart, $script:selectionLength)
     $script:emptyDocumentBox.Select(0, 0)
+    if ($script:selectionStart -lt 0 -or
+        $script:documentBox.SelectionStart -ne $script:selectionStart -or
+        $script:documentBox.SelectionLength -ne $script:selectionLength -or
+        $script:documentBox.SelectedText -cne $script:selectedDocumentText -or
+        $script:emptyDocumentBox.SelectionStart -ne 0 -or
+        $script:emptyDocumentBox.SelectionLength -ne 0) {
+        throw 'Invalid initial selection.'
+    }
     $script:initialDocumentFocus = [System.Windows.Input.Keyboard]::FocusedElement
     $script:selectionChangedDuringRead = $false
     $script:focusChangedDuringRead = $false
@@ -2049,7 +2058,7 @@ $window.Add_ContentRendered({
             $script:emptyDocumentBox.SelectionLength -ne 0) {
             $script:selectionChangedDuringRead = $true
             if ($null -eq $script:firstSelectionChange) {
-                $script:firstSelectionChange = 'source={0},document={1}/{2},expected={3}/{4},empty={5}/{6}' -f $source, $script:documentBox.SelectionStart, $script:documentBox.SelectionLength, $script:selectionStart, $script:selectionLength, $script:emptyDocumentBox.SelectionStart, $script:emptyDocumentBox.SelectionLength
+                $script:firstSelectionChange = 'source={0},d={1}/{2},want={3}/{4},e={5}/{6}' -f $source,$script:documentBox.SelectionStart,$script:documentBox.SelectionLength,$script:selectionStart,$script:selectionLength,$script:emptyDocumentBox.SelectionStart,$script:emptyDocumentBox.SelectionLength
             }
         }
         if (-not [object]::ReferenceEquals([System.Windows.Input.Keyboard]::FocusedElement, $script:initialDocumentFocus)) {
@@ -2060,11 +2069,11 @@ $window.Add_ContentRendered({
             $script:readProbe.Text += ';firstSelectionChange=' + $script:firstSelectionChange
         }
     }
-    $script:documentBox.Add_SelectionChanged({ Update-DocumentReadProbe 'document_selection' })
-    $script:emptyDocumentBox.Add_SelectionChanged({ Update-DocumentReadProbe 'empty_selection' })
-    $window.Add_GotKeyboardFocus({ Update-DocumentReadProbe 'focus_gained' })
-    $window.Add_LostKeyboardFocus({ Update-DocumentReadProbe 'focus_lost' })
-    Update-DocumentReadProbe 'initial_check'
+    $script:documentBox.Add_SelectionChanged({ Update-DocumentReadProbe 'd' })
+    $script:emptyDocumentBox.Add_SelectionChanged({ Update-DocumentReadProbe 'e' })
+    $window.Add_GotKeyboardFocus({ Update-DocumentReadProbe 'f+' })
+    $window.Add_LostKeyboardFocus({ Update-DocumentReadProbe 'f-' })
+    Update-DocumentReadProbe 'init'
     $window.Title = 'Wcm owned worker fixture ready'
 })
 [void]$window.ShowDialog()
@@ -2073,9 +2082,16 @@ $window.Add_ContentRendered({
         let powershell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
             .map(|directory| directory.join("pwsh.exe"))
             .find(|path| path.is_file()).expect("Document fixture requires PowerShell 7 with WPF on PATH");
+        // Mirror the launch preflight's conservative UTF-16 argument budget.
+        let arguments = ["-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", &encoded];
+        let launch_units = powershell.to_string_lossy().encode_utf16().count()
+            + arguments.iter().map(|argument| argument.encode_utf16().count() * 2 + 3).sum::<usize>();
+        assert!(launch_units < 30_000,
+            "Document fixture exceeds launch argument budget: {launch_units} UTF-16 units; script={} units, encoded={} bytes",
+            script.encode_utf16().count(), encoded.len());
         let before = SessionEndpoint::capture();
         let OwnedFixture { runtime, id, hash, desktop, .. } = start_owned_fixture_executable(
-            &powershell, &["-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", &encoded], Duration::from_secs(15), 1024);
+            &powershell, &arguments, Duration::from_secs(15), 1024);
         let session = owned_session_guard(&runtime, &id);
         // Only this fresh reader thread is attached to the fixture desktop. The
         // controller and input desktop stay unchanged. Keep its handle until join.

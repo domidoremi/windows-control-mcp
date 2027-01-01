@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.72.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.73.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -250,6 +250,14 @@ For a `targetId` returned by `target.resolve(kind="dom")`, `target.read` samples
 Value reading is opt-in and supports only textarea or `input type="text"`; both require `autocomplete` empty, `on` or `off`. Other field types and autofill semantics do not return values. An observed empty string is valid. Text is bounded by Unicode scalar count and appears only in direct `data.values[0].text` at standard/debug level, never evidence, audit metadata, workflow receipts or the cached target. Check `valueObservation`, `valueLength` and `valueTruncated`. DOM rejects `includeText=true` or `includeRangeValue=true` before accessing the page; false is allowed. The read does not click, focus, write, capture or fall back to OCR/clipboard.
 
 `timeoutMs` accepts 50–5000 (default 1000); DOM uses a client CDP I/O budget of `min(timeoutMs,2500)` milliseconds. This does not cancel remote JavaScript or establish a hard browser execution deadline. Late samples are discarded. Workflow `targetFromStep` accepts a DOM resolve source with the same restrictions; replay returns historical receipts without re-querying or retaining value text.
+
+### Wait for a web element to appear or disappear
+
+With the DOM provider enabled and loopback CDP configured, call `observe.waitFor`: `{"condition":"dom_present","query":{"pageId":"<pageId>","selector":"#save-success"},"timeoutMs":5000}`. Use `dom_absent` to wait for a loading indicator to disappear. `query` accepts only `selector`, `text`, `role`, `pageId`, `pageUrl` and `pageTitle`; supplied fields must be nonblank strings, with at least one element locator. Window hashes and native observation sessionId are not accepted.
+
+The first read must match exactly one page. pageId is exact; pageUrl/pageTitle are case-sensitive substrings. The wait pins that page's endpoint and target ID and checks identity before and after each read; losing the page never selects another page. The locator is re-queried, not a fixed node or document, and same-page navigation is not prevented. Only the top-level document is inspected, not iframe contents or shadow trees. Existence does not establish visibility, enabled state, clickability or a completed save.
+
+Only a complete boolean sample can satisfy the condition. Page closure, script/transport failure or identity loss never establishes absence. Each read shares the remaining wait budget, with CDP transport capped at 2500ms; late samples cannot succeed and the client deadline does not hard-cancel remote JavaScript. Results contain found/completeness/identity diagnostics, not page text, form values or target objects. No input, focus, capture or target cache write occurs. `conditionVerified=true` verifies that sample only; overall `verified=false`. Replaying a successful workflow with the same key returns historical receipts without querying the page again.
 
 ### Read a slider or progress indicator
 

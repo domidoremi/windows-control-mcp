@@ -681,6 +681,63 @@ mod tests {
     }
 
     #[test]
+    fn dom_wait_stdio_schema_and_workflow_preflight_validate_before_execution() {
+        let audit_dir = WorkflowAuditDir::new();
+        let mut env = audit_dir.runtime_env();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "manual".into());
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER".into(), "0".into());
+        let runtime = Runtime::new(env);
+        let server = Server::new(&runtime);
+        for condition in ["dom_present","dom_absent"] {
+            for dry in [true,false] {
+                let response = server.handle(json!(1), "tools/call", &json!({"name":"workflow.run","arguments":{
+                    "dryRun":dry,"steps":[
+                        {"tool":"health"},
+                        {"tool":"observe.waitFor","arguments":{"condition":condition,"query":{"selector":"#saved"}}}
+                    ]}}));
+                let result = &response["result"]["structuredContent"];
+                assert_eq!(result["error"]["code"], "capability_disabled", "{result}");
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert_eq!(result["evidence"]["failedStepIndex"], 1);
+            }
+        }
+        let mut env = audit_dir.runtime_env();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER".into(), "1".into());
+        let runtime = Runtime::new(env);
+        let server = Server::new(&runtime);
+        for arguments in [json!({"condition":"dom_present"}),
+            json!({"condition":"dom_absent","query":{}}),
+            json!({"condition":"dom_absent","query":{"selector":" "}}),
+            json!({"condition":"dom_present","query":{"selector":true}}),
+            json!({"condition":"dom_present","query":{"selector":"#saved","windowHandleHash":"unrelated"}}),
+            json!({"condition":"dom_present","query":{"selector":"#saved"},"sessionId":"unrelated"}),
+            json!({"condition":"dom_present","query":{"selector":"#saved"},"expectedValue":"private"})] {
+            let response = server.handle(json!(2), "tools/call", &json!({"name":"observe.waitFor","arguments":arguments}));
+            assert_eq!(response["result"]["structuredContent"]["error"]["code"], "validation_failed");
+        }
+        for patch in [json!({"query":{"selector":null}}), json!({"windowHandleHash":"unrelated"}),
+            json!({"expectedToggleState":"on"}), json!({"query":{"selector":"#saved","extra":true}})] {
+            let response = server.handle(json!(3), "tools/call", &json!({"name":"workflow.run","arguments":{
+                "steps":[{"tool":"observe.waitFor","arguments":{"condition":"dom_present","query":{"selector":"#saved"}}}],
+                "recoveryPatches":[{"stepIndex":0,"arguments":patch}]
+            }}));
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["error"]["code"], "validation_failed", "{result}");
+            assert_eq!(result["evidence"]["stepsRun"], 0);
+        }
+        for condition in ["dom_present","dom_absent"] {
+            let response = server.handle(json!(4), "tools/call", &json!({"name":"workflow.run","arguments":{
+                "dryRun":true,"steps":[{"tool":"observe.waitFor","arguments":{"condition":condition,"query":{"selector":"#saved","pageId":"fixture"}}}]
+            }}));
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["ok"], true, "{result}");
+            assert_eq!(result["evidence"]["stepsRun"], 0);
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
     fn set_toggle_state_stdio_schema_and_workflow_preflight_validate_before_dispatch() {
         let audit_dir = WorkflowAuditDir::new();
         let runtime = Runtime::new(audit_dir.runtime_env());
@@ -1107,7 +1164,9 @@ mod tests {
             ("observe.waitFor", "/else/else/else/else/else/else/then/properties/query"),
         ] {
             let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
-            let query = tool["inputSchema"].pointer(path).unwrap();
+            // DOM waiting wraps the existing native condition branches.
+            let path = if name == "observe.waitFor" { format!("/else{path}") } else { path.to_owned() };
+            let query = tool["inputSchema"].pointer(&path).unwrap();
             let exact = &query["properties"]["nameExact"];
             assert_eq!(exact["type"], "string", "{name}/{path}");
             assert_eq!(exact["pattern"], r"\S", "{name}/{path}");

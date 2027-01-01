@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.72.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.73.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -250,6 +250,14 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 值读取须显式启用，仅支持 textarea 或 `input type="text"`，且 `autocomplete` 为空、`on` 或 `off`。其他字段类型及自动填充语义不返回值。观察到的空串合法。文本按 Unicode 标量数截断，仅出现在 standard/debug 级别直接响应的 `data.values[0].text`，不进入 evidence、审计元数据、工作流回执或缓存 target。检查 `valueObservation`、`valueLength` 和 `valueTruncated`。DOM 在访问页面前拒绝 `includeText=true` 或 `includeRangeValue=true`，允许 false。不点击、不设焦点、不写入、不截图，不回退到 OCR／剪贴板。
 
 `timeoutMs` 接受 50–5000，默认 1000；DOM 客户端 CDP I/O 预算为 `min(timeoutMs,2500)` 毫秒，不取消远端 JavaScript，也不保证浏览器执行的硬期限。超时样本丢弃。工作流 `targetFromStep` 支持 DOM resolve 来源并沿用相同限制；重放返回历史回执，不重新查询，不保留值正文。
+
+### 等待网页元素出现或消失
+
+启用 DOM provider 并配置本机回环 CDP 后，调用 `observe.waitFor`：`{"condition":"dom_present","query":{"pageId":"<pageId>","selector":"#save-success"},"timeoutMs":5000}`。等待加载指示消失时改用 `dom_absent`。`query` 只接受 `selector`、`text`、`role`、`pageId`、`pageUrl` 和 `pageTitle`；提供的字段必须为非空白字符串，至少指定一种元素定位条件。不接受窗口哈希或原生观察 sessionId。
+
+首次读取必须唯一匹配一个页面。pageId 精确匹配，pageUrl/pageTitle 按区分大小写的子串匹配。该等待固定原页面的 endpoint 和 target ID，每次在读取前后检查身份，不因页面丢失而切换到另一个页面。定位器在原页面重新查询；不固定节点或文档，也不阻止同页导航。仅检查顶层 document，不进入 iframe 或 shadow tree。元素存在不代表可见、启用、可点击或保存成功。
+
+只有完整的布尔样本才能满足条件；页面关闭、脚本异常、传输失败或身份失效不能当作元素消失。每次读取共用剩余等待预算且 CDP 传输最多 2500 毫秒；迟到样本不能成功，客户端期限不硬取消远端 JavaScript。返回 `found`、完整性及身份诊断，不返回页面正文、表单值或目标对象，不输入、不聚焦、不截图、不写目标缓存。`conditionVerified=true` 只确认该次条件样本，整体 `verified=false`。成功工作流的同键重放只返回历史回执，不重新查询页面。
 
 ### 读取滑块或进度指示器
 
