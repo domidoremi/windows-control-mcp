@@ -812,11 +812,11 @@ impl Runtime {
             "target.resolve" => self.target_resolve(tool, started_at, &args),
             "target.preview" => self.target_preview(tool, started_at, &args),
             "target.read" => self.target_read(tool, started_at, &Value::Object(args.into_owned()),
-                |target, value, text, selection, range, limit, timeout| {
+                |target, value, text, selection, range, scroll, limit, timeout| {
                     if target.get("kind").and_then(Value::as_str) == Some("dom") {
                         crate::providers::dom::dom_read(target, value, limit, timeout)
                     } else {
-                        crate::providers::uia::uia_read_with_text_scope(target, value, text, selection, range, limit, timeout)
+                        crate::providers::uia::uia_read_with_options(target, value, text, selection, range, scroll, limit, timeout)
                     }
                 }),
             "action.click" => self.action_click(tool, started_at, &args),

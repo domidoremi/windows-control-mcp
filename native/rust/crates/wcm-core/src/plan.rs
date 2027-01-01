@@ -1313,7 +1313,7 @@ pub fn build_workflow_plan_checked(
                     ));
                 }
                 if kind == Some("dom") {
-                    for field in ["includeText", "includeRangeValue"] {
+                    for field in ["includeText", "includeRangeValue", "includeScroll"] {
                         if step.arguments.get(field) == Some(&Value::Bool(true)) {
                             return Err(WorkflowPlanError::new(
                                 format!("$.steps[{index}].arguments.{field}"),
@@ -1706,7 +1706,7 @@ mod tests {
         let read = json!({"tool":"target.read","targetFromStep":0,"arguments":{"includeValue":true}});
         let base = json!({"steps":[resolve,read]});
         assert!(plan(base.clone()).is_ok());
-        for field in ["includeText", "includeRangeValue"] {
+        for field in ["includeText", "includeRangeValue", "includeScroll"] {
             for patched in [false, true] {
                 let mut args = base.clone();
                 if patched {

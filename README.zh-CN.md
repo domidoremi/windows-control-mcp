@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.70.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.71.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -214,6 +214,14 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 读取 `data.texts` 中按 provider 顺序排列的 `{rangeIndex,text}`。最多检查 16 个范围，共享一个以 Unicode 标量计数的 `maxChars` 预算，不插入分隔符。`selectionRangeCount` 为 provider 返回的范围数，`selectionRangesInspected` 为已检查范围数，`selectionCollapsedRanges` 为不读取正文的光标折叠范围数。完整空选区或仅含光标的选区返回 `texts=[]`；`unsupported_selection` 不代表确认没有选区。
 
 `textTruncationReason` 为 null、`character_limit`、`range_limit` 或 `character_and_range_limit`；`textTruncated=true` 表示字符或范围覆盖不完整，不报告遗漏长度。任一已尝试范围读取失败时丢弃全部选中文本并返回 `textObservation=read_failed`；身份丢失丢弃全部样本。读取不调用修改选区、焦点、滚动位置或剪贴板的 API，不回退到 OCR。选区可在调用间变化，样本不是原子快照。正文仍不进入摘要、evidence 或工作流及重放回执。
+
+### 无需滚动即可读取滚动位置
+
+对窗口范围内的 UIA 目标，调用 `target.read` 并设置 `{"targetId":"<targetId>","includeScroll":true,"evidenceLevel":"standard"}`。默认 false。DOM 目标在访问页面前拒绝 true。控件必须提供 ScrollPattern 并明确为非保护状态；读取不调用滚动、聚焦、输入或截图 API。
+
+读取 `data.scrollValues[0]`：`horizontalScrollable`/`verticalScrollable` 表示可滚动轴，`horizontalPercent`/`verticalPercent` 表示位置百分比，`horizontalViewSize`/`verticalViewSize` 表示可视比例。百分比和比例仅接受 0–100 的有限数值；未知、非法值和 NoScroll=-1 返回 null。`horizontalAtStart`/`horizontalAtEnd` 及纵轴对应字段仅在该轴明确可滚动且百分比已知时返回布尔值；不可滚动轴不会被报告为已到端点。
+
+`scrollObservation` 区分 `not_requested`、`unsupported_pattern`、`protected_control`、`protection_unknown`、`read_failed` 和 `observed`。部分属性失败保留其他已知字段，全部未知时为 read_failed。`scrollReadAttempted` 表示已开始读取滚动属性。这是顺序采样，不是原子快照，也不能证明应用不会继续增加内容。样本不进入摘要、证据或工作流/重放回执；身份失效时丢弃样本。
 
 ### 发现 DOM 候选元素
 

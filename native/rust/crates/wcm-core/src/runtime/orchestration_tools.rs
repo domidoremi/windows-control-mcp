@@ -4112,7 +4112,8 @@ mod tests {
         let read = json!({"ok":true, "capability":"target.read",
             "data":{"textScope":"selection","texts":[
                 {"rangeIndex":0,"text":"synthetic-private-document"},
-                {"rangeIndex":2,"text":"synthetic-second-selection"}],"rangeValues":[{"value":-23.75}]},
+                {"rangeIndex":2,"text":"synthetic-second-selection"}],"rangeValues":[{"value":-23.75}],
+                "scrollValues":[{"horizontalPercent":37.625,"verticalViewSize":12.75}]},
             "evidence":{"textReadAttempted":true, "textObservation":"observed",
                 "textReturnedChars":26, "textTruncated":true, "rangeValueReadAttempted":true,
                 "rangeValueObservation":"observed", "dispatched":false}
@@ -4125,6 +4126,8 @@ mod tests {
         assert!(!text.contains("synthetic-second-selection"));
         assert!(!text.contains("texts"));
         assert!(!text.contains("rangeValues"));
+        assert!(!text.contains("scrollValues"));
+        assert!(!text.contains("37.625"));
         assert!(!text.contains("-23.75"));
         assert_eq!(evidence["stepReceipts"]["0"]["result"]["evidence"]["textTruncated"], true);
         let tool = crate::catalog::tool_by_name("workflow.run").unwrap();
@@ -4138,12 +4141,14 @@ mod tests {
             assert!(!serde_json::to_string(&result).unwrap().contains("synthetic-private-document"));
             assert!(!serde_json::to_string(&result).unwrap().contains("synthetic-second-selection"));
             assert!(!serde_json::to_string(&result).unwrap().contains("-23.75"));
+            assert!(!serde_json::to_string(&result).unwrap().contains("37.625"));
         }
         let state = runtime.state.read().unwrap();
         let CachedPlan::Completed { record, .. } = state.cached_plans.get("workflow.run:document-key").unwrap() else { panic!("missing completion") };
         assert!(!serde_json::to_string(&record.data).unwrap().contains("synthetic-private-document"));
         assert!(!serde_json::to_string(&record.data).unwrap().contains("synthetic-second-selection"));
         assert!(!serde_json::to_string(&record.data).unwrap().contains("-23.75"));
+        assert!(!serde_json::to_string(&record.data).unwrap().contains("37.625"));
     }
 
     #[test]

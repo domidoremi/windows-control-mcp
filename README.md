@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.70.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.71.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -214,6 +214,14 @@ For a resolved, window-scoped UIA document, call `target.read` with `{"targetId"
 Read `data.texts`, an array of `{rangeIndex,text}` in provider order. At most 16 ranges share one `maxChars` Unicode-scalar budget; no separators are added. `selectionRangeCount` reports the provider array length, `selectionRangesInspected` the checked ranges and `selectionCollapsedRanges` the caret ranges skipped without reading text. A complete empty or caret-only selection returns `texts=[]`. `unsupported_selection` differs from a confirmed empty selection.
 
 `textTruncationReason` is null, `character_limit`, `range_limit` or `character_and_range_limit`; `textTruncated=true` means incomplete character or range coverage, not a known omitted length. Any attempted range read failure discards all selection text and returns `textObservation=read_failed`; identity loss discards all samples. No selection-changing, focus, scroll or clipboard API is called, and there is no OCR fallback. Selection can change between calls; the sample is not atomic. Text remains absent from summaries, evidence and workflow/replay receipts.
+
+### Read scroll position without scrolling
+
+For a window-scoped UIA target, call `target.read` with `{"targetId":"<targetId>","includeScroll":true,"evidenceLevel":"standard"}`. The default is false. DOM targets reject true before page access. The control must expose ScrollPattern and be explicitly unprotected; no scrolling, focus, input or capture API is called.
+
+Read `data.scrollValues[0]`: `horizontalScrollable`/`verticalScrollable`, `horizontalPercent`/`verticalPercent`, and `horizontalViewSize`/`verticalViewSize`. Percent and view size are finite numbers from 0 to 100; unknown, invalid and NoScroll=-1 properties return null. `horizontalAtStart`/`horizontalAtEnd` and their vertical equivalents are only known when that axis is explicitly scrollable and its percent is known. A non-scrollable axis is not reported as having reached an endpoint.
+
+`scrollObservation` distinguishes `not_requested`, `unsupported_pattern`, `protected_control`, `protection_unknown`, `read_failed` and `observed`. Partial property failures retain other known fields; an entirely unknown sample is `read_failed`. `scrollReadAttempted` records whether scroll property reads began. This is a sequential sample, not an atomic snapshot or proof that an application will not add content. Samples remain absent from summaries, evidence and workflow/replay receipts; identity loss discards them.
 
 ### Discover DOM candidates
 

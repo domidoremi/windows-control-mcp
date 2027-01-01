@@ -98,6 +98,9 @@ mod imp {
         UIA_RangeValueMinimumPropertyId, UIA_RangeValueMaximumPropertyId,
         UIA_RangeValueSmallChangePropertyId, UIA_RangeValueLargeChangePropertyId,
         UIA_RangeValueIsReadOnlyPropertyId, UIA_WindowControlTypeId,
+        UIA_ScrollHorizontalScrollPercentPropertyId, UIA_ScrollVerticalScrollPercentPropertyId,
+        UIA_ScrollHorizontalViewSizePropertyId, UIA_ScrollVerticalViewSizePropertyId,
+        UIA_ScrollHorizontallyScrollablePropertyId, UIA_ScrollVerticallyScrollablePropertyId,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     use windows::core::{BSTR, Interface};
@@ -2800,6 +2803,62 @@ mod imp {
         }
     }
 
+    fn attach_read_scroll(
+        out: &mut JsonObject, include: bool,
+        sample: impl FnOnce() -> Result<JsonObject, &'static str>,
+    ) {
+        match if include { sample() } else { Err("not_requested") } {
+            Ok(sample) => {
+                out.insert("scrollObservation".into(), json!("observed"));
+                // Object arrays keep explicit numeric samples out of summaries and receipts.
+                out.insert("scrollValues".into(), json!([sample]));
+            }
+            Err(reason) => { out.insert("scrollObservation".into(), json!(reason)); }
+        }
+    }
+
+    fn scroll_percentage(value: Option<VARIANT>) -> Option<f64> {
+        value.as_ref().and_then(strict_range_number).filter(|value| (0.0..=100.0).contains(value))
+    }
+
+    fn sample_scroll_properties(
+        mut read: impl FnMut(UIA_PROPERTY_ID) -> Option<VARIANT>,
+    ) -> Result<JsonObject, &'static str> {
+        let horizontal_scrollable = read(UIA_ScrollHorizontallyScrollablePropertyId).and_then(strict_bool);
+        let vertical_scrollable = read(UIA_ScrollVerticallyScrollablePropertyId).and_then(strict_bool);
+        let horizontal_percent = scroll_percentage(read(UIA_ScrollHorizontalScrollPercentPropertyId));
+        let vertical_percent = scroll_percentage(read(UIA_ScrollVerticalScrollPercentPropertyId));
+        let horizontal_view_size = scroll_percentage(read(UIA_ScrollHorizontalViewSizePropertyId));
+        let vertical_view_size = scroll_percentage(read(UIA_ScrollVerticalViewSizePropertyId));
+        if horizontal_scrollable.is_none() && vertical_scrollable.is_none()
+            && horizontal_percent.is_none() && vertical_percent.is_none()
+            && horizontal_view_size.is_none() && vertical_view_size.is_none() {
+            return Err("read_failed");
+        }
+        let boundary = |scrollable: Option<bool>, percent: Option<f64>, expected: f64| {
+            if scrollable == Some(true) { percent.map(|percent| percent == expected) } else { None }
+        };
+        Ok(JsonObject::from_iter([
+            ("horizontalScrollable".into(), json!(horizontal_scrollable)),
+            ("verticalScrollable".into(), json!(vertical_scrollable)),
+            ("horizontalPercent".into(), json!(horizontal_percent)),
+            ("verticalPercent".into(), json!(vertical_percent)),
+            ("horizontalViewSize".into(), json!(horizontal_view_size)),
+            ("verticalViewSize".into(), json!(vertical_view_size)),
+            ("horizontalAtStart".into(), json!(boundary(horizontal_scrollable, horizontal_percent, 0.0))),
+            ("horizontalAtEnd".into(), json!(boundary(horizontal_scrollable, horizontal_percent, 100.0))),
+            ("verticalAtStart".into(), json!(boundary(vertical_scrollable, vertical_percent, 0.0))),
+            ("verticalAtEnd".into(), json!(boundary(vertical_scrollable, vertical_percent, 100.0))),
+        ]))
+    }
+
+    fn sample_scroll(
+        protection: Option<VARIANT>, read: impl FnOnce() -> Result<JsonObject, &'static str>,
+    ) -> Result<JsonObject, &'static str> {
+        require_unprotected(protection)?;
+        read()
+    }
+
     fn sample_range_value(
         protection: Option<VARIANT>, read: impl FnOnce() -> Result<JsonObject, &'static str>,
     ) -> Result<JsonObject, &'static str> {
@@ -2828,6 +2887,7 @@ mod imp {
             error.payload.insert("valueReadAttempted".into(), out.get("valueReadAttempted").cloned().unwrap_or(json!(false)));
             error.payload.insert("textReadAttempted".into(), out.get("textReadAttempted").cloned().unwrap_or(json!(false)));
             error.payload.insert("rangeValueReadAttempted".into(), out.get("rangeValueReadAttempted").cloned().unwrap_or(json!(false)));
+            error.payload.insert("scrollReadAttempted".into(), out.get("scrollReadAttempted").cloned().unwrap_or(json!(false)));
             error.payload.insert("observationCompleted".into(), json!(false));
             return Err(error);
         }
@@ -2902,6 +2962,13 @@ mod imp {
     pub fn uia_read_with_text_scope(
         target: &JsonObject, include_value: bool, include_text: bool, selection_text: bool,
         include_range_value: bool, max_chars: usize, timeout_ms: u64,
+    ) -> Result<JsonObject, ProviderError> {
+        uia_read_with_options(target, include_value, include_text, selection_text, include_range_value, false, max_chars, timeout_ms)
+    }
+
+    pub fn uia_read_with_options(
+        target: &JsonObject, include_value: bool, include_text: bool, selection_text: bool,
+        include_range_value: bool, include_scroll: bool, max_chars: usize, timeout_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
         let required = |key: &str| target.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty());
         let hash = required("windowHandleHash").ok_or_else(|| uia_error(
@@ -3023,6 +3090,21 @@ mod imp {
                 )
             });
             out.insert("rangeValueReadAttempted".into(), json!(range_value_read_attempted));
+            let mut scroll_read_attempted = false;
+            attach_read_scroll(&mut out, include_scroll, || {
+                sample_scroll(
+                    unsafe { el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok(), || {
+                        let _pattern = unsafe {
+                            el.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                        }.map_err(|_| "unsupported_pattern")?;
+                        sample_scroll_properties(|property| {
+                            scroll_read_attempted = true;
+                            unsafe { el.GetCurrentPropertyValueEx(property, true) }.ok()
+                        })
+                    },
+                )
+            });
+            out.insert("scrollReadAttempted".into(), json!(scroll_read_attempted));
             out
         })
     }
@@ -3799,6 +3881,159 @@ mod imp {
                 assert!(!out.contains_key("rangeValues"));
             }
             assert_eq!(sample_range_value(Some(VARIANT::from(false)), || Ok(json!({"value":null,"isReadOnly":null}).as_object().unwrap().clone())), Err("read_failed"));
+        }
+
+        #[test]
+        fn uia_read_scroll_is_opt_in_and_requires_explicit_unprotected_state() {
+            let mut out = JsonObject::new();
+            attach_read_scroll(&mut out, false, || panic!("unrequested scroll getter"));
+            assert_eq!(out["scrollObservation"], "not_requested");
+            assert!(!out.contains_key("scrollValues"));
+            for (protection, reason) in [
+                (None, "protection_unknown"),
+                (Some(VARIANT::from(0i32)), "protection_unknown"),
+                (Some(VARIANT::from(true)), "protected_control"),
+            ] {
+                attach_read_scroll(&mut out, true, || sample_scroll(protection,
+                    || panic!("protected scroll provider entered")));
+                assert_eq!(out["scrollObservation"], reason);
+                assert!(!out.contains_key("scrollValues"));
+            }
+            attach_read_scroll(&mut out, true, || sample_scroll(Some(VARIANT::from(false)),
+                || Err("unsupported_pattern")));
+            assert_eq!(out["scrollObservation"], "unsupported_pattern");
+            assert!(!out.contains_key("scrollValues"));
+        }
+
+        #[test]
+        fn uia_read_scroll_requires_strict_finite_percentage_variants() {
+            for value in [VARIANT::default(), VARIANT::from(false), VARIANT::from(0_i32),
+                VARIANT::from(0_f32), VARIANT::from("0"), VARIANT::from(-1_f64),
+                VARIANT::from(100.01_f64), VARIANT::from(f64::NAN),
+                VARIANT::from(f64::INFINITY), VARIANT::from(f64::NEG_INFINITY)] {
+                assert_eq!(scroll_percentage(Some(value)), None);
+            }
+            assert_eq!(scroll_percentage(None), None);
+            for value in [0.0, 0.5, 72.25, 100.0] {
+                assert_eq!(scroll_percentage(Some(VARIANT::from(value))), Some(value));
+            }
+            for value in [VARIANT::from(1_i32), VARIANT::from(1_f64), VARIANT::from("true")] {
+                let mut value = Some(value);
+                let result = sample_scroll_properties(|property| {
+                    if property == UIA_ScrollHorizontallyScrollablePropertyId { value.take() } else { None }
+                });
+                assert_eq!(result, Err("read_failed"));
+            }
+        }
+
+        #[test]
+        fn uia_read_scroll_samples_both_axes_and_derives_only_known_scrollable_boundaries() {
+            let mut reads = Vec::new();
+            let sample = sample_scroll_properties(|property| {
+                reads.push(property.0);
+                Some(if property == UIA_ScrollHorizontallyScrollablePropertyId
+                    || property == UIA_ScrollVerticallyScrollablePropertyId { VARIANT::from(true) }
+                else if property == UIA_ScrollHorizontalScrollPercentPropertyId { VARIANT::from(0_f64) }
+                else if property == UIA_ScrollVerticalScrollPercentPropertyId { VARIANT::from(100_f64) }
+                else if property == UIA_ScrollHorizontalViewSizePropertyId { VARIANT::from(25.5_f64) }
+                else { VARIANT::from(60_f64) })
+            }).unwrap();
+            assert_eq!(reads.len(), 6);
+            reads.sort_unstable();
+            reads.dedup();
+            assert_eq!(reads.len(), 6);
+            assert_eq!(sample["horizontalPercent"], 0.0);
+            assert_eq!(sample["verticalPercent"], 100.0);
+            assert_eq!(sample["horizontalViewSize"], 25.5);
+            assert_eq!(sample["verticalViewSize"], 60.0);
+            assert_eq!(sample["horizontalAtStart"], true);
+            assert_eq!(sample["horizontalAtEnd"], false);
+            assert_eq!(sample["verticalAtStart"], false);
+            assert_eq!(sample["verticalAtEnd"], true);
+            let middle = sample_scroll_properties(|property| {
+                Some(if property == UIA_ScrollHorizontallyScrollablePropertyId
+                    || property == UIA_ScrollVerticallyScrollablePropertyId { VARIANT::from(true) }
+                    else { VARIANT::from(23.75_f64) })
+            }).unwrap();
+            for field in ["horizontalAtStart", "horizontalAtEnd", "verticalAtStart", "verticalAtEnd"] {
+                assert_eq!(middle[field], false);
+            }
+            for scrollable in [None, Some(false)] {
+                let sample = sample_scroll_properties(|property| {
+                    if property == UIA_ScrollHorizontallyScrollablePropertyId
+                        || property == UIA_ScrollVerticallyScrollablePropertyId { scrollable.map(VARIANT::from) }
+                    else { Some(VARIANT::from(0_f64)) }
+                }).unwrap();
+                for field in ["horizontalAtStart", "horizontalAtEnd", "verticalAtStart", "verticalAtEnd"] {
+                    assert_eq!(sample[field], Value::Null);
+                }
+            }
+        }
+
+        #[test]
+        fn uia_read_scroll_partial_failures_remain_null_and_no_scroll_is_not_an_endpoint() {
+            let sample = sample_scroll_properties(|property| {
+                if property == UIA_ScrollHorizontallyScrollablePropertyId { Some(VARIANT::from(false)) }
+                else if property == UIA_ScrollVerticallyScrollablePropertyId { Some(VARIANT::from(true)) }
+                else if property == UIA_ScrollHorizontalScrollPercentPropertyId { Some(VARIANT::from(-1_f64)) }
+                else if property == UIA_ScrollVerticalViewSizePropertyId { Some(VARIANT::from(32.5_f64)) }
+                else { None }
+            }).unwrap();
+            assert_eq!(sample["horizontalScrollable"], false);
+            assert_eq!(sample["verticalScrollable"], true);
+            assert_eq!(sample["horizontalPercent"], Value::Null);
+            assert_eq!(sample["verticalPercent"], Value::Null);
+            assert_eq!(sample["horizontalViewSize"], Value::Null);
+            assert_eq!(sample["verticalViewSize"], 32.5);
+            for field in ["horizontalAtStart", "horizontalAtEnd", "verticalAtStart", "verticalAtEnd"] {
+                assert_eq!(sample[field], Value::Null);
+            }
+            assert_eq!(sample_scroll_properties(|_| None), Err("read_failed"));
+            assert_eq!(sample_scroll_properties(|_| Some(VARIANT::from(-1_f64))), Err("read_failed"));
+            let known_false = sample_scroll_properties(|property| {
+                if property == UIA_ScrollHorizontallyScrollablePropertyId { Some(VARIANT::from(false)) } else { None }
+            }).unwrap();
+            assert_eq!(known_false["horizontalScrollable"], false);
+            assert_eq!(known_false["horizontalAtStart"], Value::Null);
+        }
+
+        #[test]
+        fn uia_read_scroll_samples_stay_in_object_arrays_outside_summaries() {
+            let mut out = JsonObject::new();
+            attach_read_scroll(&mut out, true, || sample_scroll(Some(VARIANT::from(false)), || {
+                sample_scroll_properties(|property| {
+                    if property == UIA_ScrollVerticalScrollPercentPropertyId { Some(VARIANT::from(37.625_f64)) }
+                    else { None }
+                })
+            }));
+            assert_eq!(out["scrollObservation"], "observed");
+            assert_eq!(out["scrollValues"][0]["verticalPercent"], 37.625);
+            let summary = crate::result::summarize_data(Some(&Value::Object(out)));
+            assert_eq!(summary["scrollValuesCount"], 1);
+            assert!(!summary.contains_key("scrollValues"));
+            assert!(!Value::Object(summary).to_string().contains("37.625"));
+        }
+
+        #[test]
+        fn uia_read_scroll_identity_loss_discards_samples_and_retains_attempt_flag() {
+            let error = read_with_identity(|| false, || panic!("unbound scroll read")).unwrap_err();
+            assert_eq!(error.payload["scrollReadAttempted"], false);
+            let mut matches = [true, false].into_iter();
+            let error = read_with_identity(|| matches.next().unwrap(), || {
+                let mut out = JsonObject::new();
+                attach_read_scroll(&mut out, true, || sample_scroll_properties(|property| {
+                    if property == UIA_ScrollVerticalScrollPercentPropertyId { Some(VARIANT::from(37.625_f64)) }
+                    else { None }
+                }));
+                out.insert("scrollReadAttempted".into(), json!(true));
+                out
+            }).unwrap_err();
+            assert_eq!(error.payload["uiaReadIdentityMatched"], false);
+            assert_eq!(error.payload["scrollReadAttempted"], true);
+            for field in ["scrollValues", "scrollObservation", "verticalPercent", "verticalAtEnd"] {
+                assert!(!error.payload.contains_key(field));
+            }
+            assert!(!Value::Object(error.payload).to_string().contains("37.625"));
         }
 
         #[test]
@@ -6165,7 +6400,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{uia_find, uia_invoke, uia_read, uia_read_with_text_scope, uia_scroll, uia_scroll_into_view, uia_select, uia_set_expansion, uia_set_range_value, uia_set_value};
+pub use imp::{uia_find, uia_invoke, uia_read, uia_read_with_options, uia_read_with_text_scope, uia_scroll, uia_scroll_into_view, uia_select, uia_set_expansion, uia_set_range_value, uia_set_value};
 
 #[cfg(windows)]
 pub(crate) use imp::{ComGuard, WaitReader, create_automation, uia_list};
@@ -6324,6 +6559,16 @@ pub fn uia_read(
 pub fn uia_read_with_text_scope(
     _target: &crate::types::JsonObject, _include_value: bool, _include_text: bool, _selection_text: bool,
     _include_range_value: bool, _max_chars: usize, _timeout_ms: u64,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    Err(crate::providers::ProviderError::unavailable(
+        "COM IUIAutomation provider is only available on Windows.",
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn uia_read_with_options(
+    _target: &crate::types::JsonObject, _include_value: bool, _include_text: bool, _selection_text: bool,
+    _include_range_value: bool, _include_scroll: bool, _max_chars: usize, _timeout_ms: u64,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     Err(crate::providers::ProviderError::unavailable(
         "COM IUIAutomation provider is only available on Windows.",

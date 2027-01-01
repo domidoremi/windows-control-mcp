@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.70.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.71.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -214,6 +214,14 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 `data.texts` は provider 順の `{rangeIndex,text}` 配列です。最大 16 範囲で Unicode スカラー数の `maxChars` 予算を共有し、区切り文字は追加しません。`selectionRangeCount` は provider の範囲数、`selectionRangesInspected` は確認済み範囲数、`selectionCollapsedRanges` は本文を読まないキャレット範囲数です。完全な空選択またはキャレットのみなら `texts=[]` を返します。`unsupported_selection` は選択がないことの確認ではありません。
 
 `textTruncationReason` は null、`character_limit`、`range_limit`、`character_and_range_limit` のいずれかです。`textTruncated=true` は文字または範囲の取得が不完全であることを示し、省略長は報告しません。試行した範囲の読み取りに失敗すると全選択本文を破棄し `textObservation=read_failed` を返します。識別情報の不一致は全サンプルを破棄します。読み取りでは選択変更、フォーカス、スクロール、クリップボードの API を呼び出さず、OCR にもフォールバックしません。選択は呼び出し間で変化でき、原子的なスナップショットではありません。本文は要約、evidence、ワークフロー・リプレイのレシートには入りません。
+
+### スクロールせずに位置を読み取る
+
+ウィンドウ範囲の UIA ターゲットに `target.read` を呼び出し、`{"targetId":"<targetId>","includeScroll":true,"evidenceLevel":"standard"}` を指定します。既定値は false です。DOM はページアクセス前に true を拒否します。ScrollPattern と保護されていないことの明示的な確認が必要です。スクロール、フォーカス、入力、キャプチャ API は呼び出しません。
+
+`data.scrollValues[0]` に `horizontalScrollable`/`verticalScrollable`、位置の `horizontalPercent`/`verticalPercent`、表示割合の `horizontalViewSize`/`verticalViewSize` を返します。割合は 0–100 の有限値だけを受け付け、不明、無効値、NoScroll=-1 は null です。`horizontalAtStart`/`horizontalAtEnd` と縦軸の対応フィールドは、その軸が明示的にスクロール可能で割合が既知の場合だけ真偽値になります。スクロールできない軸を端点到達とは報告しません。
+
+`scrollObservation` は `not_requested`、`unsupported_pattern`、`protected_control`、`protection_unknown`、`read_failed`、`observed` を区別します。一部のプロパティが失敗しても既知の値は保持し、すべて不明なら read_failed です。`scrollReadAttempted` はプロパティの読み取り開始を示します。順次サンプルであり、原子的な状態や今後コンテンツが増えないことは保証しません。サンプルは要約、証拠、ワークフロー/再生レシートに含めず、識別子の不一致で破棄します。
 
 ### DOM 候補の検出
 

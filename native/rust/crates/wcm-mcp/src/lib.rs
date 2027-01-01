@@ -796,6 +796,8 @@ mod tests {
         assert_eq!(read_tool["inputSchema"]["then"]["properties"]["includeText"]["const"], true);
         assert_eq!(read_tool["inputSchema"]["properties"]["includeRangeValue"]["type"], "boolean");
         assert_eq!(read_tool["inputSchema"]["properties"]["includeRangeValue"]["default"], false);
+        assert_eq!(read_tool["inputSchema"]["properties"]["includeScroll"]["type"], "boolean");
+        assert_eq!(read_tool["inputSchema"]["properties"]["includeScroll"]["default"], false);
         for (args, code) in [(json!({}), "validation_failed"),
             (json!({"targetId":" "}), "validation_failed"),
             (json!({"targetId":"missing","includeValue":null}), "validation_failed"),
@@ -805,12 +807,15 @@ mod tests {
             (json!({"targetId":"missing","textScope":"selection","includeText":null}), "validation_failed"),
             (json!({"targetId":"missing","textScope":"invalid","includeText":true}), "validation_failed"),
             (json!({"targetId":"missing","includeRangeValue":1}), "validation_failed"),
+            (json!({"targetId":"missing","includeScroll":null}), "validation_failed"),
+            (json!({"targetId":"missing","includeScroll":1}), "validation_failed"),
             (json!({"targetId":"missing","maxChars":0}), "validation_failed"),
             (json!({"targetId":"missing","timeoutMs":5001}), "validation_failed"),
             (json!({"targetId":"missing","includeText":true}), "target_not_found"),
             (json!({"targetId":"missing","textScope":"document","includeText":false}), "target_not_found"),
             (json!({"targetId":"missing","textScope":"selection","includeText":true}), "target_not_found"),
             (json!({"targetId":"missing","includeRangeValue":true}), "target_not_found"),
+            (json!({"targetId":"missing","includeScroll":true}), "target_not_found"),
             (json!({"targetId":"missing"}), "target_not_found")] {
             let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
                 "params":{"name":"target.read","arguments":args}});
@@ -822,7 +827,7 @@ mod tests {
             if args["textScope"] == "selection" && args["includeText"] != true {
                 assert_eq!(result["evidence"]["inputPath"], "$.includeText");
             }
-            for key in ["liveReadAttempted","valueReadAttempted","textReadAttempted","rangeValueReadAttempted","captureAttempted","dispatched","verified"] {
+            for key in ["liveReadAttempted","valueReadAttempted","textReadAttempted","rangeValueReadAttempted","scrollReadAttempted","captureAttempted","dispatched","verified"] {
                 assert_eq!(result["evidence"][key], false, "{result}");
             }
         }
@@ -859,6 +864,37 @@ mod tests {
             }
         }
         assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
+    fn target_read_scroll_workflow_rejects_dom_and_invalid_patches_before_dispatch() {
+        let mut env = RuntimeEnv::new();
+        for (key, value) in [("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW", "1"),
+            ("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER", "1"), ("WINDOWS_CONTROL_MCP_ENABLE_AUDIT", "0")] {
+            env.insert(key.into(), value.into());
+        }
+        let runtime = Runtime::new(env);
+        let server = Server::new(&runtime);
+        for (kind, include, valid) in [("uia", json!(true), true), ("dom", json!(false), true),
+            ("dom", json!(true), false), ("uia", Value::Null, false)] {
+            for preview in [false, true] {
+                if valid && !preview { continue; }
+                let response = server.handle(json!(1), "tools/call", &json!({"name":"workflow.run",
+                    "arguments":{"dryRun":preview,"steps":[
+                        {"tool":"target.resolve","arguments":if kind == "dom" {json!({"kind":"dom","query":{"selector":"#fixture"}})}
+                            else {json!({"kind":"uia","windowHandleHash":"fixture"})}},
+                        {"tool":"target.read","targetFromStep":0,"arguments":{"includeScroll":false}}],
+                        "recoveryPatches":[{"stepIndex":1,"arguments":{"includeScroll":include}}]}}));
+                let result = &response["result"]["structuredContent"];
+                assert_eq!(result["ok"], valid, "{result}");
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert_eq!(result["evidence"]["dispatched"], false);
+                if !valid {
+                    assert_eq!(result["error"]["code"], "validation_failed");
+                    assert_eq!(result["evidence"]["inputPath"], "$.steps[1].arguments.includeScroll");
+                }
+            }
+        }
     }
 
     #[test]
