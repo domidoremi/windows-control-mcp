@@ -25,6 +25,10 @@ use crate::result::now_ms;
 use crate::types::{JsonObject, RuntimeEnv};
 
 const CDP_TIMEOUT: Duration = Duration::from_millis(2500);
+
+#[cfg(all(test, windows))]
+#[path = "dom_browser_fixture.rs"]
+mod browser_fixture;
 const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WS_CONTROL_PAYLOAD: usize = 125;
@@ -2111,6 +2115,117 @@ fn dom_read_complete(mut out: JsonObject, deadline: CdpDeadline) -> Result<JsonO
     Ok(out)
 }
 
+/// One semantic scroll on the stored locator's original page. A transport
+/// deadline stops waiting, not JavaScript already accepted by the browser.
+pub fn dom_scroll_into_view(target: &JsonObject, timeout_ms: u64) -> Result<JsonObject, ProviderError> {
+    observe_action(target, "dom-script", "dom_scroll_into_view_readback", |dispatch| {
+        dom_scroll_into_view_dispatch(target, timeout_ms, dispatch)
+    }).map_err(dom_action_error)
+}
+
+fn dom_scroll_error(code: &str, reason: &str, out: &JsonObject) -> ProviderError {
+    let mut payload = out.clone();
+    payload.insert("degradedReason".into(), json!(reason));
+    ProviderError::new(code, "DOM scrollIntoView did not complete a confirmed request.", payload)
+}
+
+fn dom_scroll_into_view_dispatch(
+    target: &JsonObject, timeout_ms: u64, dispatch: &mut DispatchProgress,
+) -> Result<JsonObject, ProviderError> {
+    let mut out = json!({"scrollIntoViewAcknowledged":false,
+        "domTargetMatchedAfter":null, "viewportIntersectionBefore":null,
+        "viewportIntersectionAfter":null, "viewportIntersectionChangeObserved":null,
+        "timeoutMs":timeout_ms}).as_object().cloned().unwrap_or_default();
+    if !(50..=5000).contains(&timeout_ms) {
+        return Err(dom_scroll_error("validation_failed", "dom_scroll_timeout_invalid", &out));
+    }
+    let Some(ws_url) = target.get("wsUrl").and_then(Value::as_str).filter(|url| url.starts_with("ws://")) else {
+        return Err(dom_scroll_error("validation_failed", "dom_scroll_target_invalid", &out));
+    };
+    if let Err(err) = parse_loopback_host_port(ws_url) {
+        return Err(dom_scroll_error(&err.code, "dom_scroll_target_invalid", &out));
+    }
+    if ["selector", "text", "role"].iter().any(|key|
+        target.get(*key).is_some_and(|value| !value.is_string())) {
+        return Err(dom_scroll_error("validation_failed", "dom_scroll_locator_invalid", &out));
+    }
+    let query = |key: &str| target.get(key).and_then(Value::as_str).unwrap_or("");
+    let (selector, text, role) = (query("selector"), query("text"), query("role"));
+    if [selector, text, role].iter().all(|value| value.trim().is_empty()) {
+        return Err(dom_scroll_error("validation_failed", "dom_scroll_locator_invalid", &out));
+    }
+    let preamble = dom_match_js_preamble(selector, text, role, "el");
+    let requery = dom_match_js_preamble(selector, text, role, "current");
+    let expression = format!(r#"(() => {{
+{preamble}
+  if (!el || !el.isConnected || el.ownerDocument !== document)
+    return {{ok:false, reason:'stale_target', dispatched:false}};
+  if (typeof el.scrollIntoView !== 'function')
+    return {{ok:false, reason:'unsupported_target', dispatched:false}};
+  const intersection = () => {{
+    try {{
+      if (!el.isConnected || el.ownerDocument !== document) return null;
+      const r = el.getBoundingClientRect(), w = window.innerWidth, h = window.innerHeight;
+      if (![r.left,r.top,r.right,r.bottom,w,h].every(Number.isFinite) || w <= 0 || h <= 0) return null;
+      return r.right > r.left && r.bottom > r.top && r.right > 0 && r.bottom > 0 && r.left < w && r.top < h;
+    }} catch {{ return null; }}
+  }};
+  const before = intersection();
+  el.scrollIntoView({{behavior:'instant', block:'nearest', inline:'nearest'}});
+  let matched = null, after = null;
+  try {{
+    matched = el.isConnected && el.ownerDocument === document && (() => {{
+{requery}
+      return current === el;
+    }})();
+    if (matched) after = intersection();
+  }} catch {{ matched = null; }}
+  return {{ok:true, dispatched:true, matched, before, after}};
+}})()"#);
+    let deadline = CdpDeadline::new(Duration::from_millis(timeout_ms).min(CDP_TIMEOUT));
+    out.insert("cdpCallTimeoutMs".into(), json!(deadline.budget.as_millis()));
+    dispatch.call("Runtime.evaluate", true, || {
+        let mut written = false;
+        let response = ws_cdp_call_inner(ws_url, "Runtime.evaluate",
+            json!({"expression":expression, "returnByValue":true, "silent":true}), deadline, &mut written);
+        out.insert("cdpRequestWriteAttempted".into(), json!(written));
+        out.insert("cdpCallElapsedMs".into(), json!(deadline.started.elapsed().as_millis()));
+        out.insert("cdpCallDeadlineExceeded".into(), json!(deadline.started.elapsed() >= deadline.budget));
+        let response = response.map_err(|_| dom_scroll_error("provider_unavailable", "dom_scroll_transport_failed", &out))?;
+        if response.get("exceptionDetails").is_some() {
+            return Err(dom_scroll_error("provider_action_failed", "dom_scroll_script_exception", &out));
+        }
+        let sample = response.get("result").filter(|result| result.get("type").and_then(Value::as_str) == Some("object")
+            && result.get("subtype").is_none()).and_then(|result| result.get("value")).and_then(Value::as_object)
+            .ok_or_else(|| dom_scroll_error("provider_unavailable", "dom_scroll_response_invalid", &out))?;
+        if sample.get("ok") == Some(&json!(false)) && sample.get("dispatched") == Some(&json!(false))
+            && let Some(reason @ ("stale_target" | "unsupported_target")) = sample.get("reason").and_then(Value::as_str)
+        {
+            let mut err = dom_scroll_error(reason, "dom_scroll_rejected_before_dispatch", &out);
+            err.payload.insert("dispatched".into(), json!(false));
+            return Err(err);
+        }
+        if sample.get("ok") != Some(&json!(true)) || sample.get("dispatched") != Some(&json!(true)) {
+            return Err(dom_scroll_error("provider_unavailable", "dom_scroll_response_invalid", &out));
+        }
+        // An acknowledged call survives missing/invalid readback. Never copy
+        // arbitrary page fields or exception text into evidence.
+        let flag = |key: &str| sample.get(key).and_then(Value::as_bool);
+        let matched = flag("matched");
+        let before = flag("before");
+        let after = flag("after").filter(|_| matched == Some(true));
+        out.insert("scrollIntoViewAcknowledged".into(), json!(true));
+        out.insert("domTargetMatchedAfter".into(), json!(matched));
+        out.insert("viewportIntersectionBefore".into(), json!(before));
+        out.insert("viewportIntersectionAfter".into(), json!(after));
+        out.insert("viewportIntersectionChangeObserved".into(), json!(before.zip(after).map(|(a,b)| a != b)));
+        Ok(())
+    })?;
+    out.insert("provider".into(), json!("dom"));
+    out.insert("action".into(), json!("scrollIntoView"));
+    Ok(out)
+}
+
 pub fn dom_action(
     target: &JsonObject,
     action: &str,
@@ -3586,6 +3701,158 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn dom_scroll_into_view_routes_semantically_with_bounded_private_readback() {
+        for mode in ["auto", "semantic"] {
+            for (matched, before, after) in [
+                (json!(true),json!(false),json!(true)),
+                (json!(true),json!(true),json!(true)),
+                (json!(false),json!(false),json!(true)),
+                (Value::Null,json!(true),json!(true)),
+                (json!(true),Value::Null,Value::Null),
+            ] {
+                let response = json!({"result":{"type":"object", "value":{"ok":true, "dispatched":true,
+                    "matched":matched, "before":before, "after":after, "private":"synthetic-private-page-data"}}});
+                let mock = MockCdp::start(vec![Some(response)]);
+                let runtime = direct_page_runtime(&mock);
+                let mut target = mock.target.clone();
+                target.insert("selector".into(), json!("#synthetic-private-selector"));
+                target.insert("text".into(), json!("synthetic-private-text"));
+                target.insert("role".into(), json!("listitem"));
+                runtime.set_target("scroll-fixture", target);
+                let result = runtime.run_tool("action.interact", &json!({"action":"scrollIntoView",
+                    "targetId":"scroll-fixture", "executionMode":mode, "timeoutMs":5000.0}));
+                let requests = mock.finish();
+                assert_eq!(result["ok"], true, "{result:?}");
+                for level in ["standard", "debug", "summary"] {
+                    let view = crate::result::apply_evidence_level(result.clone(), Some(level), None);
+                    assert!(!serde_json::to_string(&view).unwrap().contains("synthetic-private"));
+                    for section in ["evidence", if level == "summary" {"summary"} else {"data"}] {
+                        assert_eq!(view[section]["route"], "dom-script");
+                        assert_eq!(view[section]["verificationMethod"], "dom_scroll_into_view_readback");
+                        assert_eq!(view[section]["dispatched"], true);
+                        assert_eq!(view[section]["scrollIntoViewAcknowledged"], true);
+                        assert_eq!(view[section]["domTargetMatchedAfter"], matched);
+                        assert_eq!(view[section]["viewportIntersectionBefore"], before);
+                        let expected_after = if matched == json!(true) {after.clone()} else {Value::Null};
+                        assert_eq!(view[section]["viewportIntersectionAfter"], expected_after);
+                        assert_eq!(view[section]["viewportIntersectionChangeObserved"],
+                            json!(before.as_bool().zip(expected_after.as_bool()).map(|(a,b)| a != b)));
+                        assert_eq!(view[section]["verified"], false);
+                        assert_eq!(view[section]["fallbackAttempted"], false);
+                    }
+                }
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0]["method"], "Runtime.evaluate");
+                assert_eq!(requests[0]["params"]["silent"], true);
+                let script = requests[0]["params"]["expression"].as_str().unwrap();
+                assert!(script.contains("behavior:'instant', block:'nearest', inline:'nearest'"));
+                assert_eq!(script.matches("el.scrollIntoView(").count(), 1);
+                assert!(script.contains("current === el"));
+                for forbidden in [".focus(", ".click(", "dispatchEvent(", "Input."] {
+                    assert!(!script.contains(forbidden));
+                }
+                for locator in ["#synthetic-private-selector","synthetic-private-text","listitem"] {
+                    assert!(script.contains(locator));
+                }
+                assert_eq!(result["data"]["cdpCallTimeoutMs"], 2500);
+            }
+        }
+    }
+
+    #[test]
+    fn dom_scroll_into_view_prevalidates_and_preserves_unknown_dispatch() {
+        for (target, timeout) in [
+            (json!({"wsUrl":"ws://127.0.0.1:1","selector":"#fixture"}),49),
+            (json!({"wsUrl":"http://127.0.0.1:1","selector":"#fixture"}),800),
+            (json!({"wsUrl":"ws://fixture.invalid","selector":"#fixture"}),800),
+            (json!({"wsUrl":"ws://127.0.0.1:1","selector":null}),800),
+            (json!({"wsUrl":"ws://127.0.0.1:1","text":" "}),800),
+        ] {
+            let error = dom_scroll_into_view(target.as_object().unwrap(),timeout).unwrap_err();
+            assert_eq!(error.payload["dispatched"], false);
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], 0);
+            assert_eq!(error.payload["scrollIntoViewAcknowledged"], false);
+        }
+        let stopped = TcpListener::bind(("127.0.0.1",0)).unwrap();
+        let port = stopped.local_addr().unwrap().port();
+        drop(stopped);
+        let error = dom_scroll_into_view(json!({"wsUrl":format!("ws://127.0.0.1:{port}/page"),
+            "selector":"#fixture"}).as_object().unwrap(),100).unwrap_err();
+        assert_eq!(error.payload["cdpRequestWriteAttempted"], false);
+        assert_eq!(error.payload["dispatched"], false);
+        for response in [
+            None,
+            Some(json!({"id":2,"result":{}})),
+            Some(json!({"id":1,"error":{"message":"synthetic-private-error"}})),
+            Some(json!({"id":1,"result":{"exceptionDetails":{"text":"synthetic-private-exception"}}})),
+            Some(json!({"id":1,"result":{"result":{"type":"string","value":"synthetic-private-page"}}})),
+            Some(json!({"id":1,"result":{"result":{"type":"object","value":{"ok":false,"dispatched":false,
+                "reason":"synthetic-private-reason"}}}})),
+        ] {
+            let mock = MockCdp::start_raw(vec![response]);
+            let error = dom_scroll_into_view(&mock.target, 250).unwrap_err();
+            assert_eq!(mock.finish().len(),1);
+            assert_eq!(error.payload["cdpRequestWriteAttempted"], true);
+            assert_eq!(error.payload.get("dispatched"), Some(&Value::Null));
+            assert_eq!(error.payload["partialDispatchPossible"], true);
+            assert_eq!(error.payload["scrollIntoViewAcknowledged"], false);
+            assert!(!serde_json::to_string(&error.payload).unwrap().contains("synthetic-private"));
+            assert!(!error.message.contains("synthetic-private"));
+        }
+        for reason in ["stale_target","unsupported_target"] {
+            let mock = MockCdp::start(vec![Some(json!({"result":{"type":"object","value":{"ok":false,
+                "reason":reason,"dispatched":false}}}))]);
+            let runtime = direct_page_runtime(&mock);
+            runtime.set_target("scroll",mock.target.clone());
+            let result = runtime.run_tool("action.interact", &json!({"action":"scrollIntoView","targetId":"scroll"}));
+            assert_eq!(mock.finish().len(),1);
+            assert_eq!(result["evidence"]["dispatched"], false);
+            assert_eq!(result["error"]["recoverable"],true);
+        }
+        let mock = MockCdp::start_raw_with_evaluation_delay(vec![Some(json!({"id":1,"result":{}}))],Duration::from_millis(180));
+        let error = dom_scroll_into_view(&mock.target,50).unwrap_err();
+        assert_eq!(mock.finish().len(),1);
+        assert_eq!(error.payload.get("dispatched"),Some(&Value::Null));
+        assert_eq!(error.payload["cdpCallTimeoutMs"],50);
+        assert_eq!(error.payload["cdpCallDeadlineExceeded"],true);
+    }
+
+    #[test]
+    fn dom_scroll_into_view_workflow_never_repeats_unknown_dispatch() {
+        let root = std::env::current_dir().unwrap().join(format!("wcm-dom-scroll-{}",crate::result::trace_id()));
+        std::fs::create_dir(&root).unwrap();
+        let mock = MockCdp::start(vec![Some(json!({"result":{"value":{"tagName":"DIV"}}})),None,None]);
+        let mut env = direct_page_env(&mock);
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(),root.display().to_string());
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(),"1".into());
+        let runtime = crate::runtime::Runtime::new(env);
+        let args = json!({"idempotencyKey":"uncertain-dom-scroll","steps":[
+            {"tool":"target.resolve","arguments":{"kind":"dom","query":{"selector":"#synthetic-private-scroll"}}},
+            {"tool":"action.interact","targetFromStep":0,"arguments":{"action":"scrollIntoView","executionMode":"semantic"}},
+            {"tool":"target.read","targetFromStep":0}
+        ]});
+        let preview = runtime.run_tool("workflow.run", &{let mut args=args.clone();args["dryRun"]=json!(true);args});
+        assert_eq!(preview["ok"],true,"{preview:?}");
+        let first = runtime.run_tool("workflow.run",&args);
+        let retry = runtime.run_tool("workflow.run",&args);
+        let requests = mock.finish();
+        let audit = std::fs::read_to_string(crate::audit::audit_log_path(runtime.env())).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(first["ok"],false,"{first:?}");
+        assert_eq!(first["evidence"]["stepsRun"],2);
+        assert_eq!(first["evidence"]["idempotencyKeyConsumed"],true);
+        assert_eq!(first["error"]["recoverable"],false);
+        let action = &first["evidence"]["stepReceipts"]["1"]["result"];
+        assert_eq!(action["evidence"]["route"],"dom-script");
+        assert_eq!(action["evidence"].get("dispatched"),Some(&Value::Null));
+        assert!(action["error"]["nextAction"].as_str().unwrap().contains("Do not repeat"));
+        assert_eq!(retry["evidence"]["stepsRun"],0);
+        assert_eq!(retry["evidence"]["degradedReason"],"prior_workflow_side_effect");
+        assert!(!audit.contains("synthetic-private-scroll"));
+        assert_eq!(requests.len(),2);
+    }
 
     struct MockCdp {
         target: JsonObject,

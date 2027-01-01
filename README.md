@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.83.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.84.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -220,11 +220,15 @@ Example: discover a unique window and lay it out in one previewable workflow. Re
 ]}
 ```
 
-## Bring a resolved UIA item into view
+## Bring a resolved item into view
 
 Call `action.interact` with `{"action":"scrollIntoView","targetId":"<targetId>","executionMode":"semantic"}` for an already resolved item that exposes ScrollItemPattern. `auto` also supports this action. The item itself need not expose ScrollPattern; existing `action.scroll` still scrolls a container by direction and amount.
 
 `timeoutMs` limits target lookup, not the duration of a COM provider call. The action does not explicitly select, click or focus the item and has no message, system-input or virtualized-item realization fallback. Third-party providers may change focus; inspect foreground/cursor observations. `scrollIntoViewAcknowledged` records the API acknowledgement, `offscreenBefore/After` sample IsOffscreen, and `targetInViewObserved` reports a readable non-offscreen state. `visibilityChangeObserved` separates a changed state from an already visible item. `scrollIntoViewVerified` requires acknowledgement and a matching-identity non-offscreen sample; it does not prove full visibility, lack of occlusion or clickability. Overall `verified` remains false. Unknown samples remain null; identity loss discards samples without erasing dispatch progress. Do not blindly repeat a partial or unconfirmed dispatch.
+
+For a resolved DOM target, the same action in auto/semantic mode makes one semantic script call with fixed instant/nearest scrolling. It re-queries the stored locator on its original page and may scroll multiple ancestor containers. It does not send CDP mouse/key input, focus, click or a wheel fallback; page event handlers can still affect state. DOM does not use the UIA IsOffscreen fields: check nullable booleans `viewportIntersectionBefore/After`, `viewportIntersectionChangeObserved` and `domTargetMatchedAfter`. These describe bounding-rectangle intersection with the page viewport, not ancestor clipping, lack of occlusion or clickability. Overall `verified` remains false. Identity loss or failed readback clears the after sample without erasing acknowledgement.
+
+For DOM, `timeoutMs` bounds CDP transport waiting (50–5000 ms, capped at 2500 ms); it does not cancel JavaScript already received by the browser. A written but unconfirmed command reports unknown dispatch and must not be blindly retried. Resolve the target again before subsequent coordinate input because scrolling changes geometry. Background/intrusive mode and other target kinds are rejected without fallback.
 
 ## Read a control before changing it
 

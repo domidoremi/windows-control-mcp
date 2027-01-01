@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.83.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.84.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -220,11 +220,15 @@ PMV2 に入れない場合は送信しません。復元失敗は `dpiContextRes
 ]}
 ```
 
-## 解決済みの UIA 項目を表示範囲へスクロールする
+## 解決済みの項目を表示範囲へスクロールする
 
 ScrollItemPattern を公開する解決済み項目には、`action.interact` へ `{"action":"scrollIntoView","targetId":"<targetId>","executionMode":"semantic"}` を指定します。`auto` も対応します。項目自身の ScrollPattern は不要です。既存の `action.scroll` は引き続き方向と量でコンテナーをスクロールします。
 
 `timeoutMs` は対象検索を制限しますが、COM provider 呼び出しの実行時間の上限ではありません。この操作は項目の選択、クリック、フォーカスを明示的に行わず、ウィンドウメッセージ、システム入力、仮想項目の実体化へフォールバックしません。外部 provider がフォーカスを変える可能性はあるため、前面/カーソルの観測を確認してください。`scrollIntoViewAcknowledged` は API の応答、`offscreenBefore/After` は IsOffscreen のサンプル、`targetInViewObserved` は読み取れた非オフスクリーン状態を示します。`visibilityChangeObserved` は状態変化と元から表示範囲内の項目を区別します。`scrollIntoViewVerified` は応答と同一性を確認した非オフスクリーンサンプルを必要としますが、完全な可視性、遮蔽の不在、クリック可能性は証明しません。全体の `verified` は false のままです。不明な値は null とし、同一性が失われた場合は送信記録を残してサンプルを破棄します。部分送信や応答未確認時は無条件に再実行しないでください。
+
+解決済み DOM 対象にも同じ操作を auto/semantic モードで使用できます。保存した条件を元のページで再検索し、固定の instant/nearest オプションで一度だけスクリプトを呼び出します。複数の祖先コンテナーをスクロールする場合があります。CDP のマウス/キー入力、focus、click、ホイールへのフォールバックは行いませんが、ページのイベント処理は状態を変更できます。DOM では UIA IsOffscreen フィールドを使わず、null 許容の `viewportIntersectionBefore/After`、`viewportIntersectionChangeObserved`、`domTargetMatchedAfter` を確認します。矩形とページの表示領域の交差のみを示し、祖先によるクリッピング、遮蔽、クリック可能性を保証しません。全体の `verified` は false のままです。同一性喪失や読み取り失敗は後サンプルを破棄しますが、呼び出し応答は取り消しません。
+
+DOM の `timeoutMs` は CDP 通信待機を制限します（50–5000 ms、有効上限 2500 ms）。ブラウザーが受信済みの JavaScript は中止しません。送信済みで応答未確認の操作は送信状態不明として保持し、無条件に再実行しないでください。スクロール後の座標入力前には対象を再解決してください。background/intrusive モードと他の対象種別は実行前に拒否し、フォールバックしません。
 
 ## 変更前にコントロールの状態を読む
 
