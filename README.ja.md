@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.74.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.75.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -239,7 +239,7 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 
 `timeoutMs` は 50–5000、既定値 1000 です。ページ選択と評価は `min(timeoutMs,2500)` ミリ秒のクライアント CDP I/O 予算を共有し、遅延結果は破棄します。ブラウザーの JavaScript を取り消すものではなく、CSS 評価の厳密な期限でもありません。
 
-### DOM フォームの状態を読み取る
+### DOM 状態と本文を読み取る
 
 `target.resolve(kind="dom")` が返す `targetId` に対して、`target.read` は現在の `isEnabled`、`isReadOnly`、`isSelected`、`toggleState` を読み取ります。未対応属性は null、`isOffscreen` と `expansionState` は常に null です。各読み取りはキャッシュされたページの WebSocket エンドポイントと selector/text/role を再検索します。`identitySemantics="locator_requery"` は呼び出し間で同じ DOM ノードが保持されたことを保証しません。対象消失、接続失敗、スクリプト例外では停止し、別ページやキャッシュ状態へフォールバックしません。
 
@@ -247,7 +247,11 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 {"targetId":"<domTargetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}
 ```
 
-値は明示的な要求時のみ読み取ります。対象は textarea または `input type="text"` で、いずれも `autocomplete` が空・`on`・`off` の場合に限定します。他の入力型や自動入力の意味を持つ項目から値を返しません。空文字の取得成功は有効です。Unicode スカラー数で制限した本文は `data.values[0].text` のみに返し、evidence・要約・ワークフローのレシートには含めません。DOM は `includeText=true` と `includeRangeValue=true` をページへのアクセス前に拒否します。
+値は明示的な要求時のみ読み取ります。対象は textarea または `input type="text"` で、いずれも `autocomplete` が空・`on`・`off` の場合に限定します。他の入力型や自動入力の意味を持つ項目から値を返しません。空文字の取得成功は有効です。Unicode スカラー数で制限した値は `data.values[0].text` のみに返し、evidence・要約・ワークフローのレシートには含めません。
+
+記事領域や状態メッセージを読むには、解決済み DOM target ID に対して `target.read` を呼び出し、`includeText=true` と `evidenceLevel="standard"` を指定します。`textScope` は省略または `document` のみで、ページ全体ではなく解決済み HTMLElement の部分木を意味します。`data.texts[0].text` はフィルター済みテキストノードを DOM 順に返し、空でないノード間に改行を挿入して元の空白を保持します。ブラウザーのレイアウト、ビューポート内表示、非遮蔽の証明ではありません。iframe／shadow tree、HTML、属性、CSS 生成文字は読みません。
+
+input/textarea/select/option、編集可能領域、script/style/template/noscript/iframe、および `hidden`、`display:none`、`visibility:hidden/collapse` の部分木を除外し、ルートの祖先も検査します。読めないルートは `unsupported_control` または `hidden_control` として本文なしで返します。フォーム値は読まず、`includeValue` は独立です。`maxChars` は挿入改行を含む Unicode スカラー数です。`textTruncated=true` は追加文字の検出を、`textScanComplete=false` は未走査部分の存在を示します。本文サンプラーは祖先を含む最大 2048 ノード、祖先と部分木それぞれ深さ 64 を上限とします。この上限は既存のロケーター照合やブラウザー全体の実行を制限しません。走査上限では `textObservation=incomplete` として部分本文を破棄します。完全な空サンプルは空文字を返します。`textObservation`、`textReturnedChars`、`textTruncated`、`textScanComplete` を確認してください。本文は evidence・要約・監査・ターゲットキャッシュ・ワークフロー／再生レシートに含みません。DOM は `textScope=selection`、`includeRangeValue=true`、`includeScroll=true` をページアクセス前に拒否します。
 
 `timeoutMs` は `min(timeoutMs,2500)` ミリ秒のクライアント CDP I/O 予算です。リモート JavaScript の停止やブラウザー実行の厳密な期限は保証しません。期限後のサンプルは破棄します。ワークフローの `targetFromStep` も同じ制約で DOM 解決元を受け付けます。リプレイは再検索せず、値本文を保持しない過去のレシートを返します。
 
@@ -347,7 +351,7 @@ UIA の既定値への置換を無効にした厳密な VT_I4 読み取りで、
 }
 ```
 
-プレビューは `targetBindings: {"1":0,"2":0,"3":0}` を返し、コントロールの解決やキャッシュの読み取りを行いません。インデックスは 0 始まりで、待機や操作ではなく、前の `target.resolve` のみを参照できます。読み取り元は DOM またはウィンドウ範囲の UIA ターゲットとし、UIA は直接指定または既存のウィンドウ・セッションのステップ参照で範囲を指定します。DOM は実行前に `includeText=true` と `includeRangeValue=true` を拒否します。操作には既存のルート・識別・権限チェックが適用され、参照による権限やフォールバックの追加はありません。後続の読み取りは独立した観測で、操作の成功を自動検証しません。
+プレビューは `targetBindings: {"1":0,"2":0,"3":0}` を返し、コントロールの解決やキャッシュの読み取りを行いません。インデックスは 0 始まりで、待機や操作ではなく、前の `target.resolve` のみを参照できます。読み取り元は DOM またはウィンドウ範囲の UIA ターゲットとし、UIA は直接指定または既存のウィンドウ・セッションのステップ参照で範囲を指定します。DOM はフィルター済み document 本文に対応し、実行前に `textScope=selection`、`includeRangeValue=true`、`includeScroll=true` を拒否します。操作には既存のルート・識別・権限チェックが適用され、参照による権限やフォールバックの追加はありません。後続の読み取りは独立した観測で、操作の成功を自動検証しません。
 
 フォーム操作では `WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS=1` または対象操作を含むプロファイルを有効にします。`action.setValue` と `action.select` は DOM または UIA の解決元を参照する `targetFromStep` と文字列 `value` を受け付けます。setValue の空文字列は編集可能なコントロールを空にします。DOM は一意で完全一致する選択肢の値、UIA コンテナーは一意で完全一致する項目名を使います。無効／読み取り専用、識別確認、読み戻しの既存チェックは維持されます。未有効の操作やパッチ後の不正な引数は全ステップの実行前に計画を拒否します。
 

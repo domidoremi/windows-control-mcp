@@ -814,7 +814,7 @@ impl Runtime {
             "target.read" => self.target_read(tool, started_at, &Value::Object(args.into_owned()),
                 |target, value, text, selection, range, scroll, limit, timeout| {
                     if target.get("kind").and_then(Value::as_str) == Some("dom") {
-                        crate::providers::dom::dom_read(target, value, limit, timeout)
+                        crate::providers::dom::dom_read(target, value, text, limit, timeout)
                     } else {
                         crate::providers::uia::uia_read_with_options(target, value, text, selection, range, scroll, limit, timeout)
                     }
