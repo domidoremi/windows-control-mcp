@@ -35,6 +35,8 @@ cargo build --manifest-path native/rust/Cargo.toml --workspace --locked -j 1
 
 仅运行核心包原生捕获测试前，必须在同一 CARGO_TARGET_DIR 重建 wcm-mcp；单独测试 wcm-core 不会重建 windows-control-mcp-native.exe。PrintWindow 回包头解析完成后，在 printWindowWorker 中保留 replyVersionExpected 和 replyVersionReported，包括被拒绝的版本。workerReplyHeaderParsed 表示语法有效的 JSON 回包头已解析，包括进度回包头和身份校验拒绝的回包；workerReplyReceived 表示身份校验通过的终态回包。两者都不代表完整帧读回或动作成功。这些诊断不会接纳版本不匹配的帧，也不会验证动作结果。
 
+`clipboard-station` 集成测试默认跳过。仅在具备命名 window station 创建权限时，显式运行 `cargo test --manifest-path native/rust/Cargo.toml -p wcm-core --test clipboard-station -- --ignored`。测试在新建非交互 station 中调用真实剪贴板 provider，DACL 仅允许当前用户。创建或隔离检查失败即在剪贴板调用前停止，不提权、不回退到用户剪贴板。正常 PR/main CI 显式运行此检查。
+
 Codex（config.toml）：
 
 ~~~toml

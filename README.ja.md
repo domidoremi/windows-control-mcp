@@ -35,6 +35,8 @@ cargo build --manifest-path native/rust/Cargo.toml --workspace --locked -j 1
 
 コア単体のネイティブ画像取得テスト前には、同じ CARGO_TARGET_DIR で wcm-mcp を再ビルドする必要があります。wcm-core 単体のテストは windows-control-mcp-native.exe を再ビルドしません。解析済み PrintWindow ヘッダーは、拒否されたバージョンを含め、printWindowWorker に replyVersionExpected と replyVersionReported を保持します。workerReplyHeaderParsed は、進捗ヘッダーと識別情報の検証で拒否されたヘッダーを含む、構文的に有効な JSON ヘッダーの解析完了を示します。workerReplyReceived は識別情報が検証された終端応答を示します。どちらもフレーム全体の読み取りや操作の成功を証明しません。これらの診断は不一致フレームを受け入れず、操作結果も検証しません。
 
+`clipboard-station` 統合テストは既定でスキップします。名前付き window station の作成権限がある場合のみ、`cargo test --manifest-path native/rust/Cargo.toml -p wcm-core --test clipboard-station -- --ignored` で明示的に実行します。現在のユーザーだけを許可する DACL を持つ新規の非対話 station で実際のクリップボード provider を呼び出します。作成または分離の検証に失敗すると、クリップボードを呼び出す前に停止します。権限昇格やユーザーのクリップボードへのフォールバックは行いません。通常の PR/main CI はこのチェックを明示的に実行します。
+
 Codex（config.toml）：
 
 ~~~toml

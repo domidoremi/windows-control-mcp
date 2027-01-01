@@ -35,6 +35,8 @@ Use the printed executable path in the client configuration. The server does not
 
 Before core-only native capture tests, rebuild wcm-mcp in the same CARGO_TARGET_DIR; testing wcm-core alone does not rebuild windows-control-mcp-native.exe. Parsed PrintWindow headers retain replyVersionExpected and replyVersionReported under printWindowWorker, including rejected versions. workerReplyHeaderParsed reports a syntactically valid JSON header, including progress and identity-rejected headers; workerReplyReceived marks an identity-accepted terminal reply. Neither field proves complete frame readback or action success. These diagnostics do not accept a mismatched frame or verify an action.
 
+The `clipboard-station` integration test is ignored by default. Explicitly run `cargo test --manifest-path native/rust/Cargo.toml -p wcm-core --test clipboard-station -- --ignored` only with permission to create a named window station. It calls the real clipboard provider in a new non-interactive station with a current-user-only DACL. Creation or isolation failure stops before clipboard calls; it never elevates permissions or falls back to the user's clipboard. Normal PR/main CI runs this check explicitly.
+
 Codex (config.toml):
 
 ~~~toml
