@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.55.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.56.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -36,6 +36,8 @@ cargo build --manifest-path native/rust/Cargo.toml --workspace --locked -j 1
 コア単体のネイティブ画像取得テスト前には、同じ CARGO_TARGET_DIR で wcm-mcp を再ビルドする必要があります。wcm-core 単体のテストは windows-control-mcp-native.exe を再ビルドしません。解析済み PrintWindow ヘッダーは、拒否されたバージョンを含め、printWindowWorker に replyVersionExpected と replyVersionReported を保持します。workerReplyHeaderParsed は、進捗ヘッダーと識別情報の検証で拒否されたヘッダーを含む、構文的に有効な JSON ヘッダーの解析完了を示します。workerReplyReceived は識別情報が検証された終端応答を示します。どちらもフレーム全体の読み取りや操作の成功を証明しません。これらの診断は不一致フレームを受け入れず、操作結果も検証しません。
 
 `clipboard-station` 統合テストは既定でスキップします。名前付き window station の作成権限がある場合のみ、`cargo test --manifest-path native/rust/Cargo.toml -p wcm-core --test clipboard-station -- --ignored` で明示的に実行します。現在のユーザーだけを許可する DACL を持つ新規の非対話 station で実際のクリップボード provider を呼び出します。作成または分離の検証に失敗すると、クリップボードを呼び出す前に停止します。権限昇格やユーザーのクリップボードへのフォールバックは行いません。通常の PR/main CI はこのチェックを明示的に実行します。
+
+通常の `owned-worker` 受け入れテストには、WPF 対応の PowerShell 7（PATH 上の `pwsh.exe`）が必要です。文書読み取り fixture は非入力のプライベートデスクトップ、15 秒の起動期限、1024 MiB の Job メモリ上限を使用します。サーバー自体に新たな実行時依存はありません。
 
 Codex（config.toml）：
 
@@ -172,6 +174,10 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 入力値を読む場合は `{"targetId":"<targetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}` を明示します。非パスワードと確認できた場合のみ ValuePattern の本文を `data.values[0].text` に返します。`valueObservation`、`valueLength`（Unicode スカラー数）、`valueTruncated` を確認してください。空文字の取得成功と値の取得不能は区別されます。既定の要約とワークフローのレシートは本文を含みません。`maxChars` は 1–16384、既定値は 4096 です。
 
 対象を再検索し、読み取り前後にウィンドウと RuntimeId の同一性を確認します。同一性を確認できなくなった場合はサンプルを破棄します。キャッシュ更新、クリック、フォーカス、書き込み、復帰、画像取得、OCR・クリップボードへのフォールバックは行いません。`timeoutMs`（50–5000、既定値 1000）は対象検索の予算であり、COM 呼び出しの厳密な期限ではありません。後続操作時にも同じ状態であることは保証しません。
+
+文書本文を読む場合は `{"targetId":"<targetId>","includeText":true,"maxChars":4096,"evidenceLevel":"standard"}` を明示します。`includeText` は既定で `false`、`includeValue` とは独立です。保護されていないと確認した後、TextPattern の `DocumentRange` のみを読み、`data.texts[0].text` に返します。`textObservation` は `not_requested`、`observed`、`unsupported_pattern`、`protected_control`、`protection_unknown`、`read_failed` を返します。`textReadAttempted` は DocumentRange 読み取りの開始を示します。未対応の場合、別の本文ソースにはフォールバックしません。
+
+`textReturnedChars` は返された Unicode スカラー数、`textTruncated` は `maxChars` を超えるサンプルの検出を示します。取得できない場合は両方とも `null` です。有限 UTF-16 予算と追加スカラーのプローブを使用し、全文長は報告しません。空文書の取得成功は `""` を返します。本文は要約、evidence、ワークフロー・リプレイのレシートには入りません。DocumentRange はヘッダー、脚注、注釈などを含まない場合があります。
 
 ### 同じワークフローで解決して読み取る
 

@@ -40,7 +40,7 @@ mod imp {
         ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomationElement,
         IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
         IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
-        IUIAutomationTreeWalker, IUIAutomationValuePattern, ScrollAmount_NoAmount,
+        IUIAutomationTreeWalker, IUIAutomationValuePattern, IUIAutomationTextPattern, UIA_TextPatternId, ScrollAmount_NoAmount,
         ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, ToggleState,
         ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, UIA_ButtonControlTypeId,
         UIA_CONTROLTYPE_ID, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
@@ -2031,6 +2031,43 @@ mod imp {
         }
     }
 
+    fn document_text_limit(max_chars: usize) -> Result<i32, &'static str> {
+        // Probe one extra scalar, allowing two UTF-16 code units per scalar.
+        max_chars.checked_add(1).and_then(|n| n.checked_mul(2))
+            .and_then(|n| i32::try_from(n).ok()).ok_or("read_failed")
+    }
+
+    fn attach_read_text(
+        out: &mut JsonObject, include_text: bool, max_chars: usize,
+        sample: impl FnOnce() -> ValueSample,
+    ) {
+        match if include_text { sample() } else { Err("not_requested") } {
+            Ok(value) => {
+                let mut scalars = char::decode_utf16(value.iter().copied());
+                let text: String = scalars.by_ref().take(max_chars)
+                    .map(|scalar| scalar.unwrap_or(char::REPLACEMENT_CHARACTER)).collect();
+                out.insert("textObservation".into(), json!("observed"));
+                out.insert("textReturnedChars".into(), json!(text.chars().count()));
+                out.insert("textTruncated".into(), json!(scalars.next().is_some()));
+                // This is a bounded sample, never a claim about full document length.
+                out.insert("texts".into(), json!([{"text":text}]));
+            }
+            Err(reason) => {
+                out.insert("textObservation".into(), json!(reason));
+                out.insert("textReturnedChars".into(), Value::Null);
+                out.insert("textTruncated".into(), Value::Null);
+            }
+        }
+    }
+
+    fn sample_document(
+        protection: Option<VARIANT>, max_chars: usize,
+        read: impl FnOnce(i32) -> ValueSample,
+    ) -> ValueSample {
+        require_unprotected(protection)?;
+        read(document_text_limit(max_chars)?)
+    }
+
     fn read_with_identity(
         mut matches: impl FnMut() -> bool, read: impl FnOnce() -> JsonObject,
     ) -> Result<JsonObject, ProviderError> {
@@ -2041,6 +2078,7 @@ mod imp {
             let mut error = uia_error("stale_target", "The original UIA target identity is unavailable or changed.", "read");
             error.payload.insert("uiaReadIdentityMatched".into(), json!(false));
             error.payload.insert("valueReadAttempted".into(), out.get("valueReadAttempted").cloned().unwrap_or(json!(false)));
+            error.payload.insert("textReadAttempted".into(), out.get("textReadAttempted").cloned().unwrap_or(json!(false)));
             error.payload.insert("observationCompleted".into(), json!(false));
             return Err(error);
         }
@@ -2107,7 +2145,7 @@ mod imp {
     }
 
     pub fn uia_read(
-        target: &JsonObject, include_value: bool, max_chars: usize, timeout_ms: u64,
+        target: &JsonObject, include_value: bool, include_text: bool, max_chars: usize, timeout_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
         let required = |key: &str| target.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty());
         let hash = required("windowHandleHash").ok_or_else(|| uia_error(
@@ -2162,6 +2200,21 @@ mod imp {
                 }
             });
             out.insert("valueReadAttempted".into(), json!(value_read_attempted));
+            let mut text_read_attempted = false;
+            attach_read_text(&mut out, include_text, max_chars, || {
+                sample_document(
+                    unsafe { el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok(),
+                    max_chars, |limit| {
+                        let pattern = unsafe {
+                            el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                        }.map_err(|_| "unsupported_pattern")?;
+                        text_read_attempted = true;
+                        let range = unsafe { pattern.DocumentRange() }.map_err(|_| "read_failed")?;
+                        unsafe { range.GetText(limit) }.map_err(|_| "read_failed")
+                    },
+                )
+            });
+            out.insert("textReadAttempted".into(), json!(text_read_attempted));
             out
         })
     }
@@ -2642,15 +2695,77 @@ mod imp {
         }
 
         #[test]
+        fn uia_read_document_is_opt_in_bounded_and_summary_safe() {
+            let mut out = JsonObject::new();
+            attach_read_text(&mut out, false, 4, || panic!("unrequested document sampled"));
+            assert_eq!(out["textObservation"], "not_requested");
+            assert!(!out.contains_key("texts"));
+            assert_eq!(out["textReturnedChars"], Value::Null);
+            for (value, max, expected, truncated) in [
+                ("", 4, "", false),
+                ("A😀中文", 3, "A😀中", true),
+                ("A😀中文", 4, "A😀中文", false),
+                ("A😀中文", 5, "A😀中文", false),
+                ("😀😀中\r\n文", 2, "😀😀", true),
+            ] {
+                let mut out = JsonObject::new();
+                attach_read_text(&mut out, true, max, || sample_document(
+                    Some(VARIANT::from(false)), max, |limit| {
+                        assert_eq!(limit, ((max + 1) * 2) as i32);
+                        // Simulate a provider honoring the finite UTF-16 request.
+                        let units: Vec<u16> = value.encode_utf16().take(limit as usize).collect();
+                        Ok(BSTR::from_wide(&units))
+                    },
+                ));
+                assert_eq!(out["textObservation"], "observed");
+                assert_eq!(out["texts"], json!([{"text":expected}]));
+                assert_eq!(out["textReturnedChars"], expected.chars().count());
+                assert_eq!(out["textTruncated"], truncated);
+                assert!(!out.contains_key("textLength"));
+                let summary = crate::result::summarize_data(Some(&Value::Object(out)));
+                assert_eq!(summary["textsCount"], 1);
+                assert!(!summary.contains_key("texts"));
+            }
+            assert_eq!(document_text_limit(16384), Ok(32770));
+            assert_eq!(document_text_limit(usize::MAX), Err("read_failed"));
+        }
+
+        #[test]
+        fn uia_read_document_requires_explicit_unprotected_state_and_omits_failures() {
+            for (property, reason) in [
+                (None, "protection_unknown"),
+                (Some(VARIANT::from(0i32)), "protection_unknown"),
+                (Some(VARIANT::from(true)), "protected_control"),
+            ] {
+                let mut out = JsonObject::new();
+                attach_read_text(&mut out, true, 4, || sample_document(property, 4, |_| panic!("protected document getter")));
+                assert_eq!(out["textObservation"], reason);
+                assert!(!out.contains_key("texts"));
+                assert_eq!(out["textTruncated"], Value::Null);
+            }
+            for reason in ["unsupported_pattern", "read_failed"] {
+                let mut out = JsonObject::new();
+                attach_read_text(&mut out, true, 4, || sample_document(
+                    Some(VARIANT::from(false)), 4, |_| Err(reason)));
+                assert_eq!(out["textObservation"], reason);
+                assert!(!out.contains_key("texts"));
+                assert_eq!(out["textReturnedChars"], Value::Null);
+            }
+        }
+
+        #[test]
         fn uia_read_identity_loss_discards_samples_and_skips_unbound_reads() {
             let error = read_with_identity(|| false, || panic!("unbound target read")).unwrap_err();
             assert_eq!(error.code, "stale_target");
             let mut matches = [true, false].into_iter();
             let error = read_with_identity(|| matches.next().unwrap(), || {
-                json!({"values":[{"text":"synthetic-secret-value"}], "isSelected":true}).as_object().unwrap().clone()
+                json!({"values":[{"text":"synthetic-secret-value"}], "texts":[{"text":"synthetic-document"}],
+                    "textReadAttempted":true, "isSelected":true}).as_object().unwrap().clone()
             }).unwrap_err();
             assert_eq!(error.code, "stale_target");
             assert_eq!(error.payload["uiaReadIdentityMatched"], false);
+            assert_eq!(error.payload["textReadAttempted"], true);
+            assert!(!Value::Object(error.payload.clone()).to_string().contains("synthetic-document"));
             assert!(!Value::Object(error.payload).to_string().contains("synthetic-secret-value"));
             let read = read_with_identity(|| true, || json!({"isSelected":null}).as_object().unwrap().clone()).unwrap();
             assert_eq!(read["isSelected"], Value::Null);
@@ -4254,7 +4369,7 @@ pub fn uia_find(
 
 #[cfg(not(windows))]
 pub fn uia_read(
-    _target: &crate::types::JsonObject, _include_value: bool, _max_chars: usize, _timeout_ms: u64,
+    _target: &crate::types::JsonObject, _include_value: bool, _include_text: bool, _max_chars: usize, _timeout_ms: u64,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     Err(crate::providers::ProviderError::unavailable(
         "COM IUIAutomation provider is only available on Windows.",

@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.55.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.56.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -36,6 +36,8 @@ Use the printed executable path in the client configuration. The server does not
 Before core-only native capture tests, rebuild wcm-mcp in the same CARGO_TARGET_DIR; testing wcm-core alone does not rebuild windows-control-mcp-native.exe. Parsed PrintWindow headers retain replyVersionExpected and replyVersionReported under printWindowWorker, including rejected versions. workerReplyHeaderParsed reports a syntactically valid JSON header, including progress and identity-rejected headers; workerReplyReceived marks an identity-accepted terminal reply. Neither field proves complete frame readback or action success. These diagnostics do not accept a mismatched frame or verify an action.
 
 The `clipboard-station` integration test is ignored by default. Explicitly run `cargo test --manifest-path native/rust/Cargo.toml -p wcm-core --test clipboard-station -- --ignored` only with permission to create a named window station. It calls the real clipboard provider in a new non-interactive station with a current-user-only DACL. Creation or isolation failure stops before clipboard calls; it never elevates permissions or falls back to the user's clipboard. Normal PR/main CI runs this check explicitly.
+
+The normal `owned-worker` acceptance test requires PowerShell 7 (`pwsh.exe` on PATH) with WPF. Its document-readback fixture uses a private non-input desktop, a 15-second startup deadline and a 1024 MiB Job memory limit. The server itself has no new runtime dependency.
 
 Codex (config.toml):
 
@@ -172,6 +174,10 @@ After `target.resolve` returns a window-scoped UIA `targetId`, call `target.read
 To read an input value, explicitly pass `{"targetId":"<targetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}`. Only a confirmed non-password control may return ValuePattern text in `data.values[0].text`. Check `valueObservation`, `valueLength` (Unicode scalar count) and `valueTruncated`; an observed empty string differs from an unavailable value. Default summaries and workflow receipts omit the text. `maxChars` accepts 1–16384 and defaults to 4096.
 
 The read re-finds the control and checks its window and runtime identity before and after sampling; identity loss discards the samples. It does not update the cached target, click, focus, write, wake, capture or fall back to OCR/clipboard. `timeoutMs` (50–5000, default 1000) bounds target search, not a hard deadline for COM calls. State is sampled, not a guarantee that it remains unchanged before a later action.
+
+To read a document, explicitly pass `{"targetId":"<targetId>","includeText":true,"maxChars":4096,"evidenceLevel":"standard"}`. `includeText` defaults to `false` and is independent of `includeValue`. It reads only TextPattern `DocumentRange`, after confirming the control is unprotected, and returns the sample in `data.texts[0].text`. `textObservation` reports `not_requested`, `observed`, `unsupported_pattern`, `protected_control`, `protection_unknown` or `read_failed`. `textReadAttempted` marks entry into DocumentRange reading. Unsupported patterns do not fall back to another text source.
+
+`textReturnedChars` counts returned Unicode scalars; `textTruncated` marks a sample longer than `maxChars`. Both are `null` when no sample was obtained. The provider receives a finite UTF-16 budget with an extra-scalar probe; no full document length is reported. An observed empty document returns `""`. Text remains absent from summaries, evidence and workflow/replay receipts. DocumentRange may omit auxiliary content such as headers, footnotes and annotations.
 
 ### Resolve and read in one workflow
 

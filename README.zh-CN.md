@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.55.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.56.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -36,6 +36,8 @@ cargo build --manifest-path native/rust/Cargo.toml --workspace --locked -j 1
 仅运行核心包原生捕获测试前，必须在同一 CARGO_TARGET_DIR 重建 wcm-mcp；单独测试 wcm-core 不会重建 windows-control-mcp-native.exe。PrintWindow 回包头解析完成后，在 printWindowWorker 中保留 replyVersionExpected 和 replyVersionReported，包括被拒绝的版本。workerReplyHeaderParsed 表示语法有效的 JSON 回包头已解析，包括进度回包头和身份校验拒绝的回包；workerReplyReceived 表示身份校验通过的终态回包。两者都不代表完整帧读回或动作成功。这些诊断不会接纳版本不匹配的帧，也不会验证动作结果。
 
 `clipboard-station` 集成测试默认跳过。仅在具备命名 window station 创建权限时，显式运行 `cargo test --manifest-path native/rust/Cargo.toml -p wcm-core --test clipboard-station -- --ignored`。测试在新建非交互 station 中调用真实剪贴板 provider，DACL 仅允许当前用户。创建或隔离检查失败即在剪贴板调用前停止，不提权、不回退到用户剪贴板。正常 PR/main CI 显式运行此检查。
+
+正常 `owned-worker` 验收测试需要支持 WPF 的 PowerShell 7（PATH 中的 `pwsh.exe`）。文档读回夹具使用私有非输入桌面、15 秒启动期限及 1024 MiB Job 内存上限；服务本身没有新增运行时依赖。
 
 Codex（config.toml）：
 
@@ -172,6 +174,10 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 读取输入值必须显式传入 `{"targetId":"<targetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}`。仅明确为非密码控件时才读取 ValuePattern 正文，并在 `data.values[0].text` 返回。检查 `valueObservation`、`valueLength`（Unicode 标量数）和 `valueTruncated`；成功读取空字符串与值不可用不同。默认摘要和工作流回执不包含正文。`maxChars` 范围为 1–16384，默认 4096。
 
 读取会重新定位控件，在采样前后检查窗口和运行时身份；身份丢失时丢弃样本。不更新缓存目标，不点击、不聚焦、不写入、不唤醒、不截图，也不回退到 OCR 或剪贴板。`timeoutMs`（50–5000，默认 1000）限制目标搜索，不构成 COM 调用的硬截止时间。读取结果仅表示采样时状态，不保证后续操作前保持不变。
+
+读取文档正文时，显式传入 `{"targetId":"<targetId>","includeText":true,"maxChars":4096,"evidenceLevel":"standard"}`。`includeText` 默认 `false`，与 `includeValue` 独立；确认控件未受保护后，仅读取 TextPattern 的 `DocumentRange`，在 `data.texts[0].text` 返回样本。`textObservation` 返回 `not_requested`、`observed`、`unsupported_pattern`、`protected_control`、`protection_unknown` 或 `read_failed`。`textReadAttempted` 标记已进入 DocumentRange 读取；不支持时不回退到其他正文来源。
+
+`textReturnedChars` 为返回的 Unicode 标量数；`textTruncated` 标记样本超出 `maxChars`。未获得样本时两者均为 `null`。向 provider 传递有限 UTF-16 预算并预留一个额外标量作为截断探针，不报告全文长度。成功读取空文档返回 `""`。正文不进入摘要、evidence 或工作流及重放回执。DocumentRange 可能不包含页眉、脚注、批注等辅助内容。
 
 ### 在同一工作流中定位并读取
 

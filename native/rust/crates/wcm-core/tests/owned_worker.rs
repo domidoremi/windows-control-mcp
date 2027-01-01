@@ -32,6 +32,10 @@ fn main() {
             assert_eq!(args.len(), 1);
             windows_test::value_readback_fixture();
         }
+        Some("--document-readback-fixture") => {
+            assert_eq!(args.len(), 1);
+            windows_test::document_readback_fixture();
+        }
         Some("--selection-readback-fixture") => {
             assert_eq!(args.len(), 1);
             windows_test::selection_readback_fixture();
@@ -85,7 +89,7 @@ mod windows_test {
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_ENUMERATE, DESKTOP_READOBJECTS,
         DESKTOP_WRITEOBJECTS, EnumDesktopWindows, GetThreadDesktop, GetUserObjectInformationW,
-        HDESK, OpenDesktopW, UOI_IO,
+        HDESK, OpenDesktopW, SetThreadDesktop, UOI_IO,
     };
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -114,6 +118,9 @@ mod windows_test {
     const LIST_LABEL_ID: i32 = 81;
     const READ_ONLY_ID: i32 = 80;
     const CHECKBOX_ID: i32 = 82;
+    const DOCUMENT_ID: i32 = 83;
+    const EMPTY_DOCUMENT_ID: i32 = 84;
+    const DOCUMENT_TEXT: &str = "A😀中文\r\nsecond line";
     const EDIT_INITIAL: &str = "Initial owned text";
     const EDIT_VALUE: &str = "Owned value 中文";
     const READ_ONLY_VALUE: &str = "Read-only owned text";
@@ -1800,6 +1807,10 @@ mod windows_test {
     }
 
     fn start_owned_worker() -> (Runtime, Value, Value, String) {
+        start_owned_worker_with_memory_limit(512)
+    }
+
+    fn start_owned_worker_with_memory_limit(memory_mib: u64) -> (Runtime, Value, Value, String) {
         let executable = std::env::current_exe().unwrap();
         let mut env = RuntimeEnv::new();
         env.insert(
@@ -1817,7 +1828,7 @@ mod windows_test {
         let runtime = Runtime::new(env);
         let created = setup_call(
             &runtime,
-            json!({"action":"create","ttlMs":30_000.0,"memoryLimitMiB":512.0}),
+            json!({"action":"create","ttlMs":30_000.0,"memoryLimitMiB":memory_mib}),
         );
         let id = created["data"]["sessionId"].as_str().unwrap().to_string();
         let session = owned_session_guard(&runtime, &id);
@@ -1825,7 +1836,7 @@ mod windows_test {
             created["data"]["expiresAt"].as_i64().unwrap() - created["data"]["createdAt"].as_i64().unwrap(),
             30_000,
         );
-        assert_eq!(created["data"]["memoryLimitMiB"], json!(512));
+        assert_eq!(created["data"]["memoryLimitMiB"], json!(memory_mib));
         let blocked = call(&runtime, json!({"action":"startWorker","sessionId":id}));
         assert_eq!(blocked["error"]["code"], json!("intrusive_ack_required"));
         assert_eq!(blocked["evidence"]["requestSubmitted"], json!(false));
@@ -1906,10 +1917,13 @@ mod windows_test {
     }
 
     fn start_owned_fixture_with_args(arguments: &[&str]) -> OwnedFixture {
-        let (runtime, created, started, id) = start_owned_worker();
+        start_owned_fixture_executable(&std::env::current_exe().unwrap(), arguments, Duration::from_secs(3), 512)
+    }
+
+    fn start_owned_fixture_executable(executable: &std::path::Path, arguments: &[&str], startup_timeout: Duration, memory_mib: u64) -> OwnedFixture {
+        let (runtime, created, started, id) = start_owned_worker_with_memory_limit(memory_mib);
         // Declare this before the desktop so unwinding releases the controller's handle first.
         let session = owned_session_guard(&runtime, &id);
-        let executable = std::env::current_exe().unwrap();
         let launched = setup_call(
             &runtime,
             json!({
@@ -1919,7 +1933,7 @@ mod windows_test {
             }),
         );
         assert_eq!(launched["data"]["processResumeAcknowledged"], json!(true));
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + startup_timeout;
         let hash = loop {
             let inspect = setup_call(&runtime, json!({"action":"inspect","sessionId":id}));
             if let Some(target) = inspect["data"]["windows"]
@@ -1932,7 +1946,7 @@ mod windows_test {
             }
             assert!(
                 Instant::now() < deadline,
-                "Owned fixture window was not observed: {}", setup_receipt(&inspect)
+                "Owned fixture window was not observed: {}; processes={}", setup_receipt(&inspect), inspect["data"]["processes"]
             );
             thread::sleep(Duration::from_millis(20));
         };
@@ -1943,6 +1957,119 @@ mod windows_test {
         let hwnd = desktop.window(fixture_pid, &hash);
         session.handoff();
         OwnedFixture { runtime, created, started, launched, id, hash, desktop, fixture_pid, hwnd }
+    }
+
+    pub(super) fn document_readback_fixture() {
+        // WPF exposes its native TextPattern provider. Classic EDIT does not
+        // expose TextPattern on all supported Windows versions. No custom UIA
+        // provider, user application or user document participates in this test.
+        let script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class DocumentDesktop {
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern IntPtr GetThreadDesktop(uint id);
+    [DllImport("user32.dll")] public static extern bool GetUserObjectInformationW(IntPtr h, int index, out int value, uint size, IntPtr needed);
+}
+'@
+$desk = [DocumentDesktop]::GetThreadDesktop([DocumentDesktop]::GetCurrentThreadId())
+$inputDesktop = 1
+if ($desk -eq [IntPtr]::Zero -or -not [DocumentDesktop]::GetUserObjectInformationW($desk, 6, [ref]$inputDesktop, 4, [IntPtr]::Zero) -or $inputDesktop -ne 0) {
+    throw 'Document fixture requires a non-input desktop.'
+}
+Add-Type -AssemblyName PresentationFramework
+$window = [System.Windows.Window]::new()
+$window.Title = 'Wcm owned worker fixture ready'
+$window.Width = 360; $window.Height = 220
+$window.ShowActivated = $false
+$panel = [System.Windows.Controls.StackPanel]::new()
+foreach ($id in @('83','84')) {
+    $box = [System.Windows.Controls.TextBox]::new()
+    $box.AcceptsReturn = $true; $box.IsReadOnly = $true
+    [System.Windows.Automation.AutomationProperties]::SetAutomationId($box, $id)
+    if ($id -eq '83') { $box.Text = "A😀中文`r`nsecond line" }
+    [void]$panel.Children.Add($box)
+}
+$window.Content = $panel
+[void]$window.ShowDialog()
+"#;
+        let encoded = STANDARD.encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        let powershell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|directory| directory.join("pwsh.exe"))
+            .find(|path| path.is_file()).expect("Document fixture requires PowerShell 7 with WPF on PATH");
+        let before = SessionEndpoint::capture();
+        let OwnedFixture { runtime, id, hash, desktop, .. } = start_owned_fixture_executable(
+            &powershell, &["-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", &encoded], Duration::from_secs(15), 1024);
+        let session = owned_session_guard(&runtime, &id);
+        // Only this fresh reader thread is attached to the fixture desktop. The
+        // controller and input desktop stay unchanged. Keep its handle until join.
+        let raw_desktop = desktop.0.0 as isize;
+        let reader = thread::spawn(move || {
+            let desk = HDESK(raw_desktop as *mut _);
+            unsafe { SetThreadDesktop(desk) }.unwrap();
+            assert_eq!(unsafe { GetThreadDesktop(GetCurrentThreadId()) }.unwrap(), desk);
+            let runtime = Runtime::new(RuntimeEnv::new());
+            let resolve = |control_id: i32| {
+                let result = runtime.run_tool("target.resolve", &json!({
+                    "kind":"uia", "query":{"windowHandleHash":hash,
+                        "automationId":control_id.to_string()}
+                }));
+                assert_eq!(result["ok"], true, "{result:?}");
+                result["data"]["targetId"].as_str().unwrap().to_owned()
+            };
+            let document = resolve(DOCUMENT_ID);
+            let empty = resolve(EMPTY_DOCUMENT_ID);
+            let omitted = runtime.run_tool("target.read", &json!({"targetId":document}));
+            assert_eq!(omitted["ok"], true, "{omitted:?}");
+            assert_eq!(omitted["data"]["textReadAttempted"], false);
+            assert_eq!(omitted["data"]["textObservation"], "not_requested");
+            assert!(omitted["data"].get("texts").is_none());
+            let full_length = DOCUMENT_TEXT.chars().count();
+            let mut cases = 0;
+            for (target, max, expected, truncated) in [
+                (&document, 3, "A😀中", true),
+                (&document, full_length, DOCUMENT_TEXT, false),
+                (&document, full_length + 1, DOCUMENT_TEXT, false),
+                (&empty, 4, "", false),
+            ] {
+                let result = runtime.run_tool("target.read", &json!({"targetId":target,
+                    "includeText":true, "maxChars":max}));
+                assert_eq!(result["ok"], true, "{result:?}");
+                let data = &result["data"];
+                assert_eq!(data["textObservation"], "observed", "{data}");
+                assert_eq!(data["texts"], json!([{"text":expected}]));
+                assert_eq!(data["textReturnedChars"], expected.chars().count());
+                assert_eq!(data["textTruncated"], truncated);
+                assert_eq!(data["textReadAttempted"], true);
+                assert_eq!(data["valueReadAttempted"], false);
+                assert_eq!(data["uiaReadIdentityMatched"], true);
+                assert!(result["evidence"].get("texts").is_none());
+                let summary = wcm_core::result::apply_evidence_level(result, None, None);
+                assert_eq!(summary["summary"]["textsCount"], 1);
+                for section in ["summary", "evidence"] {
+                    for key in ["texts", "textsPreview"] {
+                        assert!(summary[section].get(key).is_none(), "{summary:?}");
+                    }
+                }
+                let serialized = serde_json::to_string(&summary).unwrap();
+                assert!(!serialized.contains("A😀中"));
+                assert!(!serialized.contains("second line"));
+                cases += 1;
+            }
+            cases
+        });
+        let outcome = reader.join();
+        desktop.close();
+        let closed = session.close();
+        let after = SessionEndpoint::capture();
+        let cases = outcome.unwrap();
+        assert_eq!(closed["data"]["processCleanupVerified"], true);
+        assert_eq!(before.foreground.zip(after.foreground).map(|(a,b)| a == b), Some(true));
+        assert_eq!(before.cursor.zip(after.cursor).map(|(a,b)| a == b), Some(true));
+        println!("document-readback={}", json!({"documentCasesPassed":cases,
+            "cleanupVerified":true, "foregroundPreserved":true, "cursorPreserved":true}));
     }
 
     pub(super) fn value_readback_fixture() {
@@ -2326,6 +2453,7 @@ mod windows_test {
     }
 
     pub(super) fn acceptance() {
+        document_readback_fixture();
         let foreground_before = unsafe { GetForegroundWindow() }.0 as isize;
         assert_ne!(foreground_before, 0, "independent foreground sample unavailable");
         let cursor_before = sample_physical_cursor();
