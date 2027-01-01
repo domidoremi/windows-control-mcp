@@ -62,6 +62,34 @@ fn fixture(mode: &str) {
     let mut input = stdin.lock();
     let stdout = io::stdout();
     let mut output = stdout.lock();
+    if mode.starts_with("handshake-") {
+        assert_eq!(env::var("WINDOWS_CONTROL_MCP_PROFILE").unwrap(), "manual");
+        assert_eq!(env::var("WINDOWS_CONTROL_MCP_ENABLE_AUDIT").unwrap(), "0");
+        for (method, result) in [
+            ("initialize", json!({"protocolVersion":"2025-03-26", "capabilities":{},
+                "serverInfo":{"name":"windows-control-mcp-native-rust", "version":"fixture-version"}})),
+            ("notifications/initialized", Value::Null),
+            ("ping", json!({})),
+            ("tools/list", json!({"tools":[{"name":"fixture", "inputSchema":{"type":"object"}}]})),
+        ] {
+            let request = read_message(&mut input, method);
+            if method == "notifications/initialized" {
+                assert!(request.get("id").is_none());
+                continue;
+            }
+            writeln!(output, "{}", json!({"jsonrpc":"2.0", "id":request["id"], "result":result})).unwrap();
+            output.flush().unwrap();
+        }
+        let mut trailing = String::new();
+        assert_eq!(input.read_line(&mut trailing).unwrap(), 0, "handshake must close stdin without tools/call");
+        match mode {
+            "handshake-success" => {},
+            "handshake-nonzero" => std::process::exit(7),
+            "handshake-lingering" => thread::sleep(FIXTURE_LIFETIME),
+            _ => panic!("unknown handshake fixture: {mode}"),
+        }
+        return;
+    }
     if mode.starts_with("initialize-") {
         let first = read_message(&mut input, "initialize");
         assert_eq!(first["id"], 1);
@@ -305,7 +333,44 @@ fn failed_case(mode: &str) {
     }
 }
 
+fn handshake_case(mode: &str) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_windows-control-smoke"))
+        .args(["handshake", "--server-bin"])
+        .arg(env::current_exe().unwrap())
+        .env(FIXTURE_MODE_ENV, mode)
+        // The handshake must override these values for its server child only.
+        .env("WINDOWS_CONTROL_MCP_PROFILE", "input-auto")
+        .env("WINDOWS_CONTROL_MCP_ENABLE_AUDIT", "1")
+        .output().unwrap();
+    if mode == "handshake-success" {
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["stepCount"], 4);
+        assert_eq!(report["steps"][0]["detail"]["serverVersion"], "fixture-version");
+        assert_eq!(report["steps"][2]["detail"], json!({"toolCount":1, "toolsCalled":0}));
+        let cleanup = &report["steps"][3]["detail"];
+        assert_cleanup(cleanup);
+        assert_eq!(cleanup["serverExitCode"], 0);
+        assert_eq!(cleanup["serverTerminationAttempted"], false);
+    } else {
+        assert_eq!(output.status.code(), Some(1));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("did not exit normally"), "{error}");
+        let cleanup: Value = serde_json::from_str(error.split("cleanup=").nth(1).unwrap().trim()).unwrap();
+        assert_cleanup(&cleanup);
+        if mode == "handshake-nonzero" {
+            assert_eq!(cleanup["serverExitCode"], 7);
+        } else {
+            assert_eq!(cleanup["serverTerminationAttempted"], true);
+        }
+    }
+}
+
 fn acceptance() {
+    for mode in ["handshake-success", "handshake-nonzero", "handshake-lingering"] {
+        handshake_case(mode);
+    }
     successful_case();
     let handshakes = [
         "initialize-2025-03-26", "initialize-2025-06-18", "initialize-error", "initialize-unknown",
@@ -320,6 +385,6 @@ fn acceptance() {
     for mode in failures {
         failed_case(mode);
     }
-    let cases = failures.len() + handshakes.len() + 1;
+    let cases = failures.len() + handshakes.len() + 4;
     eprintln!("MCP stdio lifecycle acceptance passed ({cases} cases).");
 }

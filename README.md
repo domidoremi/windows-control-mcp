@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.60.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.61.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -79,6 +79,18 @@ To compare the effective profile, add `--expected-profile input-auto`. Names are
 For a Cargo launch, `client-config-check` and `install-client` require a file at `native/rust/Cargo.toml` under the project root. If you see `cargo_workspace_missing`, check `--root` or use `--entrypoint-path` to point to the standalone server executable.
 
 `install-client` also requires Cargo to resolve from its process PATH. Otherwise both preview and `--apply` fail with `cargo_command_unresolved` before creating a backup or changing client configuration. Make Cargo available to the client process, or select the standalone server EXE with `--entrypoint-path`; EXE installs do not require Cargo. PATH resolution does not verify that Cargo can build or start the server.
+
+### Verify the stdio connection
+
+After building, check the executable independently of client configuration:
+
+~~~powershell
+./native/rust/target/debug/windows-control-dev.exe smoke-run handshake --server-bin (Resolve-Path ./native/rust/target/debug/windows-control-mcp-native.exe).Path
+~~~
+
+The handshake requires an explicit, already-built `--server-bin`; it never builds through Cargo. It starts a child in the `manual` profile with audit disabled, checks `initialize`, `notifications/initialized`, `ping` and `tools/list`, then closes stdin. Success requires four passing report steps and normal server exit code 0 without forced termination. The report includes the server version, negotiated protocol, tool count and cleanup state. Each protocol request has a five-second deadline; this is not a five-second total runtime limit.
+
+This check does not call tools, inspect windows, create observation sessions or modify client configuration. It does not verify that a third-party client can launch this executable or that an application action works. The same command is available directly as `windows-control-smoke.exe handshake --server-bin <path-to-exe>`.
 
 ## Capture and observe
 

@@ -1603,7 +1603,8 @@ pub(crate) fn initialized_server_info(response: &Value) -> Result<Value, String>
     let version = response
         .pointer("/result/serverInfo/version")
         .and_then(Value::as_str)
-        .ok_or_else(|| "initialize missing serverInfo.version string".to_string())?;
+        .filter(|version| !version.trim().is_empty())
+        .ok_or_else(|| "initialize missing nonblank serverInfo.version string".to_string())?;
     Ok(json!({ "serverName": name, "serverVersion": version }))
 }
 
@@ -2291,11 +2292,13 @@ mod tests {
     }
 
     #[test]
-    fn initialization_rejects_wrong_identity_and_missing_or_non_string_versions() {
+    fn initialization_rejects_wrong_identity_and_missing_blank_or_non_string_versions() {
         for response in [
             json!({"result": {"serverInfo": {"name": "another-server", "version": "fixture"}}}),
             json!({"result": {"serverInfo": {"name": "windows-control-mcp-native-rust"}}}),
             json!({"result": {"serverInfo": {"name": "windows-control-mcp-native-rust", "version": 1}}}),
+            json!({"result": {"serverInfo": {"name": "windows-control-mcp-native-rust", "version": ""}}}),
+            json!({"result": {"serverInfo": {"name": "windows-control-mcp-native-rust", "version": " \t"}}}),
         ] {
             assert!(initialized_server_info(&response).is_err());
         }

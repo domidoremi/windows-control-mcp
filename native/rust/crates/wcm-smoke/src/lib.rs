@@ -8,6 +8,7 @@ pub mod charmap_suite;
 mod fixture_pixels;
 mod fixture_process;
 pub mod fixture_window;
+pub mod handshake;
 pub mod mcp_client;
 pub mod suites;
 
