@@ -860,6 +860,25 @@ fn native_target_read_observes_state_and_opt_in_value_without_mutating_the_contr
             assert_eq!(state["data"][key], expected, "{state:?}");
         }
         assert!(state["data"].get("values").is_none());
+        for (raw, expected) in [(ExpandCollapseState_Collapsed.0, "collapsed"),
+            (ExpandCollapseState_Expanded.0, "expanded"),
+            (ExpandCollapseState_PartiallyExpanded.0, "partiallyExpanded"),
+            (ExpandCollapseState_LeafNode.0, "leafNode")] {
+            fixture.state.expansion_state.store(raw, Ordering::Release);
+            let read = runtime.run_tool("target.read", &json!({"targetId":id,"timeoutMs":3000,"evidenceLevel":"standard"}));
+            assert_eq!(read["ok"], true, "{read:?}");
+            assert_eq!(read["data"]["expansionState"], expected, "{read:?}");
+        }
+        for failed in [true, false] {
+            fixture.state.expansion_read_error.store(failed, Ordering::Release);
+            fixture.state.expansion_state.store(if failed { ExpandCollapseState_Collapsed.0 } else { 99 }, Ordering::Release);
+            let read = runtime.run_tool("target.read", &json!({"targetId":id,"timeoutMs":3000,"evidenceLevel":"standard"}));
+            assert_eq!(read["ok"], true, "{read:?}");
+            assert_eq!(read["data"].get("expansionState"), Some(&Value::Null), "{read:?}");
+        }
+        fixture.state.expansion_read_error.store(false, Ordering::Release);
+        fixture.state.expansion_state.store(ExpandCollapseState_Collapsed.0, Ordering::Release);
+        assert_eq!(fixture.state.value_reads.load(Ordering::Acquire), reads);
         let value = runtime.run_tool("target.read", &json!({
             "targetId":id,"includeValue":true,"maxChars":3,"timeoutMs":3000,"evidenceLevel":"standard"
         }));
@@ -885,6 +904,7 @@ fn native_target_read_observes_state_and_opt_in_value_without_mutating_the_contr
         assert_eq!(fixture.state.value_writes.load(Ordering::Acquire), 0);
         assert_eq!(fixture.state.toggle_calls.load(Ordering::Acquire), 0);
         assert_eq!(fixture.state.selection_actions.load(Ordering::Acquire), 0);
+        assert_eq!(fixture.state.expansion_actions.load(Ordering::Acquire), 0);
         let session = SessionSnapshot::capture().observation_since(before);
         assert_eq!(session.foreground_preserved, Some(true));
         assert_eq!(session.cursor_preserved, Some(true));

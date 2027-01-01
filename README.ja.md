@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.64.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.64.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -219,7 +219,7 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 
 ### コントロールを展開・折りたたみする
 
-ウィンドウに限定した解決済み UIA ターゲットが ExpandCollapsePattern を公開する場合、`action.interact` に `{"action":"expand","targetId":"<targetId>","executionMode":"semantic"}` を指定します。折りたたみには `collapse` を使用します。auto/semantic のみ対応し、クリック・メッセージ・システム入力へフォールバックしません。既存の `click` は変更しません。`target.read` の `expansionState` は `collapsed`、`expanded`、`partiallyExpanded`、`leafNode`、取得不能時は null を返します。
+ウィンドウに限定した解決済み UIA ターゲットが ExpandCollapsePattern を公開する場合、`action.interact` に `{"action":"expand","targetId":"<targetId>","executionMode":"semantic"}` を指定します。折りたたみには `collapse` を使用します。auto/semantic のみ対応し、クリック・メッセージ・システム入力へフォールバックしません。既存の `click` は変更しません。`target.read` の `expansionState` は `collapsed`、`expanded`、`partiallyExpanded`、`leafNode`、取得不能時は null を返します。`target.read` の展開状態は UIA の既定値への置換を無効にして読み取り、厳密な VT_I4 を要求します。取得不能な状態を leafNode として報告しません。
 
 初期状態が一致する場合は操作せず、`noOp=true`、`expansionAlreadySatisfied=true`、送信試行ゼロを返します。それ以外は Expand または Collapse を最大 1 回試行します。葉ノードや不明・取得不能な状態では送信前に停止します。前後の読み取りは原子的ではなく、no-op は初期一致を記録するだけで、その後の状態を保証しません。
 
