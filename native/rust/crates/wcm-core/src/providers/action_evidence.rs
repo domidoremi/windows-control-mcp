@@ -218,6 +218,7 @@ pub(crate) fn copy_dispatch_and_readback(source: &JsonObject, destination: &mut 
         "visibilityChangeObserved", "scrollIntoViewVerified",
         "toggleStateBefore", "toggleStateAfter", "toggleChangeObserved", "toggleChangeVerified",
         "expansionStateBefore", "expansionStateAfter", "expectedExpansionState",
+        "expansionAlreadySatisfied", "expansionSetAcknowledged",
         "expansionChangeObserved", "expansionVerified",
     ] {
         if let Some(value) = source.get(key) {

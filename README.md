@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.61.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.62.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -214,6 +214,14 @@ A confirmed unprotected, writable control, finite ordered bounds and an inclusiv
 `rangeValueSetAcknowledged` reports setter acknowledgement; `expectedRangeValueObserved` compares the finite after-value exactly with the request and `rangeValueChangeObserved` compares before/after values. `rangeValueVerified` requires acknowledgement, matching identity and exact after-value equality. Overall `verified=false` does not prove application-level completion. Provider quantization is reported as a mismatch. Unavailable readback leaves comparisons null; identity loss revokes comparisons while retaining dispatch progress. Action receipts omit requested values, samples and bounds. Use explicit `target.read(includeRangeValue=true)` for actual numbers.
 
 Setting the same value again can still have side effects. Use workflow.run below for idempotent recovery; replay does not repeat the setter.
+
+### Expand or collapse a control
+
+For a resolved window-scoped UIA target exposing ExpandCollapsePattern, call `action.interact` with `{"action":"expand","targetId":"<targetId>","executionMode":"semantic"}` or use `collapse`. Only auto/semantic are supported; there is no click, message or system-input fallback. Existing `click` behavior is unchanged. `target.read` returns `expansionState` as `collapsed`, `expanded`, `partiallyExpanded`, `leafNode`, or null when unavailable.
+
+An already matching state skips mutation and reports `noOp=true`, `expansionAlreadySatisfied=true` and zero dispatch attempts. Otherwise exactly one Expand or Collapse call is attempted. Leaf nodes and unknown/unreadable states stop before dispatch. The before/after samples are not atomic: a no-op records the initial match, not a guarantee that the state cannot subsequently change.
+
+`expansionSetAcknowledged` records API acknowledgement. `expansionVerified` requires acknowledgement, matching identity and the requested after-state; it stays false for no-ops. Overall `verified` remains false. Identity loss discards state samples and comparisons while retaining acknowledgement and dispatch progress. `timeoutMs` bounds target lookup, not synchronous COM calls. Inspect uncertain dispatch before retrying; this does not guarantee application-level completion or prevent third-party provider side effects.
 
 ### Resolve, act and read in one workflow
 

@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.61.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.62.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -214,6 +214,14 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 `rangeValueSetAcknowledged` は setter の応答確認、`expectedRangeValueObserved` は有限の後値と要求の厳密一致、`rangeValueChangeObserved` は前後値の比較です。`rangeValueVerified` は応答確認・識別一致・後値の厳密一致を要求します。全体の `verified=false` は業務操作の完了を証明しません。provider が量子化した異なる値は不一致です。読戻しが不明なら比較は null、識別失敗では比較を撤回し分発進捗を保持します。アクションのレシートには要求値・サンプル・上下限を含めません。実数値は明示的な `target.read(includeRangeValue=true)` で取得します。
 
 同じ値の再設定にも副作用があり得ます。冪等な復旧には下記 workflow.run を使用します。リプレイは setter を再実行しません。
+
+### コントロールを展開・折りたたみする
+
+ウィンドウに限定した解決済み UIA ターゲットが ExpandCollapsePattern を公開する場合、`action.interact` に `{"action":"expand","targetId":"<targetId>","executionMode":"semantic"}` を指定します。折りたたみには `collapse` を使用します。auto/semantic のみ対応し、クリック・メッセージ・システム入力へフォールバックしません。既存の `click` は変更しません。`target.read` の `expansionState` は `collapsed`、`expanded`、`partiallyExpanded`、`leafNode`、取得不能時は null を返します。
+
+初期状態が一致する場合は操作せず、`noOp=true`、`expansionAlreadySatisfied=true`、送信試行ゼロを返します。それ以外は Expand または Collapse を最大 1 回試行します。葉ノードや不明・取得不能な状態では送信前に停止します。前後の読み取りは原子的ではなく、no-op は初期一致を記録するだけで、その後の状態を保証しません。
+
+`expansionSetAcknowledged` は API 応答を記録します。`expansionVerified` は応答、同一性、一致する後状態を必要とし、no-op では false のままです。全体の `verified` も false です。同一性が失われた場合は状態サンプルと比較を破棄し、応答と送信進捗を保持します。`timeoutMs` は検索を制限しますが、同期 COM 呼び出しの上限ではありません。不明な送信を再試行する前に状態を確認してください。アプリケーションの完了や外部 provider の副作用がないことは保証しません。
 
 ### 同じワークフローで解決・操作・読み取りを行う
 

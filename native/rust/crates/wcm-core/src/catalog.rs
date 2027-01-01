@@ -98,7 +98,11 @@ fn interaction_schema(properties: Value) -> JsonObject {
         "required":["targetId","rangeValue"],
         "properties":{"executionMode":{"enum":["auto","semantic"]}}
     }));
-    schema.insert("else".into(), json!({"not":{"required":["rangeValue"]}}));
+    schema.insert("else".into(), json!({
+        "not":{"required":["rangeValue"]},
+        "if":{"required":["action"],"properties":{"action":{"enum":["expand","collapse"]}}},
+        "then":{"required":["targetId"],"properties":{"executionMode":{"enum":["auto","semantic"]}}}
+    }));
     schema
 }
 
@@ -816,7 +820,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "target.read",
             title: "Read UIA Control State",
-            description: "Read current state of one cached, window-scoped UIA target without clicking, focusing, writing, waking or capturing. Re-finds the control and checks its identity. Unknown or unsupported properties return null. includeValue is false by default; explicit true reads ValuePattern only after a confirmed non-password check. includeText is independently opt-in and reads a bounded TextPattern DocumentRange sample. includeRangeValue is independently opt-in for RangeValuePattern numeric state. Sampled content is returned only in data.values/data.texts/data.rangeValues with evidenceLevel standard/debug, never evidence, summaries or workflow receipts. No OCR or clipboard fallback. timeoutMs bounds target search, not a hard COM-call deadline.",
+            description: "Read current state of one cached, window-scoped UIA target without clicking, focusing, writing, waking or capturing. Re-finds the control and checks its identity. Unknown or unsupported properties return null. includeValue is false by default; explicit true reads ValuePattern only after a confirmed non-password check. includeText is independently opt-in and reads a bounded TextPattern DocumentRange sample. includeRangeValue is independently opt-in for RangeValuePattern numeric state. expansionState reads ExpandCollapsePattern as collapsed, expanded, partiallyExpanded, leafNode or null; no mutation. Sampled content is returned only in data.values/data.texts/data.rangeValues with evidenceLevel standard/debug, never evidence, summaries or workflow receipts. No OCR or clipboard fallback. timeoutMs bounds target search, not a hard COM-call deadline.",
             capability: "target.read",
             provider: "resolver",
             risk: ToolRisk::Read,
@@ -908,7 +912,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "action": {
                         "type": "string",
-                        "description": "scrollIntoView only supports an already resolved UIA item in auto/semantic mode. Calls ScrollItemPattern.ScrollIntoView without explicit selection, click or focus. Reports scrollIntoViewAcknowledged, offscreenBefore/After and targetInViewObserved. A non-offscreen sample does not prove full visibility or lack of occlusion; verified remains false. No messages, system input or virtualized-item realization fallback.",
+                        "description": "expand/collapse require a resolved window-scoped UIA target in auto/semantic mode. An already matching expansion state skips mutation; otherwise one ExpandCollapsePattern call is attempted. No fallback. target.read reports expansionState; acknowledgement and matching readback do not prove application-level completion. scrollIntoView only supports an already resolved UIA item in auto/semantic mode. Calls ScrollItemPattern.ScrollIntoView without explicit selection, click or focus. Reports scrollIntoViewAcknowledged, offscreenBefore/After and targetInViewObserved. A non-offscreen sample does not prove full visibility or lack of occlusion; verified remains false. No messages, system input or virtualized-item realization fallback.",
                         "enum": [
                             "click",
                             "doubleClick",
@@ -919,6 +923,8 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                             "scroll",
                             "scrollIntoView",
                             "setRangeValue",
+                            "expand",
+                            "collapse",
                             "typeText",
                             "pressKey",
                             "hotkey"
