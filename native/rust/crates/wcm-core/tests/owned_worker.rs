@@ -124,7 +124,8 @@ mod windows_test {
     const CHECKBOX_ID: i32 = 82;
     const DOCUMENT_ID: i32 = 83;
     const EMPTY_DOCUMENT_ID: i32 = 84;
-    const DOCUMENT_TEXT: &str = "A😀中文\r\nsecond line";
+    const DOCUMENT_TEXT: &str = "A😀中文\r\nsecond 😀line";
+    const SELECTED_DOCUMENT_TEXT: &str = "second 😀";
     const EDIT_INITIAL: &str = "Initial owned text";
     const EDIT_VALUE: &str = "Owned value 中文";
     const READ_ONLY_VALUE: &str = "Read-only owned text";
@@ -1985,7 +1986,7 @@ if ($desk -eq [IntPtr]::Zero -or -not [DocumentDesktop]::GetUserObjectInformatio
 }
 Add-Type -AssemblyName PresentationFramework
 $window = [System.Windows.Window]::new()
-$window.Title = 'Wcm owned worker fixture ready'
+$window.Title = 'Wcm document fixture preparing'
 $window.Width = 360; $window.Height = 300
 $window.ShowActivated = $false
 $panel = [System.Windows.Controls.StackPanel]::new()
@@ -1993,9 +1994,16 @@ foreach ($id in @('83','84')) {
     $box = [System.Windows.Controls.TextBox]::new()
     $box.AcceptsReturn = $true; $box.IsReadOnly = $true
     [System.Windows.Automation.AutomationProperties]::SetAutomationId($box, $id)
-    if ($id -eq '83') { $box.Text = "A😀中文`r`nsecond line" }
+    if ($id -eq '83') {
+        $box.Text = "A😀中文`r`nsecond 😀line"
+        $script:documentBox = $box
+    } else { $script:emptyDocumentBox = $box }
     [void]$panel.Children.Add($box)
 }
+$script:readProbe = [System.Windows.Controls.TextBox]::new()
+$script:readProbe.IsReadOnly = $true
+[System.Windows.Automation.AutomationProperties]::SetAutomationId($script:readProbe, '89')
+[void]$panel.Children.Add($script:readProbe)
 $slider = [System.Windows.Controls.Slider]::new()
 $slider.Minimum = -40; $slider.Maximum = 100; $slider.Value = -23.75
 $slider.SmallChange = 0.5; $slider.LargeChange = 5
@@ -2016,6 +2024,33 @@ $leaf.Header = 'Leaf child'
 [void]$tree.Items.Add($parent)
 [void]$panel.Children.Add($tree)
 $window.Content = $panel
+$window.Add_ContentRendered({
+    $script:selectionStart = $script:documentBox.Text.IndexOf('second')
+    $script:selectionLength = 'second 😀'.Length
+    $script:documentBox.Select($script:selectionStart, $script:selectionLength)
+    $script:emptyDocumentBox.Select(0, 0)
+    $script:initialDocumentFocus = [System.Windows.Input.Keyboard]::FocusedElement
+    $script:selectionChangedDuringRead = $false
+    $script:focusChangedDuringRead = $false
+    function script:Update-DocumentReadProbe {
+        if ($script:documentBox.SelectionStart -ne $script:selectionStart -or
+            $script:documentBox.SelectionLength -ne $script:selectionLength -or
+            $script:emptyDocumentBox.SelectionStart -ne 0 -or
+            $script:emptyDocumentBox.SelectionLength -ne 0) {
+            $script:selectionChangedDuringRead = $true
+        }
+        if (-not [object]::ReferenceEquals([System.Windows.Input.Keyboard]::FocusedElement, $script:initialDocumentFocus)) {
+            $script:focusChangedDuringRead = $true
+        }
+        $script:readProbe.Text = 'selectionChanged={0};focusChanged={1}' -f $script:selectionChangedDuringRead, $script:focusChangedDuringRead
+    }
+    $script:documentBox.Add_SelectionChanged({ Update-DocumentReadProbe })
+    $script:emptyDocumentBox.Add_SelectionChanged({ Update-DocumentReadProbe })
+    $window.Add_GotKeyboardFocus({ Update-DocumentReadProbe })
+    $window.Add_LostKeyboardFocus({ Update-DocumentReadProbe })
+    Update-DocumentReadProbe
+    $window.Title = 'Wcm owned worker fixture ready'
+})
 [void]$window.ShowDialog()
 "#;
         let encoded = STANDARD.encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
@@ -2047,6 +2082,80 @@ $window.Content = $panel
             };
             let document = resolve(DOCUMENT_ID);
             let empty = resolve(EMPTY_DOCUMENT_ID);
+            let read_probe = resolve(89);
+            let assert_read_probe_unchanged = || {
+                let probe = runtime.run_tool("target.read", &json!({"targetId":read_probe,
+                    "includeValue":true,"maxChars":100,"evidenceLevel":"standard"}));
+                assert_eq!(probe["ok"], true, "{probe:?}");
+                assert_eq!(probe["data"]["values"][0]["text"],
+                    "selectionChanged=False;focusChanged=False", "{probe:?}");
+            };
+            assert_read_probe_unchanged();
+            let mut selection_cases = 0;
+            for (max, expected, truncated) in [
+                (3, "sec", true),
+                (7, "second ", true),
+                (8, SELECTED_DOCUMENT_TEXT, false),
+                (9, SELECTED_DOCUMENT_TEXT, false),
+            ] {
+                let result = runtime.run_tool("target.read", &json!({"targetId":document,
+                    "includeText":true,"textScope":"selection","maxChars":max,"evidenceLevel":"standard"}));
+                assert_eq!(result["ok"], true, "{result:?}");
+                let data = &result["data"];
+                assert_eq!(data["textScope"], "selection");
+                assert_eq!(data["textObservation"], "observed");
+                assert_eq!(data["texts"], json!([{"rangeIndex":0,"text":expected}]));
+                assert_eq!(data["textReturnedChars"], expected.chars().count());
+                assert_eq!(data["textTruncated"], truncated);
+                assert_eq!(data["selectionRangeCount"], 1);
+                assert_eq!(data["selectionRangesInspected"], 1);
+                assert_eq!(data["selectionCollapsedRanges"], 0);
+                assert_eq!(data["textReadAttempted"], true);
+                assert_eq!(data["valueReadAttempted"], false);
+                assert_eq!(data["uiaReadIdentityMatched"], true);
+                assert_eq!(result["evidence"]["dispatched"], false);
+                assert!(result["evidence"].get("texts").is_none());
+                assert!(!serde_json::to_string(&result["evidence"]).unwrap().contains(expected));
+                let summary = wcm_core::result::apply_evidence_level(result, None, None);
+                assert_eq!(summary["summary"]["textsCount"], 1);
+                for section in ["summary", "evidence"] {
+                    assert!(summary[section].get("texts").is_none());
+                    assert!(summary[section].get("textsPreview").is_none());
+                }
+                assert!(!serde_json::to_string(&summary).unwrap().contains(expected));
+                selection_cases += 1;
+            }
+            let caret = runtime.run_tool("target.read", &json!({"targetId":empty,
+                "includeText":true,"textScope":"selection","evidenceLevel":"standard"}));
+            assert_eq!(caret["ok"], true, "{caret:?}");
+            assert_eq!(caret["data"]["textObservation"], "observed");
+            assert_eq!(caret["data"]["texts"], json!([]));
+            assert_eq!(caret["data"]["selectionRangeCount"], 1);
+            assert_eq!(caret["data"]["selectionRangesInspected"], 1);
+            assert_eq!(caret["data"]["selectionCollapsedRanges"], 1);
+            assert_eq!(caret["data"]["textReturnedChars"], 0);
+            assert_eq!(caret["data"]["textTruncated"], false);
+            selection_cases += 1;
+            let default_document = runtime.run_tool("target.read", &json!({"targetId":document,
+                "includeText":true,"maxChars":3,"evidenceLevel":"standard"}));
+            assert_eq!(default_document["ok"], true, "{default_document:?}");
+            assert_eq!(default_document["data"]["texts"], json!([{"text":"A😀中"}]));
+            assert_eq!(default_document["data"]["textTruncated"], true);
+            let selection_workflow = json!({"idempotencyKey":"owned-text-selection-read","steps":[
+                {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":hash,"query":{"automationId":"83"}}},
+                {"tool":"target.read","targetFromStep":0,"arguments":{"includeText":true,"textScope":"selection","maxChars":8}}
+            ]});
+            let selected_workflow = runtime.run_tool("workflow.run", &selection_workflow);
+            assert_eq!(selected_workflow["ok"], true, "{selected_workflow:?}");
+            assert_eq!(selected_workflow["evidence"]["stepsRun"], 2);
+            assert!(!serde_json::to_string(&selected_workflow).unwrap().contains(SELECTED_DOCUMENT_TEXT));
+            assert!(!serde_json::to_string(&selected_workflow["evidence"]["stepReceipts"]).unwrap().contains("\"texts\""));
+            let selection_replay = runtime.run_tool("workflow.run", &selection_workflow);
+            assert_eq!(selection_replay["ok"], true, "{selection_replay:?}");
+            assert_eq!(selection_replay["data"]["replayed"], true);
+            assert_eq!(selection_replay["evidence"]["stepsRun"], 0);
+            assert!(!serde_json::to_string(&selection_replay).unwrap().contains(SELECTED_DOCUMENT_TEXT));
+            assert_read_probe_unchanged();
             let slider = resolve(85);
             let progress = resolve(86);
             let parent = resolve(87);
@@ -2199,7 +2308,7 @@ $window.Content = $panel
                 }
                 let serialized = serde_json::to_string(&summary).unwrap();
                 assert!(!serialized.contains("A😀中"));
-                assert!(!serialized.contains("second line"));
+                assert!(!serialized.contains(SELECTED_DOCUMENT_TEXT));
                 cases += 1;
             }
             let range_read = |target: &str| {
@@ -2259,19 +2368,20 @@ $window.Content = $panel
             assert_eq!(replay["data"]["replayed"], true);
             assert_eq!(replay["evidence"]["stepsRun"], 0);
             assert_eq!(range_read(&slider), 20.25);
-            cases
+            (cases, selection_cases)
         });
         let outcome = reader.join();
         desktop.close();
         let closed = session.close();
         let after = SessionEndpoint::capture();
-        let cases = outcome.unwrap();
+        let (cases, selection_cases) = outcome.unwrap();
         assert_eq!(closed["data"]["processCleanupVerified"], true);
         assert_eq!(before.foreground.zip(after.foreground).map(|(a,b)| a == b), Some(true));
         assert_eq!(before.cursor.zip(after.cursor).map(|(a,b)| a == b), Some(true),
             "Document/range/expansion assertions completed; cursor {:?} -> {:?}, input tick {:?} -> {:?}; cause not established",
             before.cursor, after.cursor, before.input_tick, after.input_tick);
-        println!("document-readback={}", json!({"documentCasesPassed":cases,"rangeValueCasesPassed":3,
+        println!("document-readback={}", json!({"documentCasesPassed":cases,"textSelectionCasesPassed":selection_cases,
+            "textSelectionWorkflowReplaySkippedRead":true,"textSelectionPreserved":true,"textSelectionFocusPreserved":true,"rangeValueCasesPassed":3,
             "rangeValueWriteCasesPassed":9,"rangeValueWorkflowReplaySkippedDispatch":true,
             "expansionCasesPassed":7,
             "expansionWaitCasesPassed":7,"expansionWaitWorkflowReplaySkippedRead":true,

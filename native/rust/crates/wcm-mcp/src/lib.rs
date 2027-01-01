@@ -787,16 +787,29 @@ mod tests {
             .find(|tool| tool["name"] == "target.read").unwrap();
         assert_eq!(read_tool["inputSchema"]["properties"]["includeText"]["type"], "boolean");
         assert_eq!(read_tool["inputSchema"]["properties"]["includeText"]["default"], false);
+        assert_eq!(read_tool["inputSchema"]["properties"]["textScope"]["type"], "string");
+        assert_eq!(read_tool["inputSchema"]["properties"]["textScope"]["enum"], json!(["document","selection"]));
+        assert_eq!(read_tool["inputSchema"]["properties"]["textScope"]["default"], "document");
+        assert_eq!(read_tool["inputSchema"]["if"]["required"], json!(["textScope"]));
+        assert_eq!(read_tool["inputSchema"]["if"]["properties"]["textScope"]["const"], "selection");
+        assert_eq!(read_tool["inputSchema"]["then"]["required"], json!(["includeText"]));
+        assert_eq!(read_tool["inputSchema"]["then"]["properties"]["includeText"]["const"], true);
         assert_eq!(read_tool["inputSchema"]["properties"]["includeRangeValue"]["type"], "boolean");
         assert_eq!(read_tool["inputSchema"]["properties"]["includeRangeValue"]["default"], false);
         for (args, code) in [(json!({}), "validation_failed"),
             (json!({"targetId":" "}), "validation_failed"),
             (json!({"targetId":"missing","includeValue":null}), "validation_failed"),
             (json!({"targetId":"missing","includeText":null}), "validation_failed"),
+            (json!({"targetId":"missing","textScope":"selection"}), "validation_failed"),
+            (json!({"targetId":"missing","textScope":"selection","includeText":false}), "validation_failed"),
+            (json!({"targetId":"missing","textScope":"selection","includeText":null}), "validation_failed"),
+            (json!({"targetId":"missing","textScope":"invalid","includeText":true}), "validation_failed"),
             (json!({"targetId":"missing","includeRangeValue":1}), "validation_failed"),
             (json!({"targetId":"missing","maxChars":0}), "validation_failed"),
             (json!({"targetId":"missing","timeoutMs":5001}), "validation_failed"),
             (json!({"targetId":"missing","includeText":true}), "target_not_found"),
+            (json!({"targetId":"missing","textScope":"document","includeText":false}), "target_not_found"),
+            (json!({"targetId":"missing","textScope":"selection","includeText":true}), "target_not_found"),
             (json!({"targetId":"missing","includeRangeValue":true}), "target_not_found"),
             (json!({"targetId":"missing"}), "target_not_found")] {
             let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
@@ -806,6 +819,9 @@ mod tests {
             let response: Value = serde_json::from_slice(&output).unwrap();
             let result = &response["result"]["structuredContent"];
             assert_eq!(result["error"]["code"], code, "{result}");
+            if args["textScope"] == "selection" && args["includeText"] != true {
+                assert_eq!(result["evidence"]["inputPath"], "$.includeText");
+            }
             for key in ["liveReadAttempted","valueReadAttempted","textReadAttempted","rangeValueReadAttempted","captureAttempted","dispatched","verified"] {
                 assert_eq!(result["evidence"][key], false, "{result}");
             }
@@ -821,6 +837,26 @@ mod tests {
             assert_eq!(result["ok"], valid, "{result}");
             assert_eq!(result["evidence"]["stepsRun"], 0);
             assert_eq!(result["evidence"]["dispatched"], false);
+        }
+        for (arguments, valid) in [
+            (json!({"textScope":"selection","includeText":true}), true),
+            (json!({"textScope":"selection"}), false),
+            (json!({"textScope":"selection","includeText":false}), false),
+            (json!({"textScope":"selection","includeText":null}), false),
+        ] {
+            let response = server.handle(json!(3), "tools/call", &json!({"name":"workflow.run",
+                "arguments":{"dryRun":true,"steps":[
+                    {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture"}},
+                    {"tool":"target.read","targetFromStep":0,"arguments":arguments}
+                ]}}));
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["ok"], valid, "{result}");
+            assert_eq!(result["evidence"]["stepsRun"], 0);
+            assert_eq!(result["evidence"]["dispatched"], false);
+            if !valid {
+                assert_eq!(result["error"]["code"], "validation_failed");
+                assert_eq!(result["evidence"]["inputPath"], "$.steps[1].arguments.includeText");
+            }
         }
         assert!(!audit_dir.path.join("audit.jsonl").exists());
     }

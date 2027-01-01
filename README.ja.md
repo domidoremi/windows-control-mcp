@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.69.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.70.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -206,6 +206,14 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 文書本文を読む場合は `{"targetId":"<targetId>","includeText":true,"maxChars":4096,"evidenceLevel":"standard"}` を明示します。`includeText` は既定で `false`、`includeValue` とは独立です。保護されていないと確認した後、TextPattern の `DocumentRange` のみを読み、`data.texts[0].text` に返します。`textObservation` は `not_requested`、`observed`、`unsupported_pattern`、`protected_control`、`protection_unknown`、`read_failed` を返します。`textReadAttempted` は DocumentRange 読み取りの開始を示します。未対応の場合、別の本文ソースにはフォールバックしません。
 
 `textReturnedChars` は返された Unicode スカラー数、`textTruncated` は `maxChars` を超えるサンプルの検出を示します。取得できない場合は両方とも `null` です。有限 UTF-16 予算と追加スカラーのプローブを使用し、全文長は報告しません。空文書の取得成功は `""` を返します。本文は要約、evidence、ワークフロー・リプレイのレシートには入りません。DocumentRange はヘッダー、脚注、注釈などを含まない場合があります。
+
+### 文書の選択テキストを読み取る
+
+ウィンドウ範囲で解決した UIA 文書に `target.read` を呼び出します：`{"targetId":"<targetId>","includeText":true,"textScope":"selection","maxChars":4096,"evidenceLevel":"standard"}`。`textScope` の省略または `document` は上記の DocumentRange 動作を維持します。`selection` は `includeText=true` が必須で、DOM ターゲットには対応しません。
+
+`data.texts` は provider 順の `{rangeIndex,text}` 配列です。最大 16 範囲で Unicode スカラー数の `maxChars` 予算を共有し、区切り文字は追加しません。`selectionRangeCount` は provider の範囲数、`selectionRangesInspected` は確認済み範囲数、`selectionCollapsedRanges` は本文を読まないキャレット範囲数です。完全な空選択またはキャレットのみなら `texts=[]` を返します。`unsupported_selection` は選択がないことの確認ではありません。
+
+`textTruncationReason` は null、`character_limit`、`range_limit`、`character_and_range_limit` のいずれかです。`textTruncated=true` は文字または範囲の取得が不完全であることを示し、省略長は報告しません。試行した範囲の読み取りに失敗すると全選択本文を破棄し `textObservation=read_failed` を返します。識別情報の不一致は全サンプルを破棄します。読み取りでは選択変更、フォーカス、スクロール、クリップボードの API を呼び出さず、OCR にもフォールバックしません。選択は呼び出し間で変化でき、原子的なスナップショットではありません。本文は要約、evidence、ワークフロー・リプレイのレシートには入りません。
 
 ### DOM 候補の検出
 

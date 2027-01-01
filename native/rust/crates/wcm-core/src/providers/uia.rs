@@ -78,6 +78,7 @@ mod imp {
         IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationRangeValuePattern,
         IUIAutomationScrollPattern, IUIAutomationScrollItemPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
         IUIAutomationTreeWalker, IUIAutomationValuePattern, IUIAutomationTextPattern, UIA_TextPatternId, ScrollAmount_NoAmount,
+        TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End,
         ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, ToggleState,
         ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, UIA_ButtonControlTypeId,
         UIA_CONTROLTYPE_ID, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
@@ -2686,6 +2687,103 @@ mod imp {
         }
     }
 
+    const MAX_SELECTION_TEXT_RANGES: usize = 16;
+
+    fn selection_text_support(support: i32) -> Result<&'static str, &'static str> {
+        match support {
+            0 => Ok("none"),
+            1 => Ok("single"),
+            2 => Ok("multiple"),
+            _ => Err("read_failed"),
+        }
+    }
+
+    fn attach_read_selection_text(
+        out: &mut JsonObject, include_text: bool,
+        sample: impl FnOnce(&mut Option<&'static str>) -> Result<JsonObject, &'static str>,
+    ) {
+        let mut support = None;
+        let result = if include_text { sample(&mut support) } else { Err("not_requested") };
+        out.insert("textScope".into(), json!("selection"));
+        out.insert("textSelectionSupport".into(), json!(support));
+        for key in ["selectionRangeCount", "selectionRangesInspected", "selectionCollapsedRanges",
+            "textReturnedChars", "textTruncated", "textTruncationReason"] {
+            out.insert(key.into(), Value::Null);
+        }
+        // Publish no range contents until every attempted range has succeeded.
+        out.remove("texts");
+        match result {
+            Ok(sample) => {
+                out.extend(sample);
+                out.insert("textObservation".into(), json!("observed"));
+            }
+            Err(reason) => { out.insert("textObservation".into(), json!(reason)); }
+        }
+    }
+
+    fn sample_selection(
+        protection: Option<VARIANT>, read: impl FnOnce() -> Result<JsonObject, &'static str>,
+    ) -> Result<JsonObject, &'static str> {
+        require_unprotected(protection)?;
+        read()
+    }
+
+    fn sample_selection_ranges<T>(
+        range_count: i32, max_chars: usize,
+        mut get_range: impl FnMut(i32) -> Result<T, &'static str>,
+        mut endpoints: impl FnMut(&T) -> Result<i32, &'static str>,
+        mut read: impl FnMut(&T, i32) -> ValueSample,
+    ) -> Result<JsonObject, &'static str> {
+        let count = usize::try_from(range_count).map_err(|_| "read_failed")?;
+        let mut texts = Vec::new();
+        let mut returned = 0;
+        let mut inspected = 0;
+        let mut collapsed = 0;
+        let mut character_limit = false;
+        for index in 0..count.min(MAX_SELECTION_TEXT_RANGES) {
+            let range = get_range(index as i32)?;
+            let comparison = endpoints(&range)?;
+            if comparison > 0 { return Err("read_failed"); }
+            inspected += 1;
+            if comparison == 0 {
+                collapsed += 1;
+                continue;
+            }
+            let remaining = max_chars - returned;
+            // At zero remaining, probe at most one scalar rather than treating a
+            // following empty/caret range as proof of omitted text.
+            let value = read(&range, document_text_limit(remaining)?)?;
+            let mut scalars = char::decode_utf16(value.iter().copied());
+            let text: String = scalars.by_ref().take(remaining)
+                .map(|scalar| scalar.unwrap_or(char::REPLACEMENT_CHARACTER)).collect();
+            let truncated = scalars.next().is_some();
+            returned += text.chars().count();
+            if remaining > 0 || !truncated {
+                texts.push(json!({"rangeIndex":index,"text":text}));
+            }
+            if truncated {
+                character_limit = true;
+                break;
+            }
+        }
+        let range_limit = count > MAX_SELECTION_TEXT_RANGES;
+        let reason = match (character_limit, range_limit) {
+            (true, true) => Some("character_and_range_limit"),
+            (true, false) => Some("character_limit"),
+            (false, true) => Some("range_limit"),
+            (false, false) => None,
+        };
+        Ok(JsonObject::from_iter([
+            ("texts".into(), json!(texts)),
+            ("selectionRangeCount".into(), json!(count)),
+            ("selectionRangesInspected".into(), json!(inspected)),
+            ("selectionCollapsedRanges".into(), json!(collapsed)),
+            ("textReturnedChars".into(), json!(returned)),
+            ("textTruncated".into(), json!(reason.is_some())),
+            ("textTruncationReason".into(), json!(reason)),
+        ]))
+    }
+
     fn attach_read_range_value(
         out: &mut JsonObject, include: bool,
         sample: impl FnOnce() -> Result<JsonObject, &'static str>,
@@ -2798,6 +2896,13 @@ mod imp {
     pub fn uia_read(
         target: &JsonObject, include_value: bool, include_text: bool, include_range_value: bool, max_chars: usize, timeout_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
+        uia_read_with_text_scope(target, include_value, include_text, false, include_range_value, max_chars, timeout_ms)
+    }
+
+    pub fn uia_read_with_text_scope(
+        target: &JsonObject, include_value: bool, include_text: bool, selection_text: bool,
+        include_range_value: bool, max_chars: usize, timeout_ms: u64,
+    ) -> Result<JsonObject, ProviderError> {
         let required = |key: &str| target.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty());
         let hash = required("windowHandleHash").ok_or_else(|| uia_error(
             "unsupported_target", "Reading a UIA target requires windowHandleHash.", "read",
@@ -2858,19 +2963,45 @@ mod imp {
             });
             out.insert("valueReadAttempted".into(), json!(value_read_attempted));
             let mut text_read_attempted = false;
-            attach_read_text(&mut out, include_text, max_chars, || {
-                sample_document(
-                    unsafe { el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok(),
-                    max_chars, |limit| {
-                        let pattern = unsafe {
-                            el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-                        }.map_err(|_| "unsupported_pattern")?;
-                        text_read_attempted = true;
-                        let range = unsafe { pattern.DocumentRange() }.map_err(|_| "read_failed")?;
-                        unsafe { range.GetText(limit) }.map_err(|_| "read_failed")
-                    },
-                )
-            });
+            if selection_text {
+                attach_read_selection_text(&mut out, include_text, |support| {
+                    sample_selection(
+                        unsafe { el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok(), || {
+                            let pattern = unsafe {
+                                el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                            }.map_err(|_| "unsupported_pattern")?;
+                            let observed_support = selection_text_support(unsafe {
+                                pattern.SupportedTextSelection()
+                            }.map_err(|_| "read_failed")?.0)?;
+                            *support = Some(observed_support);
+                            if observed_support == "none" { return Err("unsupported_selection"); }
+                            text_read_attempted = true;
+                            let ranges = unsafe { pattern.GetSelection() }.map_err(|_| "read_failed")?;
+                            let count = unsafe { ranges.Length() }.map_err(|_| "read_failed")?;
+                            sample_selection_ranges(count, max_chars,
+                                |index| unsafe { ranges.GetElement(index) }.map_err(|_| "read_failed"),
+                                |range| unsafe {
+                                    range.CompareEndpoints(TextPatternRangeEndpoint_Start, range, TextPatternRangeEndpoint_End)
+                                }.map_err(|_| "read_failed"),
+                                |range, limit| unsafe { range.GetText(limit) }.map_err(|_| "read_failed"))
+                        },
+                    )
+                });
+            } else {
+                attach_read_text(&mut out, include_text, max_chars, || {
+                    sample_document(
+                        unsafe { el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok(),
+                        max_chars, |limit| {
+                            let pattern = unsafe {
+                                el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                            }.map_err(|_| "unsupported_pattern")?;
+                            text_read_attempted = true;
+                            let range = unsafe { pattern.DocumentRange() }.map_err(|_| "read_failed")?;
+                            unsafe { range.GetText(limit) }.map_err(|_| "read_failed")
+                        },
+                    )
+                });
+            }
             out.insert("textReadAttempted".into(), json!(text_read_attempted));
             let mut range_value_read_attempted = false;
             attach_read_range_value(&mut out, include_range_value, || {
@@ -3428,6 +3559,199 @@ mod imp {
                 assert!(!out.contains_key("texts"));
                 assert_eq!(out["textReturnedChars"], Value::Null);
             }
+        }
+
+        fn selection_ranges_fixture(ranges: &[(i32, &str)], max_chars: usize) -> JsonObject {
+            sample_selection_ranges(ranges.len() as i32, max_chars,
+                |index| Ok(index as usize), |index| Ok(ranges[*index].0),
+                |index, limit| {
+                    let units: Vec<u16> = ranges[*index].1.encode_utf16().take(limit as usize).collect();
+                    Ok(BSTR::from_wide(&units))
+                }).unwrap()
+        }
+
+        #[test]
+        fn uia_read_selection_is_opt_in_and_requires_explicit_unprotected_state() {
+            let mut out = JsonObject::new();
+            attach_read_selection_text(&mut out, false, |_| panic!("unrequested selection read"));
+            assert_eq!(out["textScope"], "selection");
+            assert_eq!(out["textObservation"], "not_requested");
+            assert_eq!(out["textSelectionSupport"], Value::Null);
+            assert!(!out.contains_key("texts"));
+            for (protection, reason) in [
+                (None, "protection_unknown"),
+                (Some(VARIANT::from(0i32)), "protection_unknown"),
+                (Some(VARIANT::from(true)), "protected_control"),
+            ] {
+                attach_read_selection_text(&mut out, true, |_| sample_selection(protection,
+                    || panic!("protected selection provider entered")));
+                assert_eq!(out["textObservation"], reason);
+                assert!(!out.contains_key("texts"));
+                assert_eq!(out["textReturnedChars"], Value::Null);
+                assert_eq!(out["selectionRangeCount"], Value::Null);
+            }
+            assert!(sample_selection(Some(VARIANT::from(false)), || Ok(JsonObject::new())).is_ok());
+        }
+
+        #[test]
+        fn uia_read_selection_support_is_strict_and_failures_keep_no_text() {
+            for (support, name) in [(0, "none"), (1, "single"), (2, "multiple")] {
+                assert_eq!(selection_text_support(support), Ok(name));
+            }
+            for invalid in [-1, 3, i32::MAX] {
+                assert_eq!(selection_text_support(invalid), Err("read_failed"));
+            }
+            let mut out = json!({"texts":[{"text":"synthetic-old-selection"}]}).as_object().unwrap().clone();
+            for reason in ["unsupported_pattern", "unsupported_selection", "read_failed"] {
+                attach_read_selection_text(&mut out, true, |support| {
+                    *support = Some("none");
+                    Err(reason)
+                });
+                assert_eq!(out["textSelectionSupport"], "none");
+                assert_eq!(out["textObservation"], reason);
+                assert_eq!(out["textTruncated"], Value::Null);
+                assert_eq!(out["textTruncationReason"], Value::Null);
+                assert!(!Value::Object(out.clone()).to_string().contains("synthetic-old-selection"));
+            }
+        }
+
+        #[test]
+        fn uia_read_selection_distinguishes_no_ranges_caret_and_empty_text_range() {
+            let empty = sample_selection_ranges::<()>(0, 4,
+                |_| panic!("empty array accessed"), |_| panic!("empty array compared"),
+                |_, _| panic!("empty array read")).unwrap();
+            assert_eq!(empty["texts"], json!([]));
+            assert_eq!(empty["selectionRangeCount"], 0);
+            assert_eq!(empty["selectionRangesInspected"], 0);
+            assert_eq!(empty["textReturnedChars"], 0);
+            assert_eq!(empty["textTruncated"], false);
+            let caret = sample_selection_ranges(1, 4, |_| Ok(()), |_| Ok(0),
+                |_, _| panic!("caret text read")).unwrap();
+            assert_eq!(caret["texts"], json!([]));
+            assert_eq!(caret["selectionRangeCount"], 1);
+            assert_eq!(caret["selectionCollapsedRanges"], 1);
+            let empty_text = selection_ranges_fixture(&[(-1, "")], 4);
+            assert_eq!(empty_text["texts"], json!([{"rangeIndex":0,"text":""}]));
+            assert_eq!(empty_text["selectionCollapsedRanges"], 0);
+            assert_eq!(empty_text["textReturnedChars"], 0);
+        }
+
+        #[test]
+        fn uia_read_selection_shares_unicode_scalar_budget_across_ranges() {
+            let out = selection_ranges_fixture(&[(-1, "A😀"), (0, "not-read"), (-1, "中文")], 3);
+            assert_eq!(out["texts"], json!([
+                {"rangeIndex":0,"text":"A😀"}, {"rangeIndex":2,"text":"中"}]));
+            assert_eq!(out["textReturnedChars"], 3);
+            assert_eq!(out["selectionRangesInspected"], 3);
+            assert_eq!(out["selectionCollapsedRanges"], 1);
+            assert_eq!(out["textTruncated"], true);
+            assert_eq!(out["textTruncationReason"], "character_limit");
+            let single = selection_ranges_fixture(&[(-1, "😀中文")], 1);
+            assert_eq!(single["texts"], json!([{"rangeIndex":0,"text":"😀"}]));
+            assert_eq!(single["textReturnedChars"], 1);
+        }
+
+        #[test]
+        fn uia_read_selection_exact_budget_probes_remaining_empty_and_caret_ranges() {
+            let limits = std::cell::RefCell::new(Vec::new());
+            let values = ["A😀", "", "unused"];
+            let out = sample_selection_ranges(3, 2, |index| Ok(index as usize),
+                |index| Ok(if *index == 2 { 0 } else { -1 }), |index, limit| {
+                    limits.borrow_mut().push((*index, limit));
+                    Ok(BSTR::from(values[*index]))
+                }).unwrap();
+            assert_eq!(*limits.borrow(), vec![(0, 6), (1, 2)]);
+            assert_eq!(out["textTruncated"], false);
+            assert_eq!(out["textReturnedChars"], 2);
+            assert_eq!(out["selectionRangesInspected"], 3);
+            assert_eq!(out["selectionCollapsedRanges"], 1);
+            let more = selection_ranges_fixture(&[(-1, "A😀"), (-1, "中")], 2);
+            assert_eq!(more["texts"], json!([{"rangeIndex":0,"text":"A😀"}]));
+            assert_eq!(more["textTruncated"], true);
+            assert_eq!(more["textTruncationReason"], "character_limit");
+        }
+
+        #[test]
+        fn uia_read_selection_inspects_at_most_sixteen_ranges_and_reports_coverage() {
+            for count in [16, 17] {
+                let out = sample_selection_ranges(count, 4, |index| {
+                    assert!(index < 16);
+                    Ok(())
+                }, |_| Ok(0), |_, _| panic!("caret text read")).unwrap();
+                assert_eq!(out["selectionRangesInspected"], 16);
+                assert_eq!(out["selectionCollapsedRanges"], 16);
+                assert_eq!(out["selectionRangeCount"], count);
+                assert_eq!(out["textTruncated"], count > 16);
+                assert_eq!(out["textTruncationReason"], if count > 16 { json!("range_limit") } else { Value::Null });
+                assert_eq!(out["texts"], json!([]));
+            }
+            let ranges = vec![(-1, "too-long"); 17];
+            let out = selection_ranges_fixture(&ranges, 1);
+            assert_eq!(out["textTruncationReason"], "character_and_range_limit");
+            assert_eq!(out["selectionRangesInspected"], 1);
+            assert_eq!(out["textReturnedChars"], 1);
+        }
+
+        #[test]
+        fn uia_read_selection_partial_failures_discard_all_prior_ranges() {
+            for phase in ["element", "endpoints", "text", "reversed"] {
+                let mut out = JsonObject::new();
+                attach_read_selection_text(&mut out, true, |support| {
+                    *support = Some("multiple");
+                    sample_selection_ranges(2, 40,
+                        |index| if index == 1 && phase == "element" { Err("read_failed") } else { Ok(index) },
+                        |index| {
+                            if *index == 1 && phase == "endpoints" { Err("read_failed") }
+                            else { Ok(if *index == 1 && phase == "reversed" { 1 } else { -1 }) }
+                        },
+                        |index, _| if *index == 1 && phase == "text" { Err("read_failed") }
+                            else { Ok(BSTR::from("synthetic-private-selection")) })
+                });
+                assert_eq!(out["textObservation"], "read_failed", "{phase}");
+                assert_eq!(out["textReturnedChars"], Value::Null);
+                assert_eq!(out["selectionRangesInspected"], Value::Null);
+                assert!(!out.contains_key("texts"));
+                assert!(!Value::Object(out).to_string().contains("synthetic-private-selection"));
+            }
+            assert!(sample_selection_ranges::<()>(-1, 4,
+                |_| panic!("negative length accessed"), |_| panic!("negative length compared"),
+                |_, _| panic!("negative length read")).is_err());
+        }
+
+        #[test]
+        fn uia_read_selection_identity_loss_discards_text_and_range_metadata() {
+            let mut matches = [true, false].into_iter();
+            let error = read_with_identity(|| matches.next().unwrap(), || {
+                let mut out = JsonObject::new();
+                attach_read_selection_text(&mut out, true, |support| {
+                    *support = Some("single");
+                    Ok(selection_ranges_fixture(&[(-1, "synthetic-private-selection")], 40))
+                });
+                out.insert("textReadAttempted".into(), json!(true));
+                out
+            }).unwrap_err();
+            assert_eq!(error.payload["textReadAttempted"], true);
+            assert_eq!(error.payload["uiaReadIdentityMatched"], false);
+            for field in ["texts", "selectionRangeCount", "selectionRangesInspected", "textSelectionSupport"] {
+                assert!(!error.payload.contains_key(field));
+            }
+            assert!(!Value::Object(error.payload).to_string().contains("synthetic-private-selection"));
+        }
+
+        #[test]
+        fn uia_read_selection_text_remains_an_object_array_outside_summaries() {
+            let mut out = JsonObject::new();
+            attach_read_selection_text(&mut out, true, |support| {
+                *support = Some("multiple");
+                Ok(selection_ranges_fixture(&[(-1, "synthetic-first-selection"), (-1, "synthetic-second-selection")], 80))
+            });
+            assert_eq!(out["textObservation"], "observed");
+            let summary = crate::result::summarize_data(Some(&Value::Object(out)));
+            assert_eq!(summary["textsCount"], 2);
+            assert!(!summary.contains_key("texts"));
+            let serialized = Value::Object(summary).to_string();
+            assert!(!serialized.contains("synthetic-first-selection"));
+            assert!(!serialized.contains("synthetic-second-selection"));
         }
 
         #[test]
@@ -5841,7 +6165,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{uia_find, uia_invoke, uia_read, uia_scroll, uia_scroll_into_view, uia_select, uia_set_expansion, uia_set_range_value, uia_set_value};
+pub use imp::{uia_find, uia_invoke, uia_read, uia_read_with_text_scope, uia_scroll, uia_scroll_into_view, uia_select, uia_set_expansion, uia_set_range_value, uia_set_value};
 
 #[cfg(windows)]
 pub(crate) use imp::{ComGuard, WaitReader, create_automation, uia_list};
@@ -5990,6 +6314,16 @@ pub fn uia_find(
 #[cfg(not(windows))]
 pub fn uia_read(
     _target: &crate::types::JsonObject, _include_value: bool, _include_text: bool, _include_range_value: bool, _max_chars: usize, _timeout_ms: u64,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    Err(crate::providers::ProviderError::unavailable(
+        "COM IUIAutomation provider is only available on Windows.",
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn uia_read_with_text_scope(
+    _target: &crate::types::JsonObject, _include_value: bool, _include_text: bool, _selection_text: bool,
+    _include_range_value: bool, _max_chars: usize, _timeout_ms: u64,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     Err(crate::providers::ProviderError::unavailable(
         "COM IUIAutomation provider is only available on Windows.",

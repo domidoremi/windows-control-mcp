@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.69.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.70.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -206,6 +206,14 @@ The read re-finds the control and checks its window and runtime identity before 
 To read a document, explicitly pass `{"targetId":"<targetId>","includeText":true,"maxChars":4096,"evidenceLevel":"standard"}`. `includeText` defaults to `false` and is independent of `includeValue`. It reads only TextPattern `DocumentRange`, after confirming the control is unprotected, and returns the sample in `data.texts[0].text`. `textObservation` reports `not_requested`, `observed`, `unsupported_pattern`, `protected_control`, `protection_unknown` or `read_failed`. `textReadAttempted` marks entry into DocumentRange reading. Unsupported patterns do not fall back to another text source.
 
 `textReturnedChars` counts returned Unicode scalars; `textTruncated` marks a sample longer than `maxChars`. Both are `null` when no sample was obtained. The provider receives a finite UTF-16 budget with an extra-scalar probe; no full document length is reported. An observed empty document returns `""`. Text remains absent from summaries, evidence and workflow/replay receipts. DocumentRange may omit auxiliary content such as headers, footnotes and annotations.
+
+### Read selected document text
+
+For a resolved, window-scoped UIA document, call `target.read` with `{"targetId":"<targetId>","includeText":true,"textScope":"selection","maxChars":4096,"evidenceLevel":"standard"}`. Omitting `textScope` or using `document` preserves the DocumentRange behavior above. `selection` requires `includeText=true` and is not supported for DOM targets.
+
+Read `data.texts`, an array of `{rangeIndex,text}` in provider order. At most 16 ranges share one `maxChars` Unicode-scalar budget; no separators are added. `selectionRangeCount` reports the provider array length, `selectionRangesInspected` the checked ranges and `selectionCollapsedRanges` the caret ranges skipped without reading text. A complete empty or caret-only selection returns `texts=[]`. `unsupported_selection` differs from a confirmed empty selection.
+
+`textTruncationReason` is null, `character_limit`, `range_limit` or `character_and_range_limit`; `textTruncated=true` means incomplete character or range coverage, not a known omitted length. Any attempted range read failure discards all selection text and returns `textObservation=read_failed`; identity loss discards all samples. No selection-changing, focus, scroll or clipboard API is called, and there is no OCR fallback. Selection can change between calls; the sample is not atomic. Text remains absent from summaries, evidence and workflow/replay receipts.
 
 ### Discover DOM candidates
 
