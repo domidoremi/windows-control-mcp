@@ -2146,13 +2146,16 @@ $window.Title = 'Wcm document fixture preparing'
 $window.Width = 360; $window.Height = 300
 $window.ShowActivated = $false
 $panel = [System.Windows.Controls.StackPanel]::new()
-foreach ($id in @('83','84')) {
+foreach ($id in @('83','84','90')) {
     $box = [System.Windows.Controls.TextBox]::new()
     $box.AcceptsReturn = $true; $box.IsReadOnly = $true
     [System.Windows.Automation.AutomationProperties]::SetAutomationId($box, $id)
     if ($id -eq '83') {
         $box.Text = "A😀中文`r`nsecond 😀line"
         $script:documentBox = $box
+    } elseif ($id -eq '90') {
+        $box.Text = ("段😀中文`r`n" * 12000) + '终'; $box.Height = 40
+        $script:longBox = $box
     } else { $script:emptyDocumentBox = $box }
     [void]$panel.Children.Add($box)
 }
@@ -2186,6 +2189,7 @@ $window.Add_ContentRendered({
     $script:selectionLength = $script:selectedDocumentText.Length
     $script:documentBox.Select($script:selectionStart, $script:selectionLength)
     $script:emptyDocumentBox.Select(0, 0)
+    $script:longBox.Select(0, 3)
     if ($script:selectionStart -lt 0 -or
         $script:documentBox.SelectionStart -ne $script:selectionStart -or
         $script:documentBox.SelectionLength -ne $script:selectionLength -or
@@ -2203,7 +2207,8 @@ $window.Add_ContentRendered({
         if ($script:documentBox.SelectionStart -ne $script:selectionStart -or
             $script:documentBox.SelectionLength -ne $script:selectionLength -or
             $script:emptyDocumentBox.SelectionStart -ne 0 -or
-            $script:emptyDocumentBox.SelectionLength -ne 0) {
+            $script:emptyDocumentBox.SelectionLength -ne 0 -or
+            $script:longBox.SelectionStart -ne 0 -or $script:longBox.SelectionLength -ne 3) {
             $script:selectionChangedDuringRead = $true
             if ($null -eq $script:firstSelectionChange) {
                 $script:firstSelectionChange = 'source={0},d={1}/{2},want={3}/{4},e={5}/{6}' -f $source,$script:documentBox.SelectionStart,$script:documentBox.SelectionLength,$script:selectionStart,$script:selectionLength,$script:emptyDocumentBox.SelectionStart,$script:emptyDocumentBox.SelectionLength
@@ -2219,6 +2224,7 @@ $window.Add_ContentRendered({
     }
     $script:documentBox.Add_SelectionChanged({ Update-DocumentReadProbe 'd' })
     $script:emptyDocumentBox.Add_SelectionChanged({ Update-DocumentReadProbe 'e' })
+    $script:longBox.Add_SelectionChanged({ Update-DocumentReadProbe 'l' })
     $window.Add_GotKeyboardFocus({ Update-DocumentReadProbe 'f+' })
     $window.Add_LostKeyboardFocus({ Update-DocumentReadProbe 'f-' })
     Update-DocumentReadProbe 'init'
@@ -2226,6 +2232,9 @@ $window.Add_ContentRendered({
 })
 [void]$window.ShowDialog()
 "#;
+        // Strip source indentation before base64 encoding to retain the existing
+        // conservative CreateProcess argument budget as this fixture grows.
+        let script = script.lines().map(str::trim_start).collect::<Vec<_>>().join("\n");
         let encoded = STANDARD.encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
         let powershell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
             .map(|directory| directory.join("pwsh.exe"))
@@ -2254,7 +2263,9 @@ $window.Add_ContentRendered({
             let runtime = Runtime::new(env);
             let resolve = |control_id: i32| {
                 let result = runtime.run_tool("target.resolve", &json!({
-                    "kind":"uia", "query":{"windowHandleHash":hash,
+                    // This fixture verifies readback, not search latency. WPF's
+                    // first UIA traversal can exceed the default on ARM runners.
+                    "kind":"uia", "timeoutMs":5000, "query":{"windowHandleHash":hash,
                         "automationId":control_id.to_string()}
                 }));
                 assert_eq!(result["ok"], true, "{result:?}");
@@ -2324,8 +2335,74 @@ $window.Add_ContentRendered({
             assert_eq!(default_document["data"]["texts"], json!([{"text":"A😀中"}]));
             assert_eq!(default_document["data"]["textTruncated"], true);
             assert_read_probe_unchanged("after_document_read");
+            let long_document = resolve(90);
+            let expected_document = "段😀中文\r\n".repeat(12000) + "终";
+            let mut collected = String::new();
+            let mut offset = 0;
+            let mut pages = 0;
+            loop {
+                let result = runtime.run_tool("target.read", &json!({"targetId":long_document,
+                    "includeText":true,"textOffset":offset,"maxChars":16384,"evidenceLevel":"standard"}));
+                assert_eq!(result["ok"], true, "{result:?}");
+                let data = &result["data"];
+                assert_eq!(data["textObservation"], "observed");
+                assert_eq!(data["textOffset"], offset);
+                assert_eq!(data["textOffsetUnit"], "unicode_scalar");
+                assert_eq!(data["textConsistency"], "live_sequential_not_snapshot");
+                assert_eq!(data["textContinuationLimitReached"], false);
+                let page = data["texts"][0]["text"].as_str().unwrap();
+                assert_eq!(page, expected_document.chars().skip(offset).take(16384).collect::<String>());
+                collected.push_str(page);
+                pages += 1;
+                assert!(pages <= 5);
+                assert!(result["evidence"].get("textNextOffset").is_none());
+                assert!(result["evidence"].get("texts").is_none());
+                assert_eq!(result["evidence"]["dispatched"], false);
+                let next = data["textNextOffset"].as_u64();
+                let summary = wcm_core::result::apply_evidence_level(result, None, None);
+                let rendered = serde_json::to_string(&summary).unwrap();
+                assert!(!rendered.contains("textNextOffset"));
+                assert!(!rendered.contains("段😀中文"));
+                assert_read_probe_unchanged("after_document_page");
+                if let Some(next) = next {
+                    assert_eq!(next as usize, offset + 16384);
+                    offset = next as usize;
+                } else { break; }
+            }
+            assert_eq!(collected, expected_document);
+            assert_eq!(pages, 5);
+            let capped = runtime.run_tool("target.read", &json!({"targetId":long_document,
+                "includeText":true,"textOffset":65536,"maxChars":1,"evidenceLevel":"standard"}));
+            assert_eq!(capped["ok"], true, "{capped:?}");
+            assert_eq!(capped["data"]["textTruncated"], true);
+            assert_eq!(capped["data"]["textContinuationLimitReached"], true);
+            assert!(capped["data"]["textNextOffset"].is_null());
+            for (target, offset) in [(&document, DOCUMENT_TEXT.chars().count() + 3), (&empty, 65536)] {
+                let eof = runtime.run_tool("target.read", &json!({"targetId":target,
+                    "includeText":true,"textOffset":offset,"evidenceLevel":"standard"}));
+                assert_eq!(eof["ok"], true, "{eof:?}");
+                assert_eq!(eof["data"]["texts"], json!([{"text":""}]));
+                assert_eq!(eof["data"]["textTruncated"], false);
+                assert_eq!(eof["data"]["textContinuationLimitReached"], false);
+                assert!(eof["data"]["textNextOffset"].is_null());
+            }
+            let page_workflow = json!({"idempotencyKey":"owned-document-page","steps":[
+                {"tool":"target.resolve","arguments":{"kind":"uia","timeoutMs":5000,"windowHandleHash":hash,"query":{"automationId":"90"}}},
+                {"tool":"target.read","targetFromStep":0,"arguments":{"includeText":true,"textOffset":16384,"maxChars":8}}
+            ]});
+            for replayed in [false,true] {
+                let result = runtime.run_tool("workflow.run", &page_workflow);
+                assert_eq!(result["ok"], true, "{result:?}");
+                assert_eq!(result["evidence"]["stepsRun"], if replayed {0} else {2});
+                if replayed { assert_eq!(result["data"]["replayed"], true); }
+                let rendered = serde_json::to_string(&result).unwrap();
+                assert!(!rendered.contains("textNextOffset"));
+                assert!(!rendered.contains("段😀中文"));
+                assert!(!rendered.contains("\"texts\""));
+            }
+            assert_read_probe_unchanged("after_document_page_workflow_and_replay");
             let selection_workflow = json!({"idempotencyKey":"owned-text-selection-read","steps":[
-                {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":hash,"query":{"automationId":"83"}}},
+                {"tool":"target.resolve","arguments":{"kind":"uia","timeoutMs":5000,"windowHandleHash":hash,"query":{"automationId":"83"}}},
                 {"tool":"target.read","targetFromStep":0,"arguments":{"includeText":true,"textScope":"selection","maxChars":8}}
             ]});
             let selected_workflow = runtime.run_tool("workflow.run", &selection_workflow);
@@ -2533,7 +2610,7 @@ $window.Add_ContentRendered({
                 assert_eq!(range_read(target), expected);
             }
             let workflow = json!({"idempotencyKey":"owned-range-workflow","steps":[
-                {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":hash,"query":{"automationId":"85"}}},
+                {"tool":"target.resolve","arguments":{"kind":"uia","timeoutMs":5000,"windowHandleHash":hash,"query":{"automationId":"85"}}},
                 {"tool":"action.interact","targetFromStep":0,"arguments":{"action":"setRangeValue","rangeValue":-12.5}},
                 {"tool":"target.read","targetFromStep":0,"arguments":{"includeRangeValue":true}}
             ]});

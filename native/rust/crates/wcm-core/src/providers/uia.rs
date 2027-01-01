@@ -3001,18 +3001,44 @@ mod imp {
             .and_then(|n| i32::try_from(n).ok()).ok_or("read_failed")
     }
 
+    const MAX_DOCUMENT_TEXT_OFFSET: usize = 65536;
+
+    fn document_page_limit(text_offset: usize, max_chars: usize) -> Result<i32, &'static str> {
+        if text_offset > MAX_DOCUMENT_TEXT_OFFSET { return Err("read_failed"); }
+        document_text_limit(text_offset.checked_add(max_chars).ok_or("read_failed")?)
+    }
+
+    #[cfg(test)]
     fn attach_read_text(
         out: &mut JsonObject, include_text: bool, max_chars: usize,
         sample: impl FnOnce() -> ValueSample,
     ) {
+        attach_read_document_page(out, include_text, 0, max_chars, sample);
+    }
+
+    fn attach_read_document_page(
+        out: &mut JsonObject, include_text: bool, text_offset: usize, max_chars: usize,
+        sample: impl FnOnce() -> ValueSample,
+    ) {
+        out.insert("textOffset".into(), json!(text_offset));
+        out.insert("textOffsetUnit".into(), json!("unicode_scalar"));
+        out.insert("textConsistency".into(), json!("live_sequential_not_snapshot"));
+        out.insert("textNextOffset".into(), Value::Null);
+        out.insert("textContinuationLimitReached".into(), Value::Null);
+        out.remove("texts");
         match if include_text { sample() } else { Err("not_requested") } {
             Ok(value) => {
-                let mut scalars = char::decode_utf16(value.iter().copied());
+                let mut scalars = char::decode_utf16(value.iter().copied()).skip(text_offset);
                 let text: String = scalars.by_ref().take(max_chars)
                     .map(|scalar| scalar.unwrap_or(char::REPLACEMENT_CHARACTER)).collect();
+                let returned = text.chars().count();
+                let more = scalars.next().is_some();
+                let next = text_offset.checked_add(returned).filter(|next| more && *next <= MAX_DOCUMENT_TEXT_OFFSET);
                 out.insert("textObservation".into(), json!("observed"));
-                out.insert("textReturnedChars".into(), json!(text.chars().count()));
-                out.insert("textTruncated".into(), json!(scalars.next().is_some()));
+                out.insert("textReturnedChars".into(), json!(returned));
+                out.insert("textTruncated".into(), json!(more));
+                out.insert("textNextOffset".into(), json!(next));
+                out.insert("textContinuationLimitReached".into(), json!(more && next.is_none()));
                 // This is a bounded sample, never a claim about full document length.
                 out.insert("texts".into(), json!([{"text":text}]));
             }
@@ -3201,12 +3227,24 @@ mod imp {
         if sample.values().all(Value::is_null) { Err("read_failed") } else { Ok(sample) }
     }
 
+    #[cfg(test)]
     fn sample_document(
         protection: Option<VARIANT>, max_chars: usize,
         read: impl FnOnce(i32) -> ValueSample,
     ) -> ValueSample {
         require_unprotected(protection)?;
         read(document_text_limit(max_chars)?)
+    }
+
+    fn sample_document_page(
+        protection: Option<VARIANT>, text_offset: usize, max_chars: usize,
+        read: impl FnOnce(i32) -> ValueSample, protection_after: impl FnOnce() -> Option<VARIANT>,
+    ) -> ValueSample {
+        require_unprotected(protection)?;
+        let value = read(document_page_limit(text_offset, max_chars)?)?;
+        // Protection and identity samples are sequential, not an atomic document snapshot.
+        require_unprotected(protection_after())?;
+        Ok(value)
     }
 
     fn read_with_identity(
@@ -3304,6 +3342,22 @@ mod imp {
         target: &JsonObject, include_value: bool, include_text: bool, selection_text: bool,
         include_range_value: bool, include_scroll: bool, max_chars: usize, timeout_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
+        uia_read_with_text_offset(target, include_value, include_text, selection_text, include_range_value,
+            include_scroll, max_chars, timeout_ms, 0)
+    }
+
+    pub fn uia_read_with_text_offset(
+        target: &JsonObject, include_value: bool, include_text: bool, selection_text: bool,
+        include_range_value: bool, include_scroll: bool, max_chars: usize, timeout_ms: u64, text_offset: usize,
+    ) -> Result<JsonObject, ProviderError> {
+        if text_offset > MAX_DOCUMENT_TEXT_OFFSET || (text_offset > 0 && (!include_text || selection_text)) {
+            let mut error = uia_error("validation_failed",
+                "textOffset must be 0..65536 and nonzero offsets require includeText=true with document text scope.", "read");
+            error.payload.insert("inputPath".into(), json!("$.textOffset"));
+            error.payload.insert("textReadAttempted".into(), json!(false));
+            error.payload.insert("observationCompleted".into(), json!(false));
+            return Err(error);
+        }
         let required = |key: &str| target.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty());
         let hash = required("windowHandleHash").ok_or_else(|| uia_error(
             "unsupported_target", "Reading a UIA target requires windowHandleHash.", "read",
@@ -3389,10 +3443,10 @@ mod imp {
                     )
                 });
             } else {
-                attach_read_text(&mut out, include_text, max_chars, || {
-                    sample_document(
+                attach_read_document_page(&mut out, include_text, text_offset, max_chars, || {
+                    sample_document_page(
                         unsafe { el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok(),
-                        max_chars, |limit| {
+                        text_offset, max_chars, |limit| {
                             let pattern = unsafe {
                                 el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
                             }.map_err(|_| "unsupported_pattern")?;
@@ -3400,6 +3454,7 @@ mod imp {
                             let range = unsafe { pattern.DocumentRange() }.map_err(|_| "read_failed")?;
                             unsafe { range.GetText(limit) }.map_err(|_| "read_failed")
                         },
+                        || unsafe { el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok(),
                     )
                 });
             }
@@ -3974,6 +4029,138 @@ mod imp {
                 assert_eq!(out["textObservation"], reason);
                 assert!(!out.contains_key("texts"));
                 assert_eq!(out["textReturnedChars"], Value::Null);
+            }
+        }
+
+        fn document_page_fixture(value: &[u16], text_offset: usize, max_chars: usize) -> JsonObject {
+            let mut out = JsonObject::new();
+            attach_read_document_page(&mut out, true, text_offset, max_chars, || sample_document_page(
+                Some(VARIANT::from(false)), text_offset, max_chars, |limit| {
+                    assert_eq!(limit as usize, 2 * (text_offset + max_chars + 1));
+                    Ok(BSTR::from_wide(&value[..value.len().min(limit as usize)]))
+                }, || Some(VARIANT::from(false)),
+            ));
+            out
+        }
+
+        #[test]
+        fn uia_document_pages_use_scalars_across_surrogates_combining_marks_and_eof() {
+            let source = "A😀中e\u{301}👩\u{200d}💻文";
+            let units: Vec<u16> = source.encode_utf16().collect();
+            for offset in 0..=source.chars().count() + 2 {
+                for max in [1, 2, 4, 16384] {
+                    let expected: String = source.chars().skip(offset).take(max).collect();
+                    let more = source.chars().skip(offset + max).next().is_some();
+                    let out = document_page_fixture(&units, offset, max);
+                    assert_eq!(out["textObservation"], "observed");
+                    assert_eq!(out["texts"], json!([{"text":expected}]));
+                    assert_eq!(out["textReturnedChars"], expected.chars().count());
+                    assert_eq!(out["textOffset"], offset);
+                    assert_eq!(out["textOffsetUnit"], "unicode_scalar");
+                    assert_eq!(out["textConsistency"], "live_sequential_not_snapshot");
+                    assert_eq!(out["textTruncated"], more);
+                    assert_eq!(out["textNextOffset"], json!(more.then_some(offset + expected.chars().count())));
+                    assert_eq!(out["textContinuationLimitReached"], false);
+                    let summary = crate::result::summarize_data(Some(&Value::Object(out)));
+                    assert!(!summary.contains_key("texts"));
+                }
+            }
+            let invalid = [0xD800, b'A' as u16, 0xDC00, 0xD83D, 0xDE00];
+            let out = document_page_fixture(&invalid, 1, 2);
+            assert_eq!(out["texts"], json!([{"text":"A�"}]));
+            assert_eq!(out["textNextOffset"], 3);
+            let final_page = document_page_fixture(&invalid, 3, 1);
+            assert_eq!(final_page["texts"], json!([{"text":"😀"}]));
+            assert_eq!(final_page["textTruncated"], false);
+            let empty = document_page_fixture(&[], 0, 1);
+            assert_eq!(empty["texts"], json!([{"text":""}]));
+            assert!(empty["textNextOffset"].is_null());
+        }
+
+        #[test]
+        fn uia_document_pages_cap_continuation_without_claiming_end_of_document() {
+            let units: Vec<u16> = "😀".repeat(MAX_DOCUMENT_TEXT_OFFSET + 3).encode_utf16().collect();
+            let before_cap = document_page_fixture(&units, MAX_DOCUMENT_TEXT_OFFSET - 1, 1);
+            assert_eq!(before_cap["textNextOffset"], MAX_DOCUMENT_TEXT_OFFSET);
+            assert_eq!(before_cap["textContinuationLimitReached"], false);
+            let at_cap = document_page_fixture(&units, MAX_DOCUMENT_TEXT_OFFSET, 1);
+            assert_eq!(at_cap["texts"], json!([{"text":"😀"}]));
+            assert_eq!(at_cap["textTruncated"], true);
+            assert!(at_cap["textNextOffset"].is_null());
+            assert_eq!(at_cap["textContinuationLimitReached"], true);
+            let final_units = vec![b'A' as u16; MAX_DOCUMENT_TEXT_OFFSET + 1];
+            let final_page = document_page_fixture(&final_units, MAX_DOCUMENT_TEXT_OFFSET, 1);
+            assert_eq!(final_page["textTruncated"], false);
+            assert_eq!(final_page["textContinuationLimitReached"], false);
+            assert_eq!(document_page_limit(MAX_DOCUMENT_TEXT_OFFSET, 16384), Ok(163842));
+            assert_eq!(document_page_limit(MAX_DOCUMENT_TEXT_OFFSET + 1, 1), Err("read_failed"));
+            assert_eq!(document_page_limit(0, usize::MAX), Err("read_failed"));
+            assert_eq!(document_page_limit(usize::MAX, 1), Err("read_failed"));
+        }
+
+        #[test]
+        fn uia_document_pages_discard_contents_and_cursor_when_protection_or_read_fails() {
+            for (after, reason) in [
+                (None, "protection_unknown"),
+                (Some(VARIANT::from(0i32)), "protection_unknown"),
+                (Some(VARIANT::from(true)), "protected_control"),
+            ] {
+                let mut out = json!({"texts":[{"text":"old-content"}],"textNextOffset":10}).as_object().unwrap().clone();
+                attach_read_document_page(&mut out, true, 1, 2, || sample_document_page(
+                    Some(VARIANT::from(false)), 1, 2, |_| Ok(BSTR::from("A😀中文")), || after,
+                ));
+                assert_eq!(out["textObservation"], reason);
+                assert!(!out.contains_key("texts"));
+                for key in ["textNextOffset","textContinuationLimitReached","textReturnedChars","textTruncated"] {
+                    assert!(out[key].is_null(), "{key}: {out:?}");
+                }
+            }
+            for reason in ["read_failed", "unsupported_pattern"] {
+                let mut out = JsonObject::new();
+                attach_read_document_page(&mut out, true, 1, 2, || sample_document_page(
+                    Some(VARIANT::from(false)), 1, 2, |_| Err(reason), || panic!("failed sample must not be published"),
+                ));
+                assert_eq!(out["textObservation"], reason);
+                assert!(!out.contains_key("texts"));
+                assert!(out["textNextOffset"].is_null());
+            }
+            assert!(sample_document_page(None, 1, 2, |_| panic!("protection gate bypassed"),
+                || panic!("protection gate bypassed")).is_err());
+            let mut out = JsonObject::new();
+            attach_read_document_page(&mut out, false, 0, 2, || panic!("unrequested document sampled"));
+            assert_eq!(out["textObservation"], "not_requested");
+            assert!(out["textNextOffset"].is_null());
+        }
+
+        #[test]
+        fn uia_document_pages_revalidate_identity_without_retaining_text_or_cursor() {
+            for initial_match in [false, true] {
+                let mut identities = [initial_match, false].into_iter();
+                let error = read_with_identity(|| identities.next().unwrap(), || {
+                    assert!(initial_match);
+                    document_page_fixture(&"A😀中文".encode_utf16().collect::<Vec<_>>(), 1, 1)
+                }).unwrap_err();
+                assert_eq!(error.code, "stale_target");
+                assert_eq!(error.payload["uiaReadIdentityMatched"], false);
+                for key in ["texts","textNextOffset","textContinuationLimitReached"] {
+                    assert!(!error.payload.contains_key(key));
+                }
+            }
+            let first = document_page_fixture(&"ABCDE".encode_utf16().collect::<Vec<_>>(), 0, 2);
+            let later = document_page_fixture(&"XABCDE".encode_utf16().collect::<Vec<_>>(), 2, 2);
+            assert_eq!(first["texts"], json!([{"text":"AB"}]));
+            assert_eq!(later["texts"], json!([{"text":"BC"}]));
+            assert_eq!(later["textConsistency"], "live_sequential_not_snapshot");
+        }
+
+        #[test]
+        fn uia_document_pages_reject_invalid_offset_combinations_before_native_access() {
+            for (include_text, selection, offset) in [(true, false, 65537), (true, false, usize::MAX),
+                (false, false, 1), (true, true, 1)] {
+                let error = uia_read_with_text_offset(&JsonObject::new(), false, include_text, selection, false, false, 4, 50, offset).unwrap_err();
+                assert_eq!(error.code, "validation_failed");
+                assert_eq!(error.payload["inputPath"], "$.textOffset");
+                assert_eq!(error.payload["textReadAttempted"], false);
             }
         }
 
@@ -7092,7 +7279,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{uia_find, uia_invoke, uia_read, uia_read_with_options, uia_read_with_text_scope, uia_scroll, uia_scroll_into_view, uia_select, uia_set_expansion, uia_set_toggle_state, uia_set_scroll_percent, uia_set_range_value, uia_set_value};
+pub use imp::{uia_find, uia_invoke, uia_read, uia_read_with_options, uia_read_with_text_offset, uia_read_with_text_scope, uia_scroll, uia_scroll_into_view, uia_select, uia_set_expansion, uia_set_toggle_state, uia_set_scroll_percent, uia_set_range_value, uia_set_value};
 
 #[cfg(windows)]
 pub(crate) use imp::{ComGuard, WaitReader, create_automation, uia_list};
@@ -7261,6 +7448,16 @@ pub fn uia_read_with_text_scope(
 pub fn uia_read_with_options(
     _target: &crate::types::JsonObject, _include_value: bool, _include_text: bool, _selection_text: bool,
     _include_range_value: bool, _include_scroll: bool, _max_chars: usize, _timeout_ms: u64,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    Err(crate::providers::ProviderError::unavailable(
+        "COM IUIAutomation provider is only available on Windows.",
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn uia_read_with_text_offset(
+    _target: &crate::types::JsonObject, _include_value: bool, _include_text: bool, _selection_text: bool,
+    _include_range_value: bool, _include_scroll: bool, _max_chars: usize, _timeout_ms: u64, _text_offset: usize,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     Err(crate::providers::ProviderError::unavailable(
         "COM IUIAutomation provider is only available on Windows.",

@@ -1350,6 +1350,12 @@ pub fn build_workflow_plan_checked(
                     ));
                 }
                 if kind == Some("dom") {
+                    if step.arguments.contains_key("textOffset") {
+                        return Err(WorkflowPlanError::new(
+                            format!("$.steps[{index}].arguments.textOffset"),
+                            "DOM target.read does not support textOffset, including zero.",
+                        ));
+                    }
                     if step.arguments.get("textScope").and_then(Value::as_str) == Some("selection") {
                         return Err(WorkflowPlanError::new(
                             format!("$.steps[{index}].arguments.textScope"),
@@ -1874,6 +1880,44 @@ mod tests {
             args["recoveryPatches"] = json!([{"stepIndex":1,"arguments":{"textScope":"selection"}}]);
             assert_eq!(plan(args).unwrap_err().input_path, "$.steps[1].arguments.textScope");
         }
+    }
+
+    #[test]
+    fn workflow_document_text_offset_rejects_dom_after_read_and_source_patches() {
+        let plan = |args: Value| build_workflow_plan_checked(args.as_object().unwrap());
+        let base = json!({"steps":[
+            {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture"}},
+            {"tool":"target.read","targetFromStep":0,"arguments":{"includeText":true,"textOffset":0}}
+        ]});
+        let first_id = plan(base.clone()).unwrap().current_plan_id;
+        let mut later = base.clone();
+        later["steps"][1]["arguments"]["textOffset"] = json!(65536);
+        assert_ne!(first_id, plan(later).unwrap().current_plan_id);
+        for offset in [0, 1, 65536] {
+            for read_patch in [false, true] {
+                for source_patch in [false, true] {
+                    let mut args = base.clone();
+                    let mut patches = Vec::new();
+                    if source_patch {
+                        patches.push(json!({"stepIndex":0,"arguments":{"kind":"dom","query":{"selector":"#article"}}}));
+                    } else {
+                        args["steps"][0]["arguments"] = json!({"kind":"dom","query":{"selector":"#article"}});
+                    }
+                    if read_patch {
+                        args["steps"][1]["arguments"].as_object_mut().unwrap().remove("textOffset");
+                        patches.push(json!({"stepIndex":1,"arguments":{"textOffset":offset}}));
+                    } else {
+                        args["steps"][1]["arguments"]["textOffset"] = json!(offset);
+                    }
+                    args["recoveryPatches"] = json!(patches);
+                    assert_eq!(plan(args).unwrap_err().input_path, "$.steps[1].arguments.textOffset");
+                }
+            }
+        }
+        let mut dom_without_offset = base;
+        dom_without_offset["steps"][0]["arguments"] = json!({"kind":"dom","query":{"selector":"#article"}});
+        dom_without_offset["steps"][1]["arguments"].as_object_mut().unwrap().remove("textOffset");
+        assert!(plan(dom_without_offset).is_ok());
     }
 
     #[test]

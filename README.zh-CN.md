@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.77.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.78.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -224,6 +224,12 @@ UIA 客户端在访问控件前禁用并确认 `AutoSetFocus`。客户端创建�
 读取文档正文时，显式传入 `{"targetId":"<targetId>","includeText":true,"maxChars":4096,"evidenceLevel":"standard"}`。`includeText` 默认 `false`，与 `includeValue` 独立；确认控件未受保护后，仅读取 TextPattern 的 `DocumentRange`，在 `data.texts[0].text` 返回样本。`textObservation` 返回 `not_requested`、`observed`、`unsupported_pattern`、`protected_control`、`protection_unknown` 或 `read_failed`。`textReadAttempted` 标记已进入 DocumentRange 读取；不支持时不回退到其他正文来源。
 
 `textReturnedChars` 为返回的 Unicode 标量数；`textTruncated` 标记样本超出 `maxChars`。未获得样本时两者均为 `null`。向 provider 传递有限 UTF-16 预算并预留一个额外标量作为截断探针，不报告全文长度。成功读取空文档返回 `""`。正文不进入摘要、evidence 或工作流及重放回执。DocumentRange 可能不包含页眉、脚注、批注等辅助内容。
+
+### 分页读取文档
+
+UIA 文档可传入 `{"targetId":"<targetId>","includeText":true,"textOffset":16384,"maxChars":16384,"evidenceLevel":"standard"}`。`textOffset` 默认 0，接受 0–65536，单位为 Unicode 标量，不是 UTF-16 单元或字形簇。显式传入（包括 0）要求 `includeText=true` 且为 document；DOM、selection 和非正文读取拒绝该字段。原有 DOM 或选区调用必须省略它。
+
+仅当 `data.textNextOffset` 非 null 时用它读取下一页。每次请求仅读取有界前缀，不移动范围端点、选区、焦点或滚动位置。`textOffsetUnit=unicode_scalar`、`textConsistency=live_sequential_not_snapshot` 表示逐页实时读取，不保证快照；页间修改可能导致重复或遗漏。额外字符探针确认还有正文且下个起点不超过 65536 时才返回游标。有后文但超出续读上限时返回 `textTruncated=true`、`textContinuationLimitReached=true`、`textNextOffset=null`，不代表文末；成功读取空尾部或文末时两个标记均为 false。采样前后检查保护状态和身份，失败或受保护时丢弃正文及游标。游标仅进入直接 standard/debug data，不进入摘要、evidence、审计或工作流及重放回执；回执中的其他元数据描述历史读取，不代表重新观测。
 
 ### 读取文档选中文本
 

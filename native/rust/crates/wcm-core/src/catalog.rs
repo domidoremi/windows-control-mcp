@@ -978,13 +978,18 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 "includeValue":{"type":"boolean","default":false,"description":"Explicitly read a bounded value. UIA requires an unprotected ValuePattern control. DOM supports textarea and type=text input only when autocomplete is empty/on/off. No fallback; values appear only in direct data.values at standard/debug level."},
                 "includeText":{"type":"boolean","default":false,"description":"Read bounded text explicitly. UIA uses TextPattern after confirming the control is unprotected. DOM uses filtered_dom_text_nodes in DOM order with newline separators, without layout/viewport/occlusion guarantees, with sampler limits of 2048 inspected nodes including ancestors and separate ancestor/subtree depths of 64, excluding existing locator matching or total browser execution; input/textarea/select/option, editable and hidden subtrees do not return text. Check textObservation, textReturnedChars, textTruncated and textScanComplete. DOM accepts document only. textScope defaults to document; UIA selection reads selected ranges without changing them. No fallback. Text is returned only in data.texts at standard/debug evidence level."},
                 "textScope":{"type":"string","enum":["document","selection"],"default":"document","description":"Text source: document for UIA or the resolved DOM HTMLElement subtree; selection is UIA only and requires includeText=true. Reads at most 16 current ranges in provider order under a shared maxChars Unicode-scalar budget, without input, selection changes or clipboard fallback. Empty/caret-only selection returns texts=[]; unsupported selection is not an empty sample. Partial read failures discard all selected text."},
+                "textOffset":{"type":"integer","minimum":0,"maximum":65536,"default":0,"description":"UIA document text only: skip this many Unicode scalars before returning at most maxChars. Explicit presence, including zero, requires includeText=true and textScope omitted or document; DOM and selection reads reject it. Each page is a new live read, not a stable snapshot. A continuation is returned only when a probe confirms more text and the next offset is at most 65536. Reaching the offset cap does not establish end of document; inspect textTruncated. No scrolling, selection change or clipboard fallback."},
                 "includeScroll":{"type":"boolean","default":false,"description":"UIA only: read ScrollPattern axis scrollability, position percent and view size without scrolling. DOM rejects true before page access. Requires an explicitly unprotected control. Numeric properties are strict finite 0..100; NoScroll=-1 or unknown values return null. Start/end flags require scrollable=true and a known percent. Samples appear only in direct standard/debug data.scrollValues, never summaries, evidence or workflow/replay receipts. Sequential sample, not an atomic snapshot or proof that no more content will be added."},
                 "includeRangeValue":{"type":"boolean","default":false,"description":"UIA only; DOM rejects true before page access. Read RangeValuePattern value, minimum, maximum, smallChange, largeChange and isReadOnly after confirming the control is unprotected. Independent of includeValue/includeText. Numeric properties are returned only in data.rangeValues at standard/debug level, never evidence, summaries or workflow receipts. GetCurrentPropertyValueEx(..., true) requires finite VT_R8 numbers or a VT_BOOL flag, without UIA default-value substitution. Unsupported, failed or non-finite properties are null. This is a sequential sample, not an atomic snapshot. No fallback or write."},
                 "maxChars":{"type":"integer","minimum":1,"maximum":16384,"default":4096},
                 "timeoutMs":{"type":"integer","minimum":50,"maximum":5000,"default":1000}
             }), &["targetId"]);
                 schema.insert("if".into(), json!({"required":["textScope"],"properties":{"textScope":{"const":"selection"}}}));
-                schema.insert("then".into(), json!({"required":["includeText"],"properties":{"includeText":{"const":true}}}));
+                schema.insert("then".into(), json!({"required":["includeText"],"properties":{"includeText":{"const":true}},"not":{"required":["textOffset"]}}));
+                schema.insert("else".into(), json!({
+                    "if":{"required":["textOffset"]},
+                    "then":{"required":["includeText"],"properties":{"includeText":{"const":true},"textScope":{"const":"document"}}}
+                }));
                 schema
             },
         },
@@ -1541,7 +1546,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                                 "arguments": { "type": "object" },
                                 "targetFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,
-                                    "description": "For target.read, target.preview, screenshot.capture, action.interact, action.setValue or action.select: use the target ID from an earlier target.resolve in this run (zero-based index). Omit arguments.targetId, arguments.windowHandleHash, windowFromStep and sessionFromStep. target.read requires a DOM or window-scoped UIA source. DOM accepts filtered document text only; it rejects textScope=selection and includeRangeValue/includeScroll=true before execution. action.setValue and action.select require a DOM or UIA source and the optional semantic actions switch; value must be a string (setValue accepts an empty string). Actions retain their normal route, identity and permission checks; binding grants no fallback or authorization. Missing source IDs stop at the source before later steps. Preview shows targetBindings without resolving targets. Replays retain historical receipts without rereading or repeating actions. Values stay out of workflow receipts."
+                                    "description": "For target.read, target.preview, screenshot.capture, action.interact, action.setValue or action.select: use the target ID from an earlier target.resolve in this run (zero-based index). Omit arguments.targetId, arguments.windowHandleHash, windowFromStep and sessionFromStep. target.read requires a DOM or window-scoped UIA source. DOM accepts filtered document text only; it rejects explicit textOffset (including zero), textScope=selection and includeRangeValue/includeScroll=true before execution. action.setValue and action.select require a DOM or UIA source and the optional semantic actions switch; value must be a string (setValue accepts an empty string). Actions retain their normal route, identity and permission checks; binding grants no fallback or authorization. Missing source IDs stop at the source before later steps. Preview shows targetBindings without resolving targets. Replays retain historical receipts without rereading or repeating actions. Values stay out of workflow receipts."
                                 },
                                 "windowFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,
@@ -1948,6 +1953,40 @@ pub fn list_capability_states(env: &RuntimeEnv) -> Vec<JsonObject> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_read_text_offset_requires_explicit_document_text_and_bounded_integer() {
+        let tool = tool_by_name("target.read").unwrap();
+        let schema = &tool.input_schema;
+        assert_eq!(schema["properties"]["textOffset"]["type"], "integer");
+        assert_eq!(schema["properties"]["textOffset"]["minimum"], 0);
+        assert_eq!(schema["properties"]["textOffset"]["maximum"], 65536);
+        let validate = |args: &Value| crate::schema_validation::validate_against_schema(args, schema, "$");
+        for args in [
+            json!({"targetId":"t"}),
+            json!({"targetId":"t","includeText":false}),
+            json!({"targetId":"t","includeText":true,"textScope":"selection"}),
+            json!({"targetId":"t","includeText":true,"textOffset":0}),
+            json!({"targetId":"t","includeText":true,"textOffset":65536,"textScope":"document"}),
+            json!({"targetId":"t","includeText":true,"textOffset":3.0}),
+        ] {
+            assert!(validate(&args).is_none(), "{args}");
+        }
+        for offset in [json!(-1),json!(65537),json!(1.5),json!("0"),Value::Null,json!(false),json!({})] {
+            let args = json!({"targetId":"t","includeText":true,"textOffset":offset});
+            assert_eq!(validate(&args).unwrap().path, "$.textOffset", "{args}");
+        }
+        for offset in [0, 65536] {
+            for include in [None, Some(json!(false)), Some(Value::Null)] {
+                let mut args = json!({"targetId":"t","textOffset":offset});
+                if let Some(include) = include { args["includeText"] = include; }
+                assert_eq!(validate(&args).unwrap().path, "$.includeText", "{args}");
+            }
+            let args = json!({"targetId":"t","includeText":true,"textOffset":offset,"textScope":"selection"});
+            assert_eq!(validate(&args).unwrap().path, "$.textOffset");
+        }
+        assert_eq!(validate(&json!({"targetId":"t","textScope":"selection"})).unwrap().path, "$.includeText");
+    }
 
     const VISUAL_QUERY_PATHS: &[(&str, &str)] = &[
         ("target.resolve", "/properties/query"),
