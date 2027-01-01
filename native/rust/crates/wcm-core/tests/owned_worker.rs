@@ -2144,7 +2144,10 @@ $window.Add_ContentRendered({
             let desk = HDESK(raw_desktop as *mut _);
             unsafe { SetThreadDesktop(desk) }.unwrap();
             assert_eq!(unsafe { GetThreadDesktop(GetCurrentThreadId()) }.unwrap(), desk);
-            let runtime = Runtime::new(RuntimeEnv::new());
+            let mut env = RuntimeEnv::new();
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT".into(), "0".into());
+            let runtime = Runtime::new(env);
             let resolve = |automation_id: &str| {
                 let result = runtime.run_tool("target.resolve", &json!({
                     "kind":"uia", "query":{"windowHandleHash":hash,"automationId":automation_id}
@@ -2203,7 +2206,34 @@ $window.Add_ContentRendered({
             assert_eq!(evidence["fallbackAttempted"], false);
             assert_selection_unchanged();
             assert_eq!(read(&target)["data"]["isOffscreen"], false);
-            cases + 1
+            let workflow = json!({"evidenceLevel":"standard","idempotencyKey":"owned-scroll-workflow","steps":[
+                {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":hash,"query":{"automationId":"ScrollItem00"}}},
+                {"tool":"target.read","targetFromStep":0},
+                {"tool":"action.interact","targetFromStep":0,"arguments":{"action":"scrollIntoView","executionMode":"semantic"}},
+                {"tool":"target.read","targetFromStep":0}
+            ]});
+            let result = runtime.run_tool("workflow.run", &workflow);
+            assert_eq!(result["ok"], true, "{result:?}");
+            assert_eq!(result["data"]["stepsRun"], 4);
+            let receipts = &result["evidence"]["stepReceipts"];
+            assert_eq!(receipts["0"]["targetBindingSatisfied"], true);
+            assert_eq!(receipts["1"]["result"]["evidence"]["isOffscreen"], true);
+            assert_eq!(receipts["3"]["result"]["evidence"]["isOffscreen"], false);
+            let action = &receipts["2"]["result"]["evidence"];
+            assert_eq!(action["dispatched"], true);
+            assert_eq!(action["dispatchPrimitiveAttempts"], 1);
+            assert_eq!(action["dispatchPrimitiveAcknowledgements"], 1);
+            assert_eq!(action["lastDispatchPrimitive"], "ScrollItemPattern.ScrollIntoView");
+            for index in ["1","2","3"] {
+                assert_eq!(receipts[index]["targetFromStep"], 0);
+            }
+            let replay = runtime.run_tool("workflow.run", &workflow);
+            assert_eq!(replay["ok"], true, "{replay:?}");
+            assert_eq!(replay["data"]["replayed"], true);
+            assert_eq!(replay["evidence"]["stepsRun"], 0);
+            assert_eq!(read(&selected)["data"]["isOffscreen"], false);
+            assert_selection_unchanged();
+            cases + 2
         });
         let outcome = reader.join();
         desktop.close();
@@ -2217,7 +2247,8 @@ $window.Add_ContentRendered({
         assert_eq!(before.cursor.zip(after.cursor).map(|(a,b)| a == b), Some(true));
         println!("scroll-into-view={}", json!({"scrollIntoViewCasesPassed":cases,
             "cleanupVerified":true, "selectionPreserved":true,
-            "foregroundPreserved":true, "cursorPreserved":true}));
+            "foregroundPreserved":true, "cursorPreserved":true,
+            "workflowTargetBindingVerified":true, "workflowReplaySkippedDispatch":true}));
     }
 
     pub(super) fn value_readback_fixture() {

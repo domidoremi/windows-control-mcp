@@ -1345,7 +1345,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                                 "arguments": { "type": "object" },
                                 "targetFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,
-                                    "description": "For target.read, target.preview or screenshot.capture: use the target ID from an earlier target.resolve in this run (zero-based index). Omit arguments.targetId, arguments.windowHandleHash, windowFromStep and sessionFromStep. target.read requires a window-scoped UIA source. Missing source IDs stop at the source before later steps. Preview shows targetBindings without resolving targets. Replays retain historical receipts without rereading. Values stay out of workflow receipts."
+                                    "description": "For target.read, target.preview, screenshot.capture or action.interact: use the target ID from an earlier target.resolve in this run (zero-based index). Omit arguments.targetId, arguments.windowHandleHash, windowFromStep and sessionFromStep. target.read requires a window-scoped UIA source. Actions retain their normal route, identity and permission checks; binding grants no fallback or authorization. Missing source IDs stop at the source before later steps. Preview shows targetBindings without resolving targets. Replays retain historical receipts without rereading or repeating actions. Values stay out of workflow receipts."
                                 },
                                 "windowFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,

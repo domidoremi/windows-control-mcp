@@ -2935,14 +2935,17 @@ mod tests {
             {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture","query":{"automationId":"Save"}}},
             {"tool":"target.read","targetFromStep":0,"arguments":{"includeValue":true}},
             {"tool":"target.preview","targetFromStep":0},
-            {"tool":"screenshot.capture","targetFromStep":0}
+            {"tool":"screenshot.capture","targetFromStep":0},
+            {"tool":"action.interact","targetFromStep":0,"arguments":{"action":"scrollIntoView","executionMode":"semantic"}}
         ]});
-        assert_eq!(check(&args)["data"]["targetBindings"], json!({"1":0,"2":0,"3":0}));
+        assert_eq!(check(&args)["data"]["targetBindings"], json!({"1":0,"2":0,"3":0,"4":0}));
         for patch in [
             json!({"stepIndex":1,"arguments":{"targetId":"other"}}),
             json!({"stepIndex":3,"arguments":{"windowHandleHash":"other"}}),
             json!({"stepIndex":1,"arguments":{"maxChars":0}}),
             json!({"stepIndex":0,"arguments":{"kind":"point"}}),
+            json!({"stepIndex":4,"arguments":{"action":"invalid"}}),
+            json!({"stepIndex":4,"arguments":{"targetId":"other"}}),
         ] {
             for dry_run in [false,true] {
                 let mut invalid = args.clone();

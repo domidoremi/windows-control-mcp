@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.57.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.58.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -185,23 +185,25 @@ To read a document, explicitly pass `{"targetId":"<targetId>","includeText":true
 
 `textReturnedChars` counts returned Unicode scalars; `textTruncated` marks a sample longer than `maxChars`. Both are `null` when no sample was obtained. The provider receives a finite UTF-16 budget with an extra-scalar probe; no full document length is reported. An observed empty document returns `""`. Text remains absent from summaries, evidence and workflow/replay receipts. DocumentRange may omit auxiliary content such as headers, footnotes and annotations.
 
-### Resolve and read in one workflow
+### Resolve, act and read in one workflow
 
-After enabling `workflow.run`, use `targetFromStep` to pass an earlier `target.resolve` ID to `target.read`, `target.preview` or `screenshot.capture` without a second client call. Preview this example, then set `dryRun` to `false` to execute. Replace the window hash and AutomationId with actual selectors.
+After enabling `workflow.run`, use `targetFromStep` to pass an earlier `target.resolve` ID to `target.read`, `target.preview`, `screenshot.capture` or `action.interact` without a second client call. Preview this example, then set `dryRun` to `false` to execute. Replace the window hash and AutomationId with actual selectors.
 
 ```json
 {
   "dryRun": true,
   "steps": [
     {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"<windowHandleHash>","query":{"automationId":"SaveCommand"}}},
+    {"tool":"target.read","targetFromStep":0},
+    {"tool":"action.interact","targetFromStep":0,"arguments":{"action":"click","executionMode":"semantic"}},
     {"tool":"target.read","targetFromStep":0}
   ]
 }
 ```
 
-Preview returns `targetBindings: {"1":0}` without resolving controls or reading the cache. Indices are zero-based and must reference an earlier `target.resolve`, not a wait or action. A read requires a window-scoped UIA source, scoped directly or through existing window/session step bindings.
+Preview returns `targetBindings: {"1":0,"2":0,"3":0}` without resolving controls or reading the cache. Indices are zero-based and must reference an earlier `target.resolve`, not a wait or action. A read requires a window-scoped UIA source, scoped directly or through existing window/session step bindings. Actions retain their normal route, identity and permission checks; binding grants no fallback or authorization. A later read is a separate observation, not automatic verification of the action.
 
-Bound steps must omit `arguments.targetId`, `arguments.windowHandleHash`, `windowFromStep` and `sessionFromStep`. Patched conflicts are rejected before the first step. A successful source without an ID stops at the source with `targetBindingSatisfied=false`, before intermediate or later steps. Receipts record `targetFromStep` but omit value text even when requested. Idempotent replay returns historical receipts without resolving or reading again; state can still change between steps.
+Bound steps must omit `arguments.targetId`, `arguments.windowHandleHash`, `windowFromStep` and `sessionFromStep`. Patched conflicts are rejected before the first step. A successful source without an ID stops at the source with `targetBindingSatisfied=false`, before intermediate or later steps. Receipts record `targetFromStep` but omit value text even when requested. Idempotent replay returns historical receipts without resolving, reading or dispatching actions again; state can still change between steps.
 
 ## Recover observation session IDs
 

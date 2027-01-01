@@ -1145,8 +1145,8 @@ pub fn build_workflow_plan_checked(
             None => None,
             Some(value) => {
                 let path = format!("$.steps[{step_idx}].targetFromStep");
-                if !matches!(tool.as_str(), "target.read" | "target.preview" | "screenshot.capture") {
-                    return Err(WorkflowPlanError::new(path, "Only target.read, target.preview and screenshot.capture accept targetFromStep."));
+                if !matches!(tool.as_str(), "target.read" | "target.preview" | "screenshot.capture" | "action.interact") {
+                    return Err(WorkflowPlanError::new(path, "Only target.read, target.preview, screenshot.capture and action.interact accept targetFromStep."));
                 }
                 let Some(index) = integral_json_i64(value, 0..=(step_idx as i64 - 1)) else {
                     return Err(WorkflowPlanError::new(path, "targetFromStep must be the zero-based index of an earlier target.resolve step."));
@@ -1606,7 +1606,7 @@ mod tests {
         for index in [json!(-1),json!(0.5),json!("0"),json!(null),json!(2),json!(3)] {
             assert_eq!(from(index).unwrap_err().input_path, "$.steps[2].targetFromStep");
         }
-        for tool in ["target.read", "target.preview", "screenshot.capture"] {
+        for tool in ["target.read", "target.preview", "screenshot.capture", "action.interact"] {
             let consumer = json!({"tool":tool,"targetFromStep":0});
             assert!(plan(json!({"steps":[resolve,consumer]})).is_ok());
             for field in ["targetId", "windowHandleHash"] {
