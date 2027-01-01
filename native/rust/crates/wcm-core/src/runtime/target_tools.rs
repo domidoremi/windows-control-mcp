@@ -731,12 +731,12 @@ impl Runtime {
         let include_scroll = args["includeScroll"].as_bool().unwrap_or(false);
         let dom = target.get("kind").and_then(Value::as_str) == Some("dom");
         if dom {
-            for (field, requested) in [("includeText", include_text), ("includeRangeValue", include_range_value), ("includeScroll", include_scroll)] {
+            for (field, requested) in [("textScope", selection), ("includeRangeValue", include_range_value), ("includeScroll", include_scroll)] {
                 if requested {
                     evidence.insert("inputPath".into(), json!(format!("$.{field}")));
                     return failure(tool, started_at, "validation_failed",
-                        "DOM target.read supports form state and optional includeValue only.",
-                        "Omit includeText, includeRangeValue and includeScroll or set them to false.", evidence, false);
+                        "DOM target.read supports form state and optional value or document text only.",
+                        "Use textScope=document and omit includeRangeValue/includeScroll or set them to false.", evidence, false);
                 }
             }
         } else if target.get("kind").and_then(Value::as_str) != Some("uia")
@@ -6034,7 +6034,7 @@ mod tests {
             "selector":"#entry","text":"","role":""});
         runtime.set_target("dom", target.as_object().unwrap().clone());
         let stored_at = runtime.cached_target("dom").unwrap().stored_at;
-        for field in ["includeText", "includeRangeValue", "includeScroll"] {
+        for field in ["includeRangeValue", "includeScroll"] {
             let result = runtime.target_read(&tool, 0, &json!({"targetId":"dom",(field):true}),
                 |_,_,_,_,_,_,_,_| panic!("unsupported DOM content reached provider"));
             assert_eq!(result["error"]["code"], "validation_failed");
@@ -6042,20 +6042,25 @@ mod tests {
             assert_eq!(result["evidence"]["liveReadAttempted"], false);
         }
         let result = runtime.target_read(&tool, 0, &json!({"targetId":"dom","includeValue":true,
-            "includeText":false,"includeRangeValue":false,"maxChars":3,"timeoutMs":100}),
+            "includeText":true,"includeRangeValue":false,"maxChars":3,"timeoutMs":100}),
             |actual, value, text, selection, range, scroll, limit, timeout| {
                 assert_eq!(actual, target.as_object().unwrap());
-                assert_eq!((value,text,selection,range,scroll,limit,timeout), (true,false,false,false,false,3,100));
+                assert_eq!((value,text,selection,range,scroll,limit,timeout), (true,true,false,false,false,3,100));
                 Ok(json!({"provider":"dom","identitySemantics":"locator_requery",
-                    "isEnabled":true,"valueObservation":"observed","values":[{"text":"私密🪟"}]}).as_object().unwrap().clone())
+                    "isEnabled":true,"valueObservation":"observed","values":[{"text":"私密🪟"}],
+                    "textObservation":"observed","texts":[{"text":"正文🪟"}]}).as_object().unwrap().clone())
             });
         assert_eq!(result["ok"], true);
         assert_eq!(result["data"]["values"], json!([{"text":"私密🪟"}]));
+        assert_eq!(result["data"]["texts"], json!([{"text":"正文🪟"}]));
         assert_eq!(result["evidence"]["identitySemantics"], "locator_requery");
         assert_eq!(result["evidence"]["dispatched"], false);
         assert!(!serde_json::to_string(&result["evidence"]).unwrap().contains("私密"));
+        assert!(!serde_json::to_string(&result["evidence"]).unwrap().contains("正文"));
         let summary = crate::result::apply_evidence_level(result, None, None);
         assert!(!serde_json::to_string(&summary).unwrap().contains("私密"));
+        assert!(!serde_json::to_string(&summary).unwrap().contains("正文"));
+        assert_eq!(summary["summary"]["textsCount"], 1);
         assert_eq!(summary["summary"]["valuesCount"], 1);
         assert_eq!(runtime.cached_target("dom").unwrap().stored_at, stored_at);
         assert_eq!(runtime.get_target("dom").unwrap(), target.as_object().unwrap().clone());

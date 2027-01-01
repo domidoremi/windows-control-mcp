@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.74.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.75.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -239,7 +239,7 @@ Each reusable locator is an exact structural CSS path, bounded to 128 levels and
 
 `timeoutMs` accepts 50–5000 (default 1000). Page selection and evaluation share a client CDP I/O budget of `min(timeoutMs,2500)` milliseconds. Late results are discarded; this does not cancel browser JavaScript or impose a hard deadline on CSS evaluation.
 
-### Read DOM form state
+### Read DOM state and text
 
 For a `targetId` returned by `target.resolve(kind="dom")`, `target.read` samples live form properties: `isEnabled`, `isReadOnly`, `isSelected` and `toggleState`. Unsupported properties are null; `isOffscreen` and `expansionState` remain null. Each read re-queries the cached page WebSocket endpoint and selector/text/role locator. `identitySemantics="locator_requery"` does not assert that the same DOM node survived between calls. A missing target, failed page connection or script exception stops the read without selecting another page or using cached state.
 
@@ -247,7 +247,11 @@ For a `targetId` returned by `target.resolve(kind="dom")`, `target.read` samples
 {"targetId":"<domTargetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}
 ```
 
-Value reading is opt-in and supports only textarea or `input type="text"`; both require `autocomplete` empty, `on` or `off`. Other field types and autofill semantics do not return values. An observed empty string is valid. Text is bounded by Unicode scalar count and appears only in direct `data.values[0].text` at standard/debug level, never evidence, audit metadata, workflow receipts or the cached target. Check `valueObservation`, `valueLength` and `valueTruncated`. DOM rejects `includeText=true` or `includeRangeValue=true` before accessing the page; false is allowed. The read does not click, focus, write, capture or fall back to OCR/clipboard.
+Value reading is opt-in and supports only textarea or `input type="text"`; both require `autocomplete` empty, `on` or `off`. Other field types and autofill semantics do not return values. An observed empty string is valid. Values are bounded by Unicode scalar count and appear only in direct `data.values[0].text` at standard/debug level, never evidence, audit metadata, workflow receipts or the cached target. Check `valueObservation`, `valueLength` and `valueTruncated`. The read does not click, focus, write, capture or fall back to OCR/clipboard.
+
+To read an article region or status message, call `target.read` with `includeText=true`, `evidenceLevel="standard"` and the resolved DOM target ID. `textScope` must be omitted or `document`; this means the resolved HTMLElement subtree, not the entire page. `data.texts[0].text` contains filtered text nodes in DOM order, with a newline between nonempty nodes and existing whitespace preserved. This is not browser layout, viewport visibility or occlusion verification. No iframe or shadow-tree traversal, HTML, attributes or CSS-generated content is returned.
+
+The text path skips input/textarea/select/option, editable regions, script/style/template/noscript/iframe, and subtrees with `hidden`, `display:none` or `visibility:hidden/collapse`. Root ancestors are checked too; blocked roots report `unsupported_control` or `hidden_control` without a text sample. It does not read form values; `includeValue` is independent. `maxChars` counts Unicode scalar values including separators. `textTruncated=true` means another character was found; `textScanComplete=false` means the subtree was not fully examined. The text sampler inspects at most 2048 nodes (including ancestors), with separate ancestor and subtree depth limits of 64. These limits do not bound the existing locator matching or total browser execution. Exhausting a traversal limit returns `textObservation=incomplete` and discards the partial text. A complete empty sample returns an empty string. Inspect `textObservation`, `textReturnedChars`, `textTruncated` and `textScanComplete`. Text stays out of evidence, summaries, audit, target cache and workflow/replay receipts. DOM rejects `textScope=selection`, `includeRangeValue=true` and `includeScroll=true` before page access.
 
 `timeoutMs` accepts 50–5000 (default 1000); DOM uses a client CDP I/O budget of `min(timeoutMs,2500)` milliseconds. This does not cancel remote JavaScript or establish a hard browser execution deadline. Late samples are discarded. Workflow `targetFromStep` accepts a DOM resolve source with the same restrictions; replay returns historical receipts without re-querying or retaining value text.
 
@@ -347,7 +351,7 @@ After enabling `workflow.run`, use `targetFromStep` to pass an earlier `target.r
 }
 ```
 
-Preview returns `targetBindings: {"1":0,"2":0,"3":0}` without resolving controls or reading the cache. Indices are zero-based and must reference an earlier `target.resolve`, not a wait or action. A read requires a DOM source or a window-scoped UIA source, scoped directly or through existing window/session step bindings. DOM reads reject `includeText=true` and `includeRangeValue=true` before execution. Actions retain their normal route, identity and permission checks; binding grants no fallback or authorization. A later read is a separate observation, not automatic verification of the action.
+Preview returns `targetBindings: {"1":0,"2":0,"3":0}` without resolving controls or reading the cache. Indices are zero-based and must reference an earlier `target.resolve`, not a wait or action. A read requires a DOM source or a window-scoped UIA source, scoped directly or through existing window/session step bindings. DOM reads support filtered document text and reject `textScope=selection`, `includeRangeValue=true` and `includeScroll=true` before execution. Actions retain their normal route, identity and permission checks; binding grants no fallback or authorization. A later read is a separate observation, not automatic verification of the action.
 
 For form workflows, enable optional semantic actions with `WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS=1` or a profile that includes them. `action.setValue` and `action.select` accept `targetFromStep` with a DOM or UIA source and a string `value`; an empty string clears an editable control with setValue. DOM selection uses a unique exact option value; UIA containers use a unique exact item name. Existing disabled/read-only, identity and readback checks remain in force. Disabled actions or invalid patched arguments reject the entire plan before any step runs.
 

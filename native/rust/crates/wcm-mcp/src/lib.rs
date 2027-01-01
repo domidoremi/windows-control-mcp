@@ -938,6 +938,7 @@ mod tests {
             (json!({"targetId":"missing","maxChars":0}), "validation_failed"),
             (json!({"targetId":"missing","timeoutMs":5001}), "validation_failed"),
             (json!({"targetId":"missing","includeText":true}), "target_not_found"),
+            (json!({"targetId":"missing","textScope":"document","includeText":true}), "target_not_found"),
             (json!({"targetId":"missing","textScope":"document","includeText":false}), "target_not_found"),
             (json!({"targetId":"missing","textScope":"selection","includeText":true}), "target_not_found"),
             (json!({"targetId":"missing","includeRangeValue":true}), "target_not_found"),
@@ -987,6 +988,50 @@ mod tests {
             if !valid {
                 assert_eq!(result["error"]["code"], "validation_failed");
                 assert_eq!(result["evidence"]["inputPath"], "$.steps[1].arguments.includeText");
+            }
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
+    fn target_read_dom_document_binding_preflights_patched_scope_over_stdio() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let base = json!({"dryRun":true,"evidenceLevel":"standard","steps":[
+            {"tool":"target.resolve","arguments":{"kind":"dom","query":{"selector":"#article"}}},
+            {"tool":"target.read","targetFromStep":0,"arguments":{"includeText":false}}
+        ]});
+        for (patch, error_field) in [
+            (json!({"includeText":true}), None),
+            (json!({"includeText":true,"textScope":"document","maxChars":3}), None),
+            (json!({"includeText":true,"textScope":"selection"}), Some("textScope")),
+            (json!({"includeText":true,"includeRangeValue":true}), Some("includeRangeValue")),
+            (json!({"includeText":true,"includeScroll":true}), Some("includeScroll")),
+            (json!({"includeText":null}), Some("includeText")),
+        ] {
+            for dry_run in [false, true] {
+                // Valid bindings are previewed only; invalid final arguments must
+                // reject even execution requests before resolving or accessing a page.
+                if error_field.is_none() && !dry_run { continue; }
+                let mut args = base.clone();
+                args["dryRun"] = json!(dry_run);
+                args["recoveryPatches"] = json!([{"stepIndex":1,"arguments":patch}]);
+                let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":"workflow.run","arguments":args}});
+                let mut output = Vec::new();
+                server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+                let response: Value = serde_json::from_slice(&output).unwrap();
+                let result = &response["result"]["structuredContent"];
+                assert_eq!(result["ok"], error_field.is_none(), "{result}");
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert_eq!(result["evidence"]["dispatched"], false);
+                if let Some(field) = error_field {
+                    assert_eq!(result["error"]["code"], "validation_failed");
+                    assert_eq!(result["evidence"]["inputPath"], format!("$.steps[1].arguments.{field}"));
+                } else {
+                    assert_eq!(result["data"]["targetBindings"], json!({"1":0}));
+                }
             }
         }
         assert!(!audit_dir.path.join("audit.jsonl").exists());

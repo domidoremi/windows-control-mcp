@@ -1331,11 +1331,17 @@ pub fn build_workflow_plan_checked(
                     ));
                 }
                 if kind == Some("dom") {
-                    for field in ["includeText", "includeRangeValue", "includeScroll"] {
+                    if step.arguments.get("textScope").and_then(Value::as_str) == Some("selection") {
+                        return Err(WorkflowPlanError::new(
+                            format!("$.steps[{index}].arguments.textScope"),
+                            "DOM target.read supports document text only, not selection.",
+                        ));
+                    }
+                    for field in ["includeRangeValue", "includeScroll"] {
                         if step.arguments.get(field) == Some(&Value::Bool(true)) {
                             return Err(WorkflowPlanError::new(
                                 format!("$.steps[{index}].arguments.{field}"),
-                                "DOM target.read supports form state and optional includeValue only.",
+                                "DOM target.read supports form state and optional value or document text only.",
                             ));
                         }
                     }
@@ -1796,7 +1802,7 @@ mod tests {
         let read = json!({"tool":"target.read","targetFromStep":0,"arguments":{"includeValue":true}});
         let base = json!({"steps":[resolve,read]});
         assert!(plan(base.clone()).is_ok());
-        for field in ["includeText", "includeRangeValue", "includeScroll"] {
+        for field in ["includeRangeValue", "includeScroll"] {
             for patched in [false, true] {
                 let mut args = base.clone();
                 if patched {
@@ -1809,6 +1815,14 @@ mod tests {
             let mut allowed = base.clone();
             allowed["steps"][1]["arguments"][field] = json!(false);
             assert!(plan(allowed).is_ok());
+        }
+        for scope in [None, Some("document")] {
+            let mut args = base.clone();
+            args["steps"][1]["arguments"]["includeText"] = json!(true);
+            if let Some(scope) = scope { args["steps"][1]["arguments"]["textScope"] = json!(scope); }
+            assert!(plan(args.clone()).is_ok());
+            args["recoveryPatches"] = json!([{"stepIndex":1,"arguments":{"textScope":"selection"}}]);
+            assert_eq!(plan(args).unwrap_err().input_path, "$.steps[1].arguments.textScope");
         }
     }
 
@@ -1825,7 +1839,7 @@ mod tests {
         assert_ne!(plan(base.clone()).unwrap().current_plan_id, plan(document).unwrap().current_plan_id);
         let mut dom = base;
         dom["steps"][0]["arguments"] = json!({"kind":"dom","query":{"selector":"#entry"}});
-        assert_eq!(plan(dom).unwrap_err().input_path, "$.steps[1].arguments.includeText");
+        assert_eq!(plan(dom).unwrap_err().input_path, "$.steps[1].arguments.textScope");
     }
 
     #[test]

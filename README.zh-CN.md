@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.74.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.75.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -239,7 +239,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 `timeoutMs` 为 50–5000，默认 1000。页面选择和脚本求值共享 `min(timeoutMs,2500)` 毫秒的客户端 CDP I/O 预算，晚到结果丢弃；这不会取消浏览器 JavaScript，也不是 CSS 求值的硬截止时间。
 
-### 读取 DOM 表单状态
+### 读取 DOM 状态与正文
 
 对 `target.resolve(kind="dom")` 返回的 `targetId`，`target.read` 实时读取表单属性 `isEnabled`、`isReadOnly`、`isSelected` 和 `toggleState`。不支持的属性为 null；`isOffscreen` 和 `expansionState` 保持 null。每次读取在缓存的页面 WebSocket 端点按 selector/text/role 定位器重新查询。`identitySemantics="locator_requery"` 不证明多次调用间仍为同一 DOM 节点。目标缺失、连接失败或脚本异常会停止读取，不改选其他页面，不使用缓存状态。
 
@@ -247,7 +247,11 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 {"targetId":"<domTargetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}
 ```
 
-值读取须显式启用，仅支持 textarea 或 `input type="text"`，且 `autocomplete` 为空、`on` 或 `off`。其他字段类型及自动填充语义不返回值。观察到的空串合法。文本按 Unicode 标量数截断，仅出现在 standard/debug 级别直接响应的 `data.values[0].text`，不进入 evidence、审计元数据、工作流回执或缓存 target。检查 `valueObservation`、`valueLength` 和 `valueTruncated`。DOM 在访问页面前拒绝 `includeText=true` 或 `includeRangeValue=true`，允许 false。不点击、不设焦点、不写入、不截图，不回退到 OCR／剪贴板。
+值读取须显式启用，仅支持 textarea 或 `input type="text"`，且 `autocomplete` 为空、`on` 或 `off`。其他字段类型及自动填充语义不返回值。观察到的空串合法。值按 Unicode 标量数截断，仅出现在 standard/debug 级别直接响应的 `data.values[0].text`，不进入 evidence、审计元数据、工作流回执或缓存 target。检查 `valueObservation`、`valueLength` 和 `valueTruncated`。不点击、不设焦点、不写入、不截图，不回退到 OCR／剪贴板。
+
+读取文章区域或状态提示时，对已定位的 DOM target ID 调用 `target.read`，设置 `includeText=true` 与 `evidenceLevel="standard"`。`textScope` 只能省略或为 `document`，表示已定位 HTMLElement 的子树，不是整页。`data.texts[0].text` 按 DOM 顺序返回过滤后的文本节点，非空节点间加入换行，保留原有空白。这不等同于浏览器排版，也不证明位于视口内或未被遮挡；不进入 iframe／shadow tree，不返回 HTML、属性或 CSS 生成文字。
+
+正文路径跳过 input/textarea/select/option、可编辑区域、script/style/template/noscript/iframe，以及带 `hidden`、`display:none` 或 `visibility:hidden/collapse` 的子树；根的祖先也接受检查。根不可读取时返回 `unsupported_control` 或 `hidden_control`，不返回正文样本。正文路径不读取表单值，`includeValue` 仍独立控制。`maxChars` 按 Unicode 标量值计数，包含新增换行。`textTruncated=true` 表示已找到额外字符，`textScanComplete=false` 表示未遍历完整子树。正文采样最多检查 2048 个节点（含祖先），祖先与子树深度各限 64；这些预算不限制既有定位器匹配或整个浏览器执行。遍历预算耗尽时返回 `textObservation=incomplete` 并丢弃局部正文。完整空样本返回空串。检查 `textObservation`、`textReturnedChars`、`textTruncated` 与 `textScanComplete`。正文不进入 evidence、摘要、审计、目标缓存或工作流／重放回执。DOM 在访问页面前拒绝 `textScope=selection`、`includeRangeValue=true` 与 `includeScroll=true`。
 
 `timeoutMs` 接受 50–5000，默认 1000；DOM 客户端 CDP I/O 预算为 `min(timeoutMs,2500)` 毫秒，不取消远端 JavaScript，也不保证浏览器执行的硬期限。超时样本丢弃。工作流 `targetFromStep` 支持 DOM resolve 来源并沿用相同限制；重放返回历史回执，不重新查询，不保留值正文。
 
@@ -347,7 +351,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 }
 ```
 
-预览返回 `targetBindings: {"1":0,"2":0,"3":0}`，不定位控件或读取缓存。索引从 0 开始，只能引用更早的 `target.resolve`，不能引用等待或动作步骤。读取来源必须是 DOM 目标或窗口范围的 UIA 目标，UIA 窗口可直接指定，也可来自已有的窗口或会话步骤绑定。DOM 读取在执行前拒绝 `includeText=true` 和 `includeRangeValue=true`。动作仍执行原有路由、身份及权限检查，绑定不增加授权或回退；后读是独立观察，不自动证明动作成功。
+预览返回 `targetBindings: {"1":0,"2":0,"3":0}`，不定位控件或读取缓存。索引从 0 开始，只能引用更早的 `target.resolve`，不能引用等待或动作步骤。读取来源必须是 DOM 目标或窗口范围的 UIA 目标，UIA 窗口可直接指定，也可来自已有的窗口或会话步骤绑定。DOM 读取支持过滤后的 document 正文，在执行前拒绝 `textScope=selection`、`includeRangeValue=true` 与 `includeScroll=true`。动作仍执行原有路由、身份及权限检查，绑定不增加授权或回退；后读是独立观察，不自动证明动作成功。
 
 表单工作流必须通过 `WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS=1` 或包含这些动作的配置档启用可选语义动作。`action.setValue`、`action.select` 接受 DOM 或 UIA 来源的 `targetFromStep` 以及字符串 `value`；setValue 的空字符串用于清空可编辑控件。DOM 按唯一精确选项值选择，UIA 容器按唯一精确条目名称选择。现有禁用／只读、身份及读回检查保持不变。动作未启用或补丁后参数非法时，整份计划在执行任何步骤前被拒绝。
 
