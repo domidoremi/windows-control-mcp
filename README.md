@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.63.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.64.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -69,6 +69,8 @@ For a read-only check, replace `<client-config-path>` with the path to your clie
 ~~~powershell
 ./native/rust/target/debug/windows-control-dev.exe client-config-check --config-path '<client-config-path>' --strict
 ~~~
+
+`--client` accepts only `auto` (the default) or `codex`, ignoring ASCII case. Invalid values return exit code 2 before reading any configuration, including with `--config-path`. An explicit configuration path takes precedence; its existing JSON/TOML format detection is unchanged. Rust callers must set `ClientConfigOptions.client` with `ConfigClient::Auto` or `ConfigClient::Codex` instead of a string.
 
 The check recognizes `windows-control-mcp-native.exe` in this project’s `native/rust/target/debug` or `native/rust/target/release` directory. For a custom location, append `--entrypoint-path '<path-to-exe>'` with the full path to the server executable. `--strict` returns exit code 1 if the check finds issues.
 

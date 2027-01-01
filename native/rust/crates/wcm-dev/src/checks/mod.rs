@@ -94,10 +94,31 @@ pub struct PublicationCheckResult {
     pub issues: Vec<Issue>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ConfigClient {
+    #[default]
+    Auto,
+    Codex,
+}
+
+impl std::str::FromStr for ConfigClient {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.eq_ignore_ascii_case("auto") {
+            Ok(Self::Auto)
+        } else if value.eq_ignore_ascii_case("codex") {
+            Ok(Self::Codex)
+        } else {
+            Err(format!("unsupported --client {value:?}; use auto or codex"))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ClientConfigOptions {
     pub root: Option<PathBuf>,
-    pub client: String,
+    pub client: ConfigClient,
     pub config_path: Option<PathBuf>,
     pub entrypoint_path: Option<PathBuf>,
     pub expected_profile: Option<String>,

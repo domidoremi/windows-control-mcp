@@ -16,7 +16,7 @@ use crate::install::{
 };
 
 use super::{
-    ClientConfigCheckResult, ClientConfigOptions, Issue, NextAction, parse_codex_toml_entry,
+    ClientConfigCheckResult, ClientConfigOptions, ConfigClient, Issue, NextAction, parse_codex_toml_entry,
 };
 
 const PROFILE_KEY: &str = "WINDOWS_CONTROL_MCP_PROFILE";
@@ -84,13 +84,10 @@ fn check_client_config_with_command(
     };
     let config_path = match options.config_path {
         Some(path) if !path.as_os_str().is_empty() => absolutize(&path),
-        _ => {
-            if options.client.eq_ignore_ascii_case("codex") {
-                default_codex_config_path()
-            } else {
-                default_claude_config_path()
-            }
-        }
+        _ => match options.client {
+            ConfigClient::Auto => default_claude_config_path(),
+            ConfigClient::Codex => default_codex_config_path(),
+        },
     };
 
     let target = client_target(&config_path);

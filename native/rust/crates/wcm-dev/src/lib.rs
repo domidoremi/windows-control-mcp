@@ -17,7 +17,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::checks::{
-        ClientConfigCheckResult, ClientConfigOptions, check_client_config, check_workspace,
+        ClientConfigCheckResult, ClientConfigOptions, ConfigClient, check_client_config, check_workspace,
     };
     use crate::install::{
         InstallOptions, UninstallOptions, install_client, rollback_client, uninstall_client,
@@ -405,7 +405,7 @@ mod tests {
 
         let checked = check_client_config(ClientConfigOptions {
             root: Some(temp.clone()),
-            client: "auto".to_owned(),
+            client: ConfigClient::Auto,
             config_path: Some(config_path.clone()),
             entrypoint_path: None,
             expected_profile: Some("input-auto".to_owned()),
@@ -424,7 +424,7 @@ mod tests {
 
         let after_uninstall = check_client_config(ClientConfigOptions {
             root: Some(temp.clone()),
-            client: "auto".to_owned(),
+            client: ConfigClient::Auto,
             config_path: Some(config_path.clone()),
             entrypoint_path: None,
             expected_profile: None,
@@ -911,6 +911,32 @@ mod tests {
     }
 
     #[test]
+    fn client_config_explicit_path_preserves_format_for_both_client_choices() -> Result<(), String> {
+        let temp = make_temp_dir("client-path-format")?;
+        let binary = temp.join("server.exe");
+        fs::write(&binary, b"fixture").map_err(|e| e.to_string())?;
+        let json = json!({"mcpServers":{"windows-control-mcp":{"command":binary, "args":[]}}}).to_string();
+        let toml = format!("[mcp_servers.windows-control-mcp]\ncommand = '{}'\nargs = []\n", binary.display());
+        for (filename, body, format) in [("client.json", json, "mcpServers-json"),
+            ("config.toml", toml, "codex-toml")] {
+            let config = temp.join(filename);
+            fs::write(&config, &body).map_err(|e| e.to_string())?;
+            for client in [ConfigClient::Auto, ConfigClient::Codex] {
+                let checked = check_client_config(ClientConfigOptions {
+                    root: Some(temp.clone()), client, config_path: Some(config.clone()),
+                    entrypoint_path: Some(binary.clone()), strict: true, ..Default::default()
+                });
+                assert!(checked.ok, "{client:?}/{filename}: {:?}", checked.issues);
+                assert_eq!(checked.config_status, "configured");
+                assert_eq!(checked.client_target.config_format, format);
+                assert_eq!(checked.config_path, config.to_string_lossy());
+                assert_eq!(fs::read_to_string(&config).map_err(|e| e.to_string())?, body);
+            }
+        }
+        fs::remove_dir_all(temp).map_err(|e| e.to_string())
+    }
+
+    #[test]
     fn client_config_check_parses_codex_toml_readonly() -> Result<(), String> {
         let temp = make_temp_dir("codex-toml")?;
         seed_rust_repo(&temp)?;
@@ -924,7 +950,7 @@ mod tests {
 
         let checked = check_client_config(ClientConfigOptions {
             root: Some(temp.clone()),
-            client: "codex".to_owned(),
+            client: ConfigClient::Codex,
             config_path: Some(toml_path.clone()),
             entrypoint_path: None,
             expected_profile: Some("DESKTOP-AUTO".to_owned()),
@@ -937,7 +963,7 @@ mod tests {
         assert_eq!(checked.observed_entry.unwrap()["trustedFullAuto"], true);
         fs::remove_file(&manifest).map_err(|e| e.to_string())?;
         let missing = check_client_config(ClientConfigOptions {
-            root: Some(temp.clone()), client: "codex".to_owned(), config_path: Some(toml_path.clone()),
+            root: Some(temp.clone()), client: ConfigClient::Codex, config_path: Some(toml_path.clone()),
             strict: true, ..Default::default()
         });
         assert!(!missing.ok && missing.has_windows_control_mcp);

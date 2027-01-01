@@ -591,7 +591,7 @@ fn run_install_rollback_inner(
     let t0 = Instant::now();
     let checked = check_client_config(ClientConfigOptions {
         root: root.map(Path::to_path_buf),
-        client: "auto".to_owned(),
+        client: wcm_dev::checks::ConfigClient::Auto,
         config_path: Some(config_path.clone()),
         entrypoint_path: None,
         expected_profile: Some("desktop-auto".to_owned()),
