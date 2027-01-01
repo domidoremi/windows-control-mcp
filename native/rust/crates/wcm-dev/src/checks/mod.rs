@@ -162,6 +162,7 @@ pub fn run_smoke_command(root: Option<&Path>, smoke_args: &[String]) -> Result<i
         Some(path) if !path.as_os_str().is_empty() => absolutize(path),
         _ => default_root(),
     };
+    let smoke_args = smoke_args_with_default_root(smoke_args, &base_root);
     let manifest_path = base_root.join("native").join("rust").join("Cargo.toml");
 
     if let Ok(exe) = env::current_exe()
@@ -175,7 +176,7 @@ pub fn run_smoke_command(root: Option<&Path>, smoke_args: &[String]) -> Result<i
         let sibling = dir.join(sibling_name);
         if sibling.is_file() {
             let status = Command::new(&sibling)
-                .args(smoke_args)
+                .args(&smoke_args)
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
@@ -196,7 +197,7 @@ pub fn run_smoke_command(root: Option<&Path>, smoke_args: &[String]) -> Result<i
         "windows-control-smoke",
         "--",
     ]);
-    cmd.args(smoke_args);
+    cmd.args(&smoke_args);
     let status = cmd
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -206,3 +207,61 @@ pub fn run_smoke_command(root: Option<&Path>, smoke_args: &[String]) -> Result<i
     Ok(status.code().unwrap_or(1))
 }
 
+fn smoke_args_with_default_root(args: &[String], root: &Path) -> Vec<String> {
+    let mut forwarded = args.to_vec();
+    if args.first().is_some_and(|command| matches!(command.as_str(),
+        "core" | "handshake" | "install-rollback" | "win32-fixture" | "charmap" | "agent-lifecycle"))
+        && !args.iter().skip(1).any(|arg| arg == "--root")
+    {
+        // Keep the caller's cwd for relative --server-bin and explicit smoke roots.
+        // The wrapper root supplies only the smoke command's otherwise missing root.
+        forwarded.extend(["--root".to_owned(), root.to_string_lossy().into_owned()]);
+    }
+    forwarded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smoke_run_supplies_selected_root_without_changing_relative_arguments_or_parent_cwd() -> Result<(), String> {
+        let parent = env::current_dir().map_err(|err| err.to_string())?;
+        let root = parent.join("selected project with spaces");
+        for command in ["core", "handshake", "install-rollback", "win32-fixture", "charmap", "agent-lifecycle"] {
+            let mut args = vec![command.to_owned()];
+            if matches!(command, "core" | "handshake" | "win32-fixture" | "charmap") {
+                args.extend(["--server-bin".into(), "relative server.exe".into()]);
+            }
+            let forwarded = smoke_args_with_default_root(&args, &root);
+            assert_eq!(&forwarded[..args.len()], &args);
+            assert_eq!(&forwarded[args.len()..], &["--root".to_owned(), root.to_string_lossy().into_owned()]);
+            assert_eq!(Path::new(&forwarded[args.len() + 1]), root);
+        }
+        assert_eq!(env::current_dir().map_err(|err| err.to_string())?, parent);
+        Ok(())
+    }
+
+    #[test]
+    fn smoke_run_preserves_explicit_child_roots_and_child_validation() -> Result<(), String> {
+        let parent = env::current_dir().map_err(|err| err.to_string())?;
+        let root = parent.join("wrapper root");
+        for args in [
+            vec!["core".into(), "--root".into(), "child project".into()],
+            vec!["handshake".into(), "--server-bin".into(), "relative server.exe".into(),
+                "--root".into(), parent.to_string_lossy().into_owned()],
+            vec!["core".into(), "--root".into()],
+            vec!["core".into(), "--root".into(), "-h".into()],
+            vec!["core".into(), "--root".into(), "--unknown".into()],
+            vec!["core".into(), "--root".into(), "first".into(), "--root".into(), "second".into()],
+            vec!["fixture-window".into(), "--title".into(), "child project".into()],
+            vec!["help".into()],
+            vec!["unknown".into()],
+            vec![],
+        ] {
+            assert_eq!(smoke_args_with_default_root(&args, &root), args);
+        }
+        assert_eq!(env::current_dir().map_err(|err| err.to_string())?, parent);
+        Ok(())
+    }
+}

@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use windows::Win32::Foundation::{E_NOTIMPL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{E_NOTIMPL, HINSTANCE, HWND, LPARAM, LRESULT, SysAllocStringLen, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
@@ -23,7 +23,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId,
     UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
     UIA_NativeWindowHandlePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_TogglePatternId,
-    UIA_SelectionItemPatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
+    UIA_SelectionItemPatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
     UIA_ExpandCollapsePatternId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
     UIA_RangeValuePatternId, UIA_RangeValueValuePropertyId, UIA_RangeValueMinimumPropertyId,
     UIA_RangeValueMaximumPropertyId, UIA_RangeValueSmallChangePropertyId,
@@ -65,6 +65,11 @@ struct ProviderState {
     value: Mutex<String>,
     value_reads: AtomicUsize,
     value_writes: AtomicUsize,
+    value_supported: AtomicBool,
+    value_read_error: AtomicBool,
+    value_null: AtomicBool,
+    value_read_gate: Mutex<Option<StateReadGate>>,
+    protection: AtomicI32,
     ignore_write: AtomicBool,
     toggle_state: AtomicI32,
     toggle_reads: AtomicUsize,
@@ -98,7 +103,7 @@ impl IRawElementProviderSimple_Impl for FixtureProvider_Impl {
     }
 
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> windows::core::Result<IUnknown> {
-        if pattern == UIA_ValuePatternId {
+        if pattern == UIA_ValuePatternId && self.state.value_supported.load(Ordering::Acquire) {
             return self.to_interface::<IValueProvider>().cast();
         }
         if pattern == UIA_TogglePatternId {
@@ -140,7 +145,13 @@ impl IRawElementProviderSimple_Impl for FixtureProvider_Impl {
             self.state.offscreen_reads.fetch_add(1, Ordering::Release);
             Ok(VARIANT::from(offscreen))
         } else if property == UIA_IsPasswordPropertyId {
-            Ok(VARIANT::from(false))
+            match self.state.protection.load(Ordering::Acquire) {
+                0 => Ok(VARIANT::from(false)),
+                1 => Ok(VARIANT::from(true)),
+                _ => Ok(VARIANT::default()),
+            }
+        } else if property == UIA_ValueValuePropertyId {
+            IValueProvider_Impl::Value(self).map(VARIANT::from)
         } else if property == UIA_ExpandCollapseExpandCollapseStatePropertyId {
             self.ExpandCollapseState().map(|state| VARIANT::from(state.0))
         } else if property == UIA_RangeValueValuePropertyId {
@@ -181,13 +192,32 @@ impl IValueProvider_Impl for FixtureProvider_Impl {
     }
 
     fn Value(&self) -> windows::core::Result<BSTR> {
+        let value = self.state.value.lock().map_err(|_| Error::from_hresult(E_NOTIMPL))?.clone();
+        let failed = self.state.value_read_error.load(Ordering::Acquire);
+        let null = self.state.value_null.load(Ordering::Acquire);
+        let gate = self.state.value_read_gate.lock()
+            .map_err(|_| Error::from_hresult(E_NOTIMPL))?.take();
+        // Copy the initial sample before publishing the read to mutation helpers.
         self.state.value_reads.fetch_add(1, Ordering::Release);
-        let value = self
-            .state
-            .value
-            .lock()
-            .map_err(|_| Error::from_hresult(E_NOTIMPL))?;
-        Ok(BSTR::from(value.as_str()))
+        if let Some(gate) = gate {
+            gate.entered.send(Instant::now()).map_err(|_| Error::from_hresult(E_NOTIMPL))?;
+            gate.release.recv_timeout(Duration::from_secs(3))
+                .map_err(|_| Error::from_hresult(E_NOTIMPL))?;
+        }
+        if failed {
+            Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL))
+        } else if null {
+            Ok(BSTR::default())
+        } else {
+            // Allocate even an empty string; BSTR::from("") would manufacture a null sample.
+            let text: Vec<u16> = value.encode_utf16().collect();
+            let raw = unsafe { SysAllocStringLen(Some(&text)) }.into_raw();
+            if raw.is_null() {
+                Err(Error::from_hresult(windows::Win32::Foundation::E_OUTOFMEMORY))
+            } else {
+                Ok(unsafe { BSTR::from_raw(raw) })
+            }
+        }
     }
 
     fn IsReadOnly(&self) -> windows::core::Result<BOOL> {
@@ -377,6 +407,7 @@ impl Drop for WindowResources {
 
 enum FixtureCommand {
     ChangeName(String, bool, mpsc::Sender<Result<(), String>>),
+    ChangeValue(String, bool, mpsc::Sender<Result<(), String>>),
     ChangeToggle(ToggleState, bool, mpsc::Sender<Result<(), String>>),
     ChangeExpansion(ExpandCollapseState, bool, mpsc::Sender<Result<(), String>>),
     EnableNamedControl(String, mpsc::Sender<Result<(), String>>),
@@ -520,6 +551,23 @@ fn run_fixture(
                     }.map_err(|error| format!("raise fixture enabled event: {error}"));
                     let _ = reply.send(result);
                 }
+                FixtureCommand::ChangeValue(value, raise_events, reply) => {
+                    let old = {
+                        let mut current = state.value.lock().map_err(|_| "fixture value mutex poisoned")?;
+                        std::mem::replace(&mut *current, value.clone())
+                    };
+                    let result = if raise_events {
+                        unsafe {
+                            UiaRaiseAutomationPropertyChangedEvent(
+                                &resources.context.provider, UIA_ValueValuePropertyId,
+                                &VARIANT::from(old.as_str()), &VARIANT::from(value.as_str()),
+                            )
+                        }.map_err(|error| format!("raise fixture value event: {error}"))
+                    } else {
+                        Ok(())
+                    };
+                    let _ = reply.send(result);
+                }
                 FixtureCommand::ChangeToggle(current, raise_events, reply) => {
                     let old = state.toggle_state.swap(current.0, Ordering::AcqRel);
                     let result = if raise_events {
@@ -583,6 +631,11 @@ impl Fixture {
             value: Mutex::new("initial".to_string()),
             value_reads: AtomicUsize::new(0),
             value_writes: AtomicUsize::new(0),
+            value_supported: AtomicBool::new(true),
+            value_read_error: AtomicBool::new(false),
+            value_null: AtomicBool::new(false),
+            value_read_gate: Mutex::new(None),
+            protection: AtomicI32::new(0),
             ignore_write: AtomicBool::new(false),
             toggle_state: AtomicI32::new(ToggleState_Off.0),
             toggle_reads: AtomicUsize::new(0),
@@ -686,6 +739,48 @@ impl Fixture {
                     break;
                 }
                 // The provider has entered its synchronous read; this enforces its minimum duration.
+                thread::park_timeout(remaining);
+            }
+            release.send(()).map_err(|error| error.to_string())?;
+            Ok(started.elapsed())
+        })
+    }
+
+    fn change_value_after_next_read(
+        &self, value: &str, raise_events: bool,
+    ) -> thread::JoinHandle<Result<(), String>> {
+        let state = Arc::clone(&self.state);
+        let reads = state.value_reads.load(Ordering::Acquire);
+        let commands = self.commands.clone();
+        let value = value.to_owned();
+        thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while state.value_reads.load(Ordering::Acquire) == reads && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if state.value_reads.load(Ordering::Acquire) == reads {
+                return Err("UIA waiter did not perform the expected initial Value read".into());
+            }
+            let (reply, receive) = mpsc::channel();
+            commands.send(FixtureCommand::ChangeValue(value, raise_events, reply))
+                .map_err(|error| error.to_string())?;
+            receive.recv_timeout(Duration::from_secs(2)).map_err(|error| error.to_string())?
+        })
+    }
+
+    fn delay_next_value_read(&self, hold_for: Duration) -> thread::JoinHandle<Result<Duration, String>> {
+        let (entered, receive_entered) = mpsc::channel();
+        let (release, receive_release) = mpsc::channel();
+        let mut gate = self.state.value_read_gate.lock().unwrap();
+        assert!(gate.is_none(), "a Value read gate is already armed");
+        *gate = Some(StateReadGate { entered, release: receive_release });
+        thread::spawn(move || {
+            let started = receive_entered.recv_timeout(Duration::from_secs(2))
+                .map_err(|error| format!("Value read gate was not entered: {error}"))?;
+            let release_at = started + hold_for;
+            loop {
+                let remaining = release_at.saturating_duration_since(Instant::now());
+                if remaining.is_zero() { break; }
                 thread::park_timeout(remaining);
             }
             release.send(()).map_err(|error| error.to_string())?;
@@ -1480,6 +1575,275 @@ fn native_toggle_wait_reads_expected_state_without_dispatch_and_rejects_late_mat
 }
 
 #[test]
+fn native_value_property_boundary_records_empty_failed_and_null_samples() {
+    // This checks the provider/client value boundary only. The full wait acceptance
+    // below retains the independent quiet-session and no-input-change requirements.
+    let mut fixture = Fixture::start();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _com = ComGuard::init_mta().unwrap();
+        let automation = create_automation().unwrap();
+        let element = unsafe { automation.ElementFromHandle(fixture.hwnd) }.unwrap();
+        for (scenario, source, read_error, null_value) in [
+            ("allocated_empty", "", false, false),
+            ("allocated_nonempty", "boundary-sample", false, false),
+            ("getter_e_fail", "", true, false),
+            ("null_bstr", "", false, true),
+        ] {
+            *fixture.state.value.lock().unwrap() = source.into();
+            fixture.state.value_read_error.store(read_error, Ordering::Release);
+            fixture.state.value_null.store(null_value, Ordering::Release);
+            let reads_before = fixture.state.value_reads.load(Ordering::Acquire);
+            let result = unsafe { element.GetCurrentPropertyValueEx(UIA_ValueValuePropertyId, true) };
+            let reads_after = fixture.state.value_reads.load(Ordering::Acquire);
+            let metadata = match &result {
+                Ok(value) => {
+                    let (is_null, utf16_length) = if value.vt() == windows::Win32::System::Variant::VT_BSTR {
+                        // Borrow the returned allocation. A clone would erase the
+                        // distinction between an allocated empty BSTR and a null one.
+                        let text = unsafe { &*value.Anonymous.Anonymous.Anonymous.bstrVal };
+                        let raw = unsafe { std::ptr::read(text) }.into_raw();
+                        (Some(raw.is_null()), Some(text.len()))
+                    } else {
+                        (None, None)
+                    };
+                    json!({"hresult":0, "vt":value.vt().0,
+                        "bstrNull":is_null, "utf16Length":utf16_length})
+                }
+                Err(error) => json!({"hresult":error.code().0,
+                    "vt":null, "bstrNull":null, "utf16Length":null}),
+            };
+            eprintln!("UIA value property boundary={}", json!({
+                "scenario":scenario, "ignoreDefaultValue":true, "nativeResult":metadata,
+                "providerReadsBefore":reads_before, "providerReadsAfter":reads_after,
+                "valueWrites":fixture.state.value_writes.load(Ordering::Acquire),
+                "strictSessionAcceptancePerformed":false, "sessionPreservationAsserted":false,
+            }));
+            assert!(reads_after > reads_before, "provider getter was not entered: {scenario}");
+            if read_error {
+                assert!(!result.as_ref().is_ok_and(|value| value.vt() == windows::Win32::System::Variant::VT_BSTR),
+                    "failed provider read became a usable text sample: {metadata}");
+            } else {
+                let value = result.as_ref().unwrap();
+                assert_eq!(value.vt(), windows::Win32::System::Variant::VT_BSTR, "{scenario}");
+                assert_eq!(metadata["utf16Length"], json!(source.encode_utf16().count()), "{scenario}");
+            }
+            // UIA can normalize a provider's null BSTR into an allocated empty BSTR.
+            // Only the received variant is observable; its source pointer is not.
+            assert_eq!(fixture.state.value_writes.load(Ordering::Acquire), 0);
+        }
+    }));
+    complete_acceptance_after_cleanup(outcome, || {
+        let finished = fixture.try_finish();
+        let window_exists = unsafe { IsWindow(Some(fixture.hwnd)) }.as_bool();
+        eprintln!("UIA value property boundary cleanup={}", json!({
+            "fixtureCleanupError":finished.as_ref().err(), "fixtureThreadJoined":fixture.worker.is_none(),
+            "fixtureWindowExists":window_exists,
+            "fixtureHwndCleared":fixture.state.hwnd.load(Ordering::Acquire) == 0,
+            "strictSessionAcceptancePerformed":false, "sessionPreservationAsserted":false,
+        }));
+        assert!(finished.is_ok(), "{finished:?}");
+        assert!(fixture.worker.is_none());
+        assert_eq!(fixture.state.hwnd.load(Ordering::Acquire), 0);
+        assert!(!window_exists);
+        for counter in [&fixture.state.range_writes, &fixture.state.expansion_actions,
+            &fixture.state.toggle_calls, &fixture.state.value_writes, &fixture.state.selection_actions] {
+            assert_eq!(counter.load(Ordering::Acquire), 0);
+        }
+    });
+}
+
+#[test]
+fn native_value_equals_wait_reads_exact_text_and_rechecks_without_dispatch() {
+    let (before, input_before) = quiet_session_before_fixture();
+    let mut fixture = Fixture::start();
+    let hash = hash_handle_from_hwnd(fixture.hwnd);
+    let runtime = Runtime::new(RuntimeEnv::new());
+    let mut cleanup_sessions = Vec::new();
+    let check_read_only = |payload: &Value| {
+        for key in ["verified", "dispatched", "minimizedWakeAttempted", "captureAttempted",
+            "captureProduced", "captureFrameReadbackCompleted", "captureOutputDelivered",
+            "printWindowFallbackAttempted", "captureReliable"] {
+            assert_eq!(payload[key], false, "{key}: {payload}");
+        }
+        assert_eq!(payload["captureRoute"], "none");
+        assert_eq!(payload["visualChangeObserved"], Value::Null);
+        assert_eq!(payload["foregroundPreserved"], true, "{payload}");
+        assert_eq!(payload["cursorPreserved"], true, "{payload}");
+    };
+    let check_sample = |payload: &Value, matched: bool| {
+        assert_eq!(payload["valueMatches"], matched, "{payload}");
+        assert_eq!(payload["conditionVerified"], matched);
+        assert_eq!(payload["matched"], matched);
+        assert_eq!(payload["uiaStateIdentityMatched"], true);
+        assert_eq!(payload["valueObservation"]["method"],
+            "IUIAutomationElement.GetCurrentPropertyValueEx(Value.Value, true)");
+        assert_eq!(payload["valueObservation"]["readAttempted"], true);
+        assert_eq!(payload["valueObservation"]["readCompleted"], true);
+        assert_eq!(payload["valueObservation"]["hresult"], Value::Null);
+        assert!(!payload["valueObservation"]["rawState"].is_string(), "text sample leaked: {payload}");
+        check_read_only(payload);
+    };
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut args = json!({
+            "condition":"uia_value_equals", "expectedValue":"value-poll-ready😀中", "windowHandleHash":hash,
+            "query":{"nameExact":"uia-event-initial"}, "timeoutMs":3000, "intervalMs":50,
+        });
+        let mutation = fixture.change_value_after_next_read("value-poll-ready😀中", false);
+        let polling = runtime.run_tool("observe.waitFor", &args);
+        mutation.join().unwrap().unwrap();
+        assert_eq!(polling["ok"], true, "{polling:?}");
+        assert!(polling["data"]["attempts"].as_u64().unwrap() >= 2, "{polling:?}");
+        for payload in [&polling["data"], &polling["evidence"]] {
+            check_sample(payload, true);
+            assert_eq!(payload["waitRoute"], "interval-polling");
+        }
+        assert!(!serde_json::to_string(&polling).unwrap().contains("value-poll-ready"));
+
+        // Valid empty, whitespace and Unicode BSTR values are compared without trimming.
+        for value in ["", "  ", "value-exact-A😀中 "] {
+            *fixture.state.value.lock().unwrap() = value.into();
+            args["expectedValue"] = json!(value);
+            let exact = runtime.run_tool("observe.waitFor", &args);
+            assert_eq!(exact["ok"], true, "{exact:?}");
+            check_sample(&exact["data"], true);
+        }
+        for expected in ["value-exact-a😀中 ", "value-exact-A😀中"] {
+            args["expectedValue"] = json!(expected);
+            args["timeoutMs"] = json!(200);
+            let mismatch = runtime.run_tool("observe.waitFor", &args);
+            assert_eq!(mismatch["error"]["code"], "timeout", "{mismatch:?}");
+            check_sample(&mismatch["evidence"], false);
+            assert!(!serde_json::to_string(&mismatch).unwrap().contains("value-exact-"));
+        }
+
+        let start = runtime.run_tool("observe.start", &json!({
+            "includeUiaEvents":true, "includeWindowSummary":false, "windowHandleHash":hash, "ttlMs":20000,
+        }));
+        if let Some(id) = start["data"]["sessionId"].as_str() { cleanup_sessions.push(id.to_owned()); }
+        assert_eq!(start["ok"], true, "{start:?}");
+        let session_id = start["data"]["sessionId"].as_str().unwrap().to_owned();
+        args.as_object_mut().unwrap().remove("windowHandleHash");
+        args["sessionId"] = json!(session_id);
+        args["timeoutMs"] = json!(3000);
+        args["eventFallbackMs"] = json!(1000);
+        args["expectedValue"] = json!("value-event-ready😀");
+        let mutation = fixture.change_value_after_next_read("value-event-ready😀", true);
+        let event = runtime.run_tool("observe.waitFor", &args);
+        mutation.join().unwrap().unwrap();
+        assert_eq!(event["ok"], true, "{event:?}");
+        assert!(event["data"]["attempts"].as_u64().unwrap() >= 2, "{event:?}");
+        assert!(event["data"]["nativeEventWakeups"].as_u64().unwrap() >= 1, "{event:?}");
+        for payload in [&event["data"], &event["evidence"]] {
+            check_sample(payload, true);
+            assert_eq!(payload["waitRoute"], "uia-native-events-with-periodic-recheck");
+            assert_eq!(payload["nativeEventsConsumed"], false);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let signal = loop {
+            let page = runtime.run_tool("observe.events", &json!({
+                "sessionId":session_id, "refresh":false, "limit":100,
+            }));
+            assert_eq!(page["ok"], true, "{page:?}");
+            if let Some(signal) = page["data"]["events"].as_array().unwrap().iter()
+                .find(|event| event["property"] == "value") { break signal.clone(); }
+            assert!(Instant::now() < deadline, "value signal lost or consumed: {page:?}");
+            thread::sleep(Duration::from_millis(10));
+        };
+        args["expectedValue"] = json!("value-periodic-ready中");
+        args["eventFallbackMs"] = json!(150);
+        let mutation = fixture.change_value_after_next_read("value-periodic-ready中", false);
+        let periodic = runtime.run_tool("observe.waitFor", &args);
+        mutation.join().unwrap().unwrap();
+        assert_eq!(periodic["ok"], true, "{periodic:?}");
+        assert!(periodic["data"]["attempts"].as_u64().unwrap() >= 2);
+        assert!(periodic["data"]["periodicRechecks"].as_u64().unwrap() >= 1, "{periodic:?}");
+        check_sample(&periodic["data"], true);
+        assert_eq!(periodic["data"]["nativeEventsConsumed"], false);
+
+        // A synchronous matching value delivered after the overall deadline must fail.
+        let hold_for = Duration::from_millis(1200);
+        let release = fixture.delay_next_value_read(hold_for);
+        args["timeoutMs"] = json!(800);
+        let late = runtime.run_tool("observe.waitFor", &args);
+        let held = release.join().unwrap().unwrap();
+        assert!(held >= hold_for, "read gate released early: {held:?}");
+        assert_eq!(late["error"]["code"], "timeout", "{late:?}");
+        assert_eq!(late["evidence"]["conditionVerified"], false);
+        assert_eq!(late["evidence"]["lastObservation"]["valueMatches"], true);
+        assert!(late["evidence"]["lastObservation"]["valueObservation"]["elapsedMs"]
+            .as_u64().unwrap() >= 1200, "{late:?}");
+        check_read_only(&late["evidence"]);
+        let retained = runtime.run_tool("observe.events", &json!({
+            "sessionId":session_id, "cursor":0, "refresh":false, "limit":100,
+        }));
+        assert_eq!(retained["ok"], true, "{retained:?}");
+        assert!(retained["data"]["events"].as_array().unwrap().contains(&signal), "{retained:?}");
+        for receipt in [&event, &periodic, &late, &retained] {
+            let rendered = serde_json::to_string(receipt).unwrap();
+            assert!(!rendered.contains("value-event-ready"), "{receipt:?}");
+            assert!(!rendered.contains("value-periodic-ready"), "{receipt:?}");
+        }
+
+        args["timeoutMs"] = json!(3000);
+        args["expectedValue"] = json!("");
+        fixture.state.value_read_error.store(true, Ordering::Release);
+        let failed = runtime.run_tool("observe.waitFor", &args);
+        assert_eq!(failed.get("error").and_then(|error| error.get("code")).and_then(Value::as_str),
+            Some("provider_unavailable"), "{failed:?}");
+        assert_eq!(failed["evidence"]["attempts"], 1);
+        assert_eq!(failed["evidence"]["conditionVerified"], false);
+        assert_eq!(failed["evidence"]["valueMatches"], Value::Null);
+        assert_eq!(failed["evidence"]["valueObservation"]["readAttempted"], true);
+        assert_eq!(failed["evidence"]["valueObservation"]["readCompleted"], false);
+        check_read_only(&failed["evidence"]);
+        fixture.state.value_read_error.store(false, Ordering::Release);
+        // Use a non-label selector so a protected label is not required to find the control.
+        args["query"] = json!({"controlType":"Custom"});
+        for (protection, code) in [(1, "unsupported_target"), (-1, "provider_unavailable")] {
+            fixture.state.protection.store(protection, Ordering::Release);
+            let reads = fixture.state.value_reads.load(Ordering::Acquire);
+            let protected = runtime.run_tool("observe.waitFor", &args);
+            assert_eq!(protected["error"]["code"], code, "{protected:?}");
+            assert_eq!(protected["evidence"]["attempts"], 1);
+            assert_eq!(protected["evidence"]["conditionVerified"], false);
+            assert_eq!(protected["evidence"]["valueObservation"]["readAttempted"], false);
+            assert_eq!(fixture.state.value_reads.load(Ordering::Acquire), reads);
+            check_read_only(&protected["evidence"]);
+        }
+        fixture.state.protection.store(0, Ordering::Release);
+        fixture.state.value_supported.store(false, Ordering::Release);
+        let unsupported = runtime.run_tool("observe.waitFor", &args);
+        assert_eq!(unsupported["error"]["code"], "provider_unavailable", "{unsupported:?}");
+        assert_eq!(unsupported["evidence"]["attempts"], 1);
+        assert_eq!(unsupported["evidence"]["valueObservation"]["readAttempted"], false);
+        check_read_only(&unsupported["evidence"]);
+        json!({"exactCases":3, "nonmatches":2, "eventWakeups":event["data"]["nativeEventWakeups"],
+            "periodicRechecks":periodic["data"]["periodicRechecks"], "lateReadMs":held.as_millis() as u64,
+            "getterFailureStopped":true, "protectedStopped":true, "unsupportedStopped":true})
+    }));
+    let acceptance = complete_acceptance_after_cleanup(outcome, || {
+        let stops: Vec<_> = cleanup_sessions.iter().map(|id| runtime.run_tool("observe.stop", &json!({"sessionId":id}))).collect();
+        let registry = super::registry_status();
+        let finished = fixture.try_finish();
+        let window_exists = unsafe { IsWindow(Some(fixture.hwnd)) }.as_bool();
+        assert!(stops.iter().all(|stop| stop["ok"] == true), "{stops:?}");
+        assert!(stops.iter().all(|stop| stop["data"]["nativeHandlerRemovalAcknowledged"] == true), "{stops:?}");
+        if registry["workerState"] != "not_started" { assert_eq!(registry["retainedRegistrationTargets"], 0); }
+        assert!(finished.is_ok(), "{finished:?}");
+        assert!(fixture.worker.is_none());
+        assert_eq!(fixture.state.hwnd.load(Ordering::Acquire), 0);
+        assert!(!window_exists);
+        for counter in [&fixture.state.range_writes, &fixture.state.expansion_actions,
+            &fixture.state.toggle_calls, &fixture.state.value_writes, &fixture.state.selection_actions] {
+            assert_eq!(counter.load(Ordering::Acquire), 0);
+        }
+        assert_eq!(SessionSnapshot::capture(), before);
+        assert_eq!(last_input_tick(), Some(input_before));
+    });
+    eprintln!("Native value equals wait acceptance: {acceptance}; handlers and fixture closed; no action, capture, wake or sampled session change.");
+}
+
+#[test]
 fn native_range_value_wait_reads_inclusive_bounds_and_rechecks_without_dispatch() {
     let (before, input_before) = quiet_session_before_fixture();
     let mut fixture = Fixture::start();
@@ -1986,9 +2350,10 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
             fixture.state.offscreen_reads.load(Ordering::Acquire),
             fixture.state.selected_reads.load(Ordering::Acquire),
             fixture.state.expansion_reads.load(Ordering::Acquire),
+            fixture.state.value_reads.load(Ordering::Acquire),
         );
         for condition in [
-            "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected", "uia_toggle_state", "uia_expansion_state", "uia_present", "uia_absent",
+            "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected", "uia_toggle_state", "uia_expansion_state", "uia_value_equals", "uia_present", "uia_absent",
         ] {
             let enabled = condition != "uia_disabled";
             fixture.state.enabled.store(enabled, Ordering::Release);
@@ -2007,6 +2372,10 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
             if condition == "uia_expansion_state" {
                 fixture.state.expansion_state.store(ExpandCollapseState_Collapsed.0, Ordering::Release);
                 expected["expectedExpansionState"] = json!("collapsed");
+            }
+            if condition == "uia_value_equals" {
+                *fixture.state.value.lock().unwrap() = "value-automation-observed😀".into();
+                expected["expectedValue"] = json!("value-automation-observed😀");
             }
             let mut args = json!({
                 "resolve":{"kind":"point", "bounds":{"left":5,"top":5,"width":10,"height":10}},
@@ -2033,6 +2402,12 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
                 assert_eq!(observed["expansionState"], "collapsed");
                 assert_eq!(observed["expansionStateObservation"]["readCompleted"], true);
                 fixture.state.expansion_state.store(ExpandCollapseState_Expanded.0, Ordering::Release);
+            } else if condition == "uia_value_equals" {
+                assert_eq!(observed["valueMatches"], true);
+                assert_eq!(observed["valueObservation"]["readCompleted"], true);
+                assert_eq!(observed["valueObservation"]["rawState"], Value::Null);
+                assert!(!serde_json::to_string(&result).unwrap().contains("value-automation-observed"));
+                *fixture.state.value.lock().unwrap() = "value-automation-changed".into();
             } else if matches!(condition, "uia_onscreen" | "uia_offscreen") {
                 // Check the provider's flag, independent of actual screen coverage.
                 assert!(fixture.state.offscreen_reads.load(Ordering::Acquire) > offscreen_reads);
@@ -2080,6 +2455,9 @@ fn native_step_verifies_uia_state_and_replays_without_rereading() {
             assert_eq!(replay["data"]["conditionVerified"], true);
             assert_eq!(replay["evidence"]["stepsRun"], 0);
             assert_eq!(reads(), prior_reads, "{condition}");
+            if condition == "uia_value_equals" {
+                assert!(!serde_json::to_string(&replay).unwrap().contains("value-automation-observed"));
+            }
         }
     }));
     complete_acceptance_after_cleanup(outcome, || {
@@ -2161,6 +2539,37 @@ fn check_workflow_wait_binding(hash: &str, fixture: &Fixture) {
     let bound_replay = runtime.run_tool("workflow.run", &bound);
     let value_reads_after_replay = fixture.state.value_reads.load(Ordering::Acquire);
     *fixture.state.value.lock().unwrap() = original_value;
+    let original_value = std::mem::replace(&mut *fixture.state.value.lock().unwrap(), "value-workflow-observed😀".into());
+    let mut value_direct = json!({"idempotencyKey":"list-then-value-wait", "dryRun":true, "steps":[
+        {"tool":"window.list","arguments":{"windowHandleHash":hash}},
+        {"tool":"observe.waitFor","windowFromStep":0,"arguments":{
+            "condition":"uia_value_equals","expectedValue":"value-workflow-observed😀",
+            "query":{"nameExact":"uia-event-initial"},"timeoutMs":3000}}
+    ]});
+    let value_wait_reads_before = fixture.state.value_reads.load(Ordering::Acquire);
+    let value_direct_preview = runtime.run_tool("workflow.run", &value_direct);
+    let value_wait_reads_after_preview = fixture.state.value_reads.load(Ordering::Acquire);
+    value_direct["dryRun"] = json!(false);
+    let value_direct_result = runtime.run_tool("workflow.run", &value_direct);
+    let value_wait_reads_after = fixture.state.value_reads.load(Ordering::Acquire);
+    *fixture.state.value.lock().unwrap() = "value-workflow-changed".into();
+    value_direct["replayOnly"] = json!(true);
+    let value_direct_replay = runtime.run_tool("workflow.run", &value_direct);
+    let value_wait_reads_after_replay = fixture.state.value_reads.load(Ordering::Acquire);
+    *fixture.state.value.lock().unwrap() = "value-workflow-observed😀".into();
+    let value_session = runtime.run_tool("workflow.run", &json!({"idempotencyKey":"session-then-value-wait", "steps":[
+        source,
+        {"tool":"observe.start","windowFromStep":0,"arguments":{
+            "includeWindowSummary":false,"includeUiaEvents":true,"ttlMs":10000}},
+        {"tool":"observe.waitFor","sessionFromStep":1,"arguments":{
+            "condition":"uia_value_equals","expectedValue":"value-workflow-observed😀",
+            "query":{"nameExact":"uia-event-initial"},"timeoutMs":3000}},
+        {"tool":"observe.stop","sessionFromStep":1,"alwaysRun":true}
+    ]}));
+    if value_session["ok"] != true && let Some(id) = value_session["evidence"]["observationSessionIds"]["1"].as_str() {
+        runtime.run_tool("observe.stop", &json!({"sessionId":id}));
+    }
+    *fixture.state.value.lock().unwrap() = original_value;
     let audit = crate::audit::audit_log_path(runtime.env());
     let log = std::fs::read_to_string(&audit);
     if audit.exists() {
@@ -2181,6 +2590,25 @@ fn check_workflow_wait_binding(hash: &str, fixture: &Fixture) {
     assert_eq!(bound_replay["evidence"]["stepsRun"], 0);
     assert_eq!(value_reads_after_replay, value_reads_after);
     assert!(!log.as_ref().unwrap().contains("workflow-read-value"));
+    assert_eq!(value_direct_preview["ok"], true, "{value_direct_preview:?}");
+    assert_eq!(value_wait_reads_after_preview, value_wait_reads_before);
+    assert_eq!(value_direct_result["ok"], true, "{value_direct_result:?}");
+    let value_receipt = &value_direct_result["evidence"]["stepReceipts"]["1"];
+    assert_eq!(value_receipt["windowFromStep"], 0);
+    assert_eq!(value_receipt["result"]["evidence"]["conditionVerified"], true);
+    assert_eq!(value_receipt["result"]["evidence"]["valueMatches"], true);
+    assert!(value_wait_reads_after > value_wait_reads_before);
+    assert_eq!(value_direct_replay["ok"], true, "{value_direct_replay:?}");
+    assert_eq!(value_direct_replay["evidence"]["stepsRun"], 0);
+    assert_eq!(value_wait_reads_after_replay, value_wait_reads_after);
+    assert_eq!(value_session["ok"], true, "{value_session:?}");
+    assert_eq!(value_session["evidence"]["stepReceipts"]["2"]["sessionFromStep"], 1);
+    assert_eq!(value_session["evidence"]["stepReceipts"]["2"]["result"]["evidence"]["valueMatches"], true);
+    assert_eq!(value_session["data"]["observationStops"]["3"]["nativeHandlerRemovalAcknowledged"], true);
+    for receipt in [&value_direct_preview, &value_direct_result, &value_direct_replay, &value_session] {
+        assert!(!serde_json::to_string(receipt).unwrap().contains("value-workflow-observed"), "{receipt:?}");
+    }
+    assert!(!log.as_ref().unwrap().contains("value-workflow-observed"));
     assert_eq!(planned["ok"], true, "{planned:?}");
     assert_eq!(planned["data"]["windowBindings"], json!({"1":0}));
     assert_eq!(planned["evidence"]["stepsRun"], 0);

@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.66.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.67.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -255,6 +255,20 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 
 結果に `rangeValue` と `rangeValueObservation` を返します。一致は `conditionVerified=true` のみを設定し、入力、ウィンドウ復帰、画像取得は行わず、操作や因果関係を検証しません。ネイティブセッションでの待機、ワークフローのウィンドウ／セッション参照、および `automation.step.verify.expected`（`query.windowHandleHash` が必要）に対応します。再実行は過去の観測結果を返します。
 
+### コントロール値の完全一致を待つ
+
+フォームが非同期に更新された後、`observe.waitFor` で ValuePattern のテキストを待機します。画像取得や OCR は不要です。
+
+```json
+{"condition":"uia_value_equals","expectedValue":"Ready","windowHandleHash":"<windowHandleHash>","query":{"automationId":"StatusEntry"},"timeoutMs":3000,"evidenceLevel":"standard"}
+```
+
+この条件だけが `expectedValue` を受け付け、必須とします。最大 16384 Unicode スカラー値で、空文字列や空白だけの文字列も有効です。大文字小文字、空白、Unicode を正規化せず完全一致で比較します。各読み取りは確認済みの `IsPassword=false`、ValuePattern、および `GetCurrentPropertyValueEx(Value.Value, true)` からの厳密な `VT_BSTR` を要求します。失敗や未対応は空文字列ではなく、待機を停止します。完全な検索でコントロールがない場合や読み取れた値が異なる場合は待機を続けます。ウィンドウの同一性を失った結果は破棄し、期限後の一致は成功としません。
+
+クライアントは UIA から受信した VARIANT だけを検証します。`VT_EMPTY`、`VT_NULL`、null BSTR ポインター、文字列以外の型、読み取り失敗は通常のテキストとして扱いません。UIA は provider の null BSTR を割り当て済みの空 BSTR に正規化する場合があります。クライアントはその結果と空文字列を区別できないため、`expectedValue=""` に一致する場合があります。条件が確認するのは受信した値だけで、provider の元の表現ではありません。
+
+結果は `valueMatches`（`true`、`false`、`null`）と `valueObservation` 診断だけを返し、`rawState=null` です。応答、レシート、監査メタデータは実際の値と期待するテキストを含みませんが、`expectedValue` は plan ID に反映されます。一致は `conditionVerified=true` とし、`verified=false`、`dispatched=false` を維持し、先行操作との因果関係を証明しません。入力、フォーカス設定、画像取得、フォールバックは行いません。ネイティブセッションは値変更通知を起床の契機とし、定期的な独立読み取りも行います。ワークフローのウィンドウ／セッション参照と `automation.step.verify.expected`（`query.windowHandleHash` が必要、セッション不可）に対応します。再実行は過去の観測結果を返し、読み取りを繰り返しません。
+
 ### 同じワークフローで解決・操作・読み取りを行う
 
 `workflow.run` を有効にした後、`targetFromStep` で先行する `target.resolve` の ID を `target.read`、`target.preview`、`screenshot.capture` または `action.interact` に渡せます。次の例をプレビューし、実行時は `dryRun` を `false` にします。ウィンドウハッシュと AutomationId は実際の値に置き換えてください。
@@ -401,7 +415,7 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 }
 ```
 
-この参照を利用できる条件は `uia_present`、`uia_absent`、`uia_toggle_state`、`uia_expansion_state`、`uia_range_value`、`uia_enabled`、`uia_disabled`、`uia_onscreen`、`uia_offscreen`、`uia_selected`、`uia_unselected` です。待機時のウィンドウハッシュは省略するか、開始時と同じ値を指定します。`eventFallbackMs` は `intervalMs` 以上に設定します。待機に失敗しても `alwaysRun: true` によりセッションの停止を試みます。結果は `evidence.observationStops` で確認できます。
+この参照を利用できる条件は `uia_present`、`uia_absent`、`uia_toggle_state`、`uia_expansion_state`、`uia_range_value`、`uia_value_equals`、`uia_enabled`、`uia_disabled`、`uia_onscreen`、`uia_offscreen`、`uia_selected`、`uia_unselected` です。待機時のウィンドウハッシュは省略するか、開始時と同じ値を指定します。`eventFallbackMs` は `intervalMs` 以上に設定します。待機に失敗しても `alwaysRun: true` によりセッションの停止を試みます。結果は `evidence.observationStops` で確認できます。
 
 「保存」ボタンが表示されてもまだ使えない場合は、待機ステップの `condition` を `uia_enabled` に変更します。無効になるまで待つ場合は `uia_disabled` を指定します。どちらもウィンドウまたはネイティブセッションと、`automationId` や `nameExact` などのコントロールセレクターが必要です。セッションがない場合、`observe.waitFor` は対象ウィンドウをポーリングします。コントロールが見つからない場合は待機を続け、プロパティを取得できない場合はエラーを返します。読み取り結果は `evidence.isEnabled` と `evidence.enabledObservation` に残ります。一致は取得時の状態だけを示し、クリックの実行や保存の成功は確認しません。
 
@@ -452,7 +466,7 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 
 一致するコントロールの出現を待つには `uia_present`、検索が完了して一致がないことを確認するには `uia_absent` を指定します。例えば、進捗バーの `automationId` と `uia_absent` を組み合わせると、バーが消えるまで待機できます。対象ウィンドウの消失やツリーの読み取り失敗は不在の証明になりません。
 
-無効になるのを待つ場合は `uia_disabled`、トグル状態を待つ場合は `uia_toggle_state` と `expectedToggleState`（`on`、`off`、`indeterminate`）を指定します。`uia_onscreen`、`uia_offscreen`、`uia_selected`、`uia_unselected`、`uia_expansion_state` も指定でき、展開状態には `expectedExpansionState` が必要です。`uia_range_value` には前述の数値境界を指定できます。`verify.expected` 内のすべての UIA 条件に `query.windowHandleHash` とコントロールセレクターが必要です。セッションを使わずにポーリングし、入力、画面取得、ウィンドウの復帰は行いません。見つからないコントロールを無効とは判定しません。
+無効になるのを待つ場合は `uia_disabled`、トグル状態を待つ場合は `uia_toggle_state` と `expectedToggleState`（`on`、`off`、`indeterminate`）を指定します。`uia_onscreen`、`uia_offscreen`、`uia_selected`、`uia_unselected`、`uia_expansion_state` も指定でき、展開状態には `expectedExpansionState` が必要です。`uia_range_value` には前述の数値境界を指定でき、`uia_value_equals` には前述の `expectedValue` が必要です。`verify.expected` 内のすべての UIA 条件に `query.windowHandleHash` とコントロールセレクターが必要です。セッションを使わずにポーリングし、入力、画面取得、ウィンドウの復帰は行いません。見つからないコントロールを無効とは判定しません。
 
 待機は最大 4 ステップのうち 1 ステップを使い、操作と任意のプレビューの後、任意の画面取得の前に実行されます。タイムアウトすると画面取得は行いません。`evidence.conditionResult` と `actionResult` は別々に確認してください。`conditionVerified: true` は観測時の状態を示し、操作との因果関係は証明しません。再生時は過去の結果を返します。操作が送信された可能性がある場合、同じ条件で `observe.waitFor` のみを再試行します。
 

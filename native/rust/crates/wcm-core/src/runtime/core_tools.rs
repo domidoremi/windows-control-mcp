@@ -260,6 +260,7 @@ struct WaitCondition<'a> {
     condition: &'a str,
     expected_toggle_state: &'a str,
     expected_expansion_state: &'a str,
+    expected_value: &'a str,
     range_bounds: Value,
     query: JsonObject,
     frame_region: Option<screenshot::CaptureRegion>,
@@ -282,7 +283,7 @@ pub(super) fn frame_wait_region(query: &JsonObject) -> Result<Option<screenshot:
 }
 
 pub(super) fn native_wait_condition(condition: &str) -> bool {
-    matches!(condition, "uia_present" | "uia_absent" | "uia_toggle_state" | "uia_expansion_state" | "uia_range_value") || boolean_wait_state(condition).is_some()
+    matches!(condition, "uia_present" | "uia_absent" | "uia_toggle_state" | "uia_expansion_state" | "uia_range_value" | "uia_value_equals") || boolean_wait_state(condition).is_some()
 }
 
 fn boolean_wait_state(condition: &str) -> Option<(uia::StateProperty, bool)> {
@@ -1806,6 +1807,7 @@ impl Runtime {
                 "condition"
                     | "expectedToggleState"
                     | "expectedExpansionState"
+                    | "expectedValue"
                     | "minimumRangeValue"
                     | "maximumRangeValue"
                     | "sessionId"
@@ -1889,6 +1891,11 @@ impl Runtime {
             return self.wait_validation_failure(tool, started_at, &error.input_path,
                 "wait_range_bounds_invalid", &error.message);
         }
+        if let Err(error) = crate::plan::validate_value_wait(args) {
+            return self.wait_validation_failure(tool, started_at, &error.input_path,
+                "wait_expected_value_invalid", &error.message);
+        }
+        let expected_value = args.get("expectedValue").and_then(Value::as_str).unwrap_or("");
         let mut range_bounds = JsonObject::new();
         for key in ["minimumRangeValue", "maximumRangeValue"] {
             if let Some(value) = args.get(key) {
@@ -1981,7 +1988,7 @@ impl Runtime {
             }
         }
         let boolean_wait = boolean_wait_state(condition).is_some();
-        let control_wait = boolean_wait || matches!(condition, "uia_expansion_state" | "uia_range_value");
+        let control_wait = boolean_wait || matches!(condition, "uia_expansion_state" | "uia_range_value" | "uia_value_equals");
         if native_wait_condition(condition) && (control_wait || args.contains_key("query")) {
             let schema = if control_wait {
                 &crate::catalog::UIA_CONTROL_QUERY_SCHEMA
@@ -2022,7 +2029,7 @@ impl Runtime {
         }
         let mut result = self.observe_wait_for_condition(
             tool, started_at,
-            WaitCondition { condition, expected_toggle_state, expected_expansion_state, range_bounds, query, frame_region, timeout_ms, min_change_ratio, channel_threshold },
+            WaitCondition { condition, expected_toggle_state, expected_expansion_state, expected_value, range_bounds, query, frame_region, timeout_ms, min_change_ratio, channel_threshold },
             &mut pacer,
         );
         // A provider can fail before a baseline or comparison supplies the region.
@@ -2120,7 +2127,7 @@ impl Runtime {
                 started_at,
                 "$.sessionId",
                 "wait_session_condition_unsupported",
-                "sessionId supports uia_present, uia_absent, uia_toggle_state, uia_expansion_state, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected and uia_unselected only.",
+                "sessionId supports uia_present, uia_absent, uia_toggle_state, uia_expansion_state, uia_range_value, uia_value_equals, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected and uia_unselected only.",
             ));
         }
         if fallback_ms < interval_ms {
@@ -2180,7 +2187,7 @@ impl Runtime {
         &self, tool: &ToolDefinition, started_at: i64,
         parameters: WaitCondition<'_>, pacer: &mut WaitPacer,
     ) -> JsonObject {
-        let WaitCondition { condition, expected_toggle_state, expected_expansion_state, range_bounds, query, frame_region, timeout_ms, min_change_ratio, channel_threshold } = parameters;
+        let WaitCondition { condition, expected_toggle_state, expected_expansion_state, expected_value, range_bounds, query, frame_region, timeout_ms, min_change_ratio, channel_threshold } = parameters;
         let window_hash = query.get("windowHandleHash").and_then(Value::as_str)
             .unwrap_or("").to_string();
 
@@ -2290,6 +2297,7 @@ impl Runtime {
                 "uia_toggle_state" => Some((uia::StateProperty::Toggle, json!(expected_toggle_state))),
                 "uia_expansion_state" => Some((uia::StateProperty::Expansion, json!(expected_expansion_state))),
                 "uia_range_value" => Some((uia::StateProperty::RangeValue, range_bounds.clone())),
+                "uia_value_equals" => Some((uia::StateProperty::ValueEquals, json!(true))),
                 _ => boolean_wait_state(condition).map(|(property, expected)| (property, json!(expected))),
             };
             loop {
@@ -2316,6 +2324,8 @@ impl Runtime {
                     "uia_present" | "uia_absent" => uia_reader.find(&query, timeout_ms.min(800))
                         .and_then(uia_wait_observation),
                     "window_present" | "window_absent" => find_matching_window(&query),
+                    "uia_value_equals" => uia_reader.value_equals(&query, expected_value, timeout_ms.min(800))
+                        .and_then(uia_wait_observation),
                     _ => {
                         let Some((property, _)) = &state else {
                             return self.validation_failure(tool, started_at, "Unsupported wait condition provider.");
@@ -3421,6 +3431,7 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
         "expectedToggleState", "toggleState", "toggleStateObservation",
         "expectedExpansionState", "expansionState", "expansionStateObservation",
         "minimumRangeValue", "maximumRangeValue", "rangeValue", "rangeValueObservation",
+        "valueMatches", "valueObservation",
         "isEnabled", "enabledObservation", "isOffscreen", "offscreenObservation", "isSelected", "selectedObservation",
         "uiaStateIdentityScope", "uiaStateIdentityPhase", "uiaStateIdentityMatched",
         "captureError", "captureDegradedReason",
@@ -3867,6 +3878,81 @@ pub(crate) fn diff_window_summaries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn value_wait_validates_expectation_and_control_before_session_lookup() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for value in [None, Some(Value::Null), Some(json!(true)), Some(json!(17)), Some(json!("🦀".repeat(16385)))] {
+            let mut args = json!({"condition":"uia_value_equals","sessionId":"must-not-be-read"});
+            if let Some(value) = value { args["expectedValue"] = value; }
+            let result = runtime.run_tool("observe.waitFor", &args);
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["evidence"]["inputPath"], "$.expectedValue");
+            assert_eq!(result["evidence"]["attempts"], 0);
+            assert!(!serde_json::to_string(&result).unwrap().contains("🦀"));
+            for key in ["captureAttempted", "minimizedWakeAttempted", "dispatched", "conditionVerified", "verified"] {
+                assert_eq!(result["evidence"][key], false);
+            }
+        }
+        for condition in ["uia_enabled", "uia_range_value", "window_present"] {
+            let mut args = json!({"condition":condition,"expectedValue":"private-value-sentinel","sessionId":"must-not-be-read"});
+            if condition == "uia_range_value" { args["minimumRangeValue"] = json!(0); }
+            let result = runtime.run_tool("observe.waitFor", &args);
+            assert_eq!(result["evidence"]["inputPath"], "$.expectedValue");
+            assert_eq!(result["evidence"]["attempts"], 0);
+            assert!(!serde_json::to_string(&result).unwrap().contains("private-value-sentinel"));
+        }
+        for expected in ["", "  ", "🦀"] {
+            let result = runtime.run_tool("observe.waitFor", &json!({
+                "condition":"uia_value_equals","expectedValue":expected,"sessionId":"must-not-be-read",
+                "query":{"index":0}
+            }));
+            assert_eq!(result["evidence"]["inputPath"], "$.query");
+            assert_eq!(result["evidence"]["attempts"], 0);
+        }
+    }
+
+    #[test]
+    fn value_wait_retains_only_comparison_and_observation_diagnostics() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        for value in [json!(true), json!(false), Value::Null] {
+            let payload = json!({"valueMatches":value,
+                "valueObservation":{"readAttempted":true,"readCompleted":true,"rawState":null},
+                "uiaStateIdentityMatched":true,"dispatched":false,"verified":false,"visualChangeObserved":null});
+            let (matched, retained) = evaluate_state_observation(uia::StateProperty::ValueEquals, &json!(true),
+                Ok(payload.as_object().unwrap().clone())).unwrap();
+            assert_eq!(matched, value == json!(true));
+            assert_eq!(retained, *payload.as_object().unwrap());
+            if !matched { continue; }
+            let result = runtime.wait_for_matched(&tool, now_ms(), "uia_value_equals", 1, Instant::now(), retained);
+            for level in ["summary", "standard", "debug"] {
+                let filtered = crate::result::apply_evidence_level(result.clone(), Some(level), None);
+                for section in ["data", "evidence"] {
+                    if section == "data" && level == "summary" { continue; }
+                    assert_eq!(filtered[section]["conditionVerified"], true);
+                    assert_eq!(filtered[section]["verified"], false);
+                    assert_eq!(filtered[section]["dispatched"], false);
+                    assert_eq!(filtered[section]["valueMatches"], true);
+                    assert_eq!(filtered[section]["valueObservation"]["rawState"], Value::Null);
+                    assert!(filtered[section].get("expectedValue").is_none());
+                    assert!(filtered[section].get("value").is_none());
+                }
+            }
+        }
+        for (code, completed, status, can_continue) in [
+            ("target_not_found", true, "not_found", true),
+            ("target_not_found", false, "not_found", false),
+            ("provider_unavailable", false, "unavailable", false),
+            ("stale_target", false, "unavailable", false),
+        ] {
+            let payload = json!({"observationCompleted":completed,"observationStatus":status});
+            let error = crate::providers::ProviderError::new(code, "Unreadable", payload.as_object().unwrap().clone());
+            let result = evaluate_state_observation(uia::StateProperty::ValueEquals, &json!(true), Err(error));
+            assert_eq!(result.is_ok(), can_continue);
+            if let Ok((matched, _)) = result { assert!(!matched); }
+        }
+    }
 
     #[test]
     fn range_wait_validates_bounds_and_control_before_session_lookup() {

@@ -10,6 +10,20 @@ use crate::types::JsonObject;
 
 pub const WORKFLOW_MAX_STEPS: usize = 20;
 
+pub(crate) fn validate_value_wait(args: &JsonObject) -> Result<(), AutomationPlanError> {
+    let value_wait = args.get("condition").and_then(Value::as_str) == Some("uia_value_equals");
+    match args.get("expectedValue") {
+        Some(_) if !value_wait => Err(AutomationPlanError::new("$.expectedValue",
+            "expectedValue is supported only for condition=uia_value_equals.")),
+        Some(Value::String(value)) if value.chars().count() <= 16384 => Ok(()),
+        Some(_) => Err(AutomationPlanError::new("$.expectedValue",
+            "expectedValue must be a string of at most 16384 Unicode scalar values.")),
+        None if value_wait => Err(AutomationPlanError::new("$.expectedValue",
+            "uia_value_equals requires expectedValue.")),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn validate_range_wait(args: &JsonObject) -> Result<(), AutomationPlanError> {
     let range_wait = args.get("condition").and_then(Value::as_str) == Some("uia_range_value");
     for field in ["minimumRangeValue", "maximumRangeValue"] {
@@ -896,10 +910,13 @@ pub fn build_automation_plan_checked(
             if let Some(issue) = validate_against_schema(expected, &EXPECTED_CONDITION_SCHEMA, "$.verify.expected") {
                 return Err(AutomationPlanError::new(
                     issue.path,
-                    "Use a nonempty window query for window_present/window_absent. For UIA conditions supply query.windowHandleHash and a control selector; supply expectedToggleState only for uia_toggle_state, expectedExpansionState only for uia_expansion_state, and at least one minimumRangeValue/maximumRangeValue bound only for uia_range_value.",
+                    "Use a nonempty window query for window_present/window_absent. For UIA conditions supply query.windowHandleHash and a control selector; supply expectedToggleState only for uia_toggle_state, expectedExpansionState only for uia_expansion_state, at least one minimumRangeValue/maximumRangeValue bound only for uia_range_value, and expectedValue only for uia_value_equals.",
                 ));
             }
             let expected_args = expected.as_object().unwrap();
+            validate_value_wait(expected_args).map_err(|error| AutomationPlanError::new(
+                format!("$.verify.expected{}", error.input_path.trim_start_matches('$')), error.message,
+            ))?;
             validate_range_wait(expected_args).map_err(|error| AutomationPlanError::new(
                 format!("$.verify.expected{}", error.input_path.trim_start_matches('$')), error.message,
             ))?;
@@ -1882,6 +1899,55 @@ mod tests {
         }
         args["verify"]["screenshot"] = json!(true);
         assert_eq!(build(&args).unwrap().exceeded_budget_field(), Some("$.budget.maxSteps"));
+    }
+
+    #[test]
+    fn value_wait_validation_preserves_empty_unicode_and_excludes_other_conditions() {
+        for expected in [String::new(), " \t\n".into(), "中文🪟".repeat(5461), "🪟".repeat(16384)] {
+            assert!(validate_value_wait(json!({
+                "condition":"uia_value_equals", "expectedValue":expected
+            }).as_object().unwrap()).is_ok());
+        }
+        for args in [
+            json!({"condition":"uia_value_equals"}),
+            json!({"condition":"uia_value_equals","expectedValue":null}),
+            json!({"condition":"uia_value_equals","expectedValue":false}),
+            json!({"condition":"uia_value_equals","expectedValue":"🪟".repeat(16385)}),
+            json!({"condition":"uia_present","expectedValue":""}),
+            json!({"expectedValue":"fixture-private-expected"}),
+        ] {
+            let error = validate_value_wait(args.as_object().unwrap()).unwrap_err();
+            assert_eq!(error.input_path, "$.expectedValue");
+            assert!(!error.message.contains("fixture-private-expected"));
+        }
+        assert!(validate_value_wait(json!({"condition":"uia_enabled"}).as_object().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn automation_plan_binds_exact_value_expectations_before_actions() {
+        let mut args = json!({
+            "resolve":{"kind":"point","bounds":{"left":1,"top":1,"width":0,"height":0}},
+            "action":{"type":"click"},
+            "verify":{"expected":{"condition":"uia_value_equals","expectedValue":"",
+                "query":{"windowHandleHash":"fixture","automationId":"entry"}}}
+        });
+        let build = |args: &Value| build_automation_plan_checked(args.as_object().unwrap());
+        let mut ids = HashSet::new();
+        for expected in ["", " ", "Save", "save", "中文🪟", "é", "e\u{301}"] {
+            args["verify"]["expected"]["expectedValue"] = json!(expected);
+            let plan = build(&args).unwrap();
+            assert_eq!(plan.planned_tools, ["target.resolve", "action.click", "observe.waitFor"]);
+            assert_eq!(plan.planned_screenshots, 0);
+            assert_eq!(plan.expected_window.as_ref().unwrap()["expectedValue"], expected);
+            assert!(ids.insert(plan.current_plan_id));
+        }
+        for invalid in [Value::Null, json!(false), json!("🪟".repeat(16385))] {
+            args["verify"]["expected"]["expectedValue"] = invalid;
+            assert_eq!(build(&args).unwrap_err().input_path, "$.verify.expected.expectedValue");
+        }
+        args["verify"]["expected"]["expectedValue"] = json!("");
+        args["verify"]["expected"]["condition"] = json!("uia_enabled");
+        assert_eq!(build(&args).unwrap_err().input_path, "$.verify.expected.expectedValue");
     }
 
     #[test]
