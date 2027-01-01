@@ -48,6 +48,10 @@ fn main() {
             assert_eq!(args.len(), 1);
             windows_test::scroll_into_view_fixture();
         }
+        Some("--scroll-state-fixture") => {
+            assert_eq!(args.len(), 1);
+            windows_test::scroll_state_fixture();
+        }
         Some("--physical-cursor-fixture") => windows_test::cursor_fixture(),
         Some("--frame-comparison-fixture") => {
             assert_eq!(args.len(), 1);
@@ -2388,6 +2392,192 @@ $window.Add_ContentRendered({
             "cleanupVerified":true, "foregroundPreserved":true, "cursorPreserved":true}));
     }
 
+    pub(super) fn scroll_state_fixture() {
+        let script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class ScrollStateDesktop {
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern IntPtr GetThreadDesktop(uint id);
+    [DllImport("user32.dll")] public static extern bool GetUserObjectInformationW(IntPtr h, int index, out int value, uint size, IntPtr needed);
+}
+'@
+$desk = [ScrollStateDesktop]::GetThreadDesktop([ScrollStateDesktop]::GetCurrentThreadId())
+$inputDesktop = 1
+if ($desk -eq [IntPtr]::Zero -or -not [ScrollStateDesktop]::GetUserObjectInformationW($desk, 6, [ref]$inputDesktop, 4, [IntPtr]::Zero) -or $inputDesktop -ne 0) {
+    throw 'Scroll state fixture requires a non-input desktop.'
+}
+Add-Type -AssemblyName PresentationFramework
+$window = [System.Windows.Window]::new()
+$window.Title = 'Wcm scroll state preparing'
+$window.Width = 400; $window.Height = 320; $window.ShowActivated = $false
+$panel = [System.Windows.Controls.DockPanel]::new()
+$script:probe = [System.Windows.Controls.TextBox]::new()
+$script:probe.IsReadOnly = $true; $script:probe.Height = 24
+[System.Windows.Automation.AutomationProperties]::SetAutomationId($script:probe, 'ScrollStateProbe')
+[System.Windows.Controls.DockPanel]::SetDock($script:probe, [System.Windows.Controls.Dock]::Bottom)
+[void]$panel.Children.Add($script:probe)
+$script:selectionBox = [System.Windows.Controls.TextBox]::new()
+$script:selectionBox.Text = 'fixture selected text'; $script:selectionBox.IsReadOnly = $true
+[System.Windows.Controls.DockPanel]::SetDock($script:selectionBox, [System.Windows.Controls.Dock]::Bottom)
+[void]$panel.Children.Add($script:selectionBox)
+$end = [System.Windows.Controls.Button]::new()
+$end.Content = 'Fixture move to end'
+[System.Windows.Automation.AutomationProperties]::SetAutomationId($end, 'ScrollStateEnd')
+[System.Windows.Controls.DockPanel]::SetDock($end, [System.Windows.Controls.Dock]::Bottom)
+[void]$panel.Children.Add($end)
+$script:viewer = [System.Windows.Controls.ScrollViewer]::new()
+$script:viewer.HorizontalScrollBarVisibility = [System.Windows.Controls.ScrollBarVisibility]::Visible
+$script:viewer.VerticalScrollBarVisibility = [System.Windows.Controls.ScrollBarVisibility]::Visible
+$content = [System.Windows.Controls.Border]::new()
+$content.Width = 2000; $content.Height = 1400
+$script:viewer.Content = $content
+[System.Windows.Automation.AutomationProperties]::SetAutomationId($script:viewer, 'ScrollStateViewer')
+[void]$panel.Children.Add($script:viewer)
+$window.Content = $panel
+$script:transitioning = $true
+function script:Update-ScrollStateProbe {
+    if ($script:transitioning) { return }
+    if ($script:viewer.HorizontalOffset -ne $script:expectedHorizontal -or $script:viewer.VerticalOffset -ne $script:expectedVertical) { $script:scrollChanged = $true }
+    if (-not [object]::ReferenceEquals([System.Windows.Input.Keyboard]::FocusedElement, $script:expectedFocus)) { $script:focusChanged = $true }
+    if ($script:selectionBox.SelectionStart -ne 8 -or $script:selectionBox.SelectionLength -ne 8) { $script:selectionChanged = $true }
+    $script:probe.Text = '{0};scroll={1};focus={2};selection={3}' -f $script:stage, $script:scrollChanged, $script:focusChanged, $script:selectionChanged
+}
+function script:Start-ScrollStateSample($stage) {
+    $script:stage = $stage
+    $script:expectedHorizontal = $script:viewer.HorizontalOffset
+    $script:expectedVertical = $script:viewer.VerticalOffset
+    $script:expectedFocus = [System.Windows.Input.Keyboard]::FocusedElement
+    $script:scrollChanged = $false; $script:focusChanged = $false; $script:selectionChanged = $false
+    $script:transitioning = $false
+    Update-ScrollStateProbe
+}
+$script:viewer.Add_ScrollChanged({ Update-ScrollStateProbe })
+$script:selectionBox.Add_SelectionChanged({ Update-ScrollStateProbe })
+$window.Add_GotKeyboardFocus({ Update-ScrollStateProbe })
+$window.Add_LostKeyboardFocus({ Update-ScrollStateProbe })
+$end.Add_Click({
+    $script:transitioning = $true
+    $script:viewer.ScrollToHorizontalOffset($script:viewer.ScrollableWidth)
+    $script:viewer.ScrollToVerticalOffset($script:viewer.ScrollableHeight)
+    $window.UpdateLayout()
+    [void]$window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::ContextIdle, [Action]{ Start-ScrollStateSample 'end' })
+})
+$window.Add_ContentRendered({
+    $window.UpdateLayout()
+    if ($script:viewer.ScrollableWidth -le 0 -or $script:viewer.ScrollableHeight -le 0) { throw 'Both fixture axes must scroll.' }
+    $script:selectionBox.Select(8, 8)
+    Start-ScrollStateSample 'start'
+    $window.Title = 'Wcm owned worker fixture ready'
+})
+[void]$window.ShowDialog()
+"#;
+        let encoded = STANDARD.encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        let powershell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|directory| directory.join("pwsh.exe"))
+            .find(|path| path.is_file()).expect("Scroll state fixture requires PowerShell 7 with WPF on PATH");
+        let before = SessionEndpoint::capture();
+        let OwnedFixture { runtime, id, hash, desktop, .. } = start_owned_fixture_executable(
+            &powershell, &["-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", &encoded], Duration::from_secs(15), 1024);
+        let session = owned_session_guard(&runtime, &id);
+        let raw_desktop = desktop.0.0 as isize;
+        let reader = thread::spawn(move || {
+            let desk = HDESK(raw_desktop as *mut _);
+            unsafe { SetThreadDesktop(desk) }.unwrap();
+            assert_eq!(unsafe { GetThreadDesktop(GetCurrentThreadId()) }.unwrap(), desk);
+            let mut env = RuntimeEnv::new();
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT".into(), "0".into());
+            let runtime = Runtime::new(env);
+            let resolve = |automation_id: &str| {
+                let result = runtime.run_tool("target.resolve", &json!({"kind":"uia",
+                    "query":{"windowHandleHash":hash,"automationId":automation_id}}));
+                assert_eq!(result["ok"], true, "{result:?}");
+                result["data"]["targetId"].as_str().unwrap().to_owned()
+            };
+            let viewer = resolve("ScrollStateViewer");
+            let probe = resolve("ScrollStateProbe");
+            let end = resolve("ScrollStateEnd");
+            let probe_text = || {
+                let result = runtime.run_tool("target.read", &json!({"targetId":probe,"includeValue":true,"evidenceLevel":"standard"}));
+                assert_eq!(result["ok"], true, "{result:?}");
+                result["data"]["values"][0]["text"].as_str().unwrap().to_owned()
+            };
+            assert_eq!(probe_text(), "start;scroll=False;focus=False;selection=False");
+            let omitted = runtime.run_tool("target.read", &json!({"targetId":viewer}));
+            assert_eq!(omitted["ok"], true, "{omitted:?}");
+            assert_eq!(omitted["data"]["scrollObservation"], "not_requested");
+            assert_eq!(omitted["data"]["scrollReadAttempted"], false);
+            assert!(omitted["data"].get("scrollValues").is_none());
+            let read = |percent: f64, at_end: bool| {
+                let result = runtime.run_tool("target.read", &json!({"targetId":viewer,"includeScroll":true,"evidenceLevel":"standard"}));
+                assert_eq!(result["ok"], true, "{result:?}");
+                assert_eq!(result["data"]["scrollObservation"], "observed");
+                assert_eq!(result["data"]["scrollReadAttempted"], true);
+                assert_eq!(result["data"]["uiaReadIdentityMatched"], true);
+                let sample = &result["data"]["scrollValues"][0];
+                for axis in ["horizontal","vertical"] {
+                    assert_eq!(sample[format!("{axis}Scrollable")], true);
+                    assert!((sample[format!("{axis}Percent")].as_f64().unwrap() - percent).abs() < 0.000001, "{sample}");
+                    assert_eq!(sample[format!("{axis}AtStart")], !at_end);
+                    assert_eq!(sample[format!("{axis}AtEnd")], at_end);
+                    let size = sample[format!("{axis}ViewSize")].as_f64().unwrap();
+                    assert!(size > 0.0 && size < 100.0, "{sample}");
+                }
+                assert_eq!(result["evidence"]["dispatched"], false);
+                assert!(result["evidence"].get("scrollValues").is_none());
+                let summary = wcm_core::result::apply_evidence_level(result, None, None);
+                assert_eq!(summary["summary"]["scrollValuesCount"], 1);
+                let serialized = serde_json::to_string(&summary).unwrap();
+                for key in ["horizontalPercent","verticalPercent","horizontalAtStart","verticalAtEnd"] { assert!(!serialized.contains(key)); }
+            };
+            read(0.0, false);
+            let workflow = json!({"idempotencyKey":"owned-scroll-state","steps":[
+                {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":hash,"query":{"automationId":"ScrollStateViewer"}}},
+                {"tool":"target.read","targetFromStep":0,"arguments":{"includeScroll":true}}
+            ]});
+            let fresh = runtime.run_tool("workflow.run", &workflow);
+            assert_eq!(fresh["ok"], true, "{fresh:?}");
+            assert_eq!(fresh["evidence"]["stepsRun"], 2);
+            let serialized = serde_json::to_string(&fresh).unwrap();
+            for key in ["scrollValues","horizontalPercent","verticalPercent","verticalAtEnd"] { assert!(!serialized.contains(&format!("\"{key}\""))); }
+            assert_eq!(probe_text(), "start;scroll=False;focus=False;selection=False");
+            let moved = runtime.run_tool("action.interact", &json!({"targetId":end,"action":"click","executionMode":"semantic"}));
+            assert_eq!(moved["ok"], true, "{moved:?}");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let observed = probe_text();
+                if observed == "end;scroll=False;focus=False;selection=False" { break; }
+                assert!(Instant::now() < deadline, "Fixture did not reach end state: {observed}");
+                thread::sleep(Duration::from_millis(20));
+            }
+            read(100.0, true);
+            let replay = runtime.run_tool("workflow.run", &workflow);
+            assert_eq!(replay["ok"], true, "{replay:?}");
+            assert_eq!(replay["data"]["replayed"], true);
+            assert_eq!(replay["evidence"]["stepsRun"], 0);
+            let serialized = serde_json::to_string(&replay).unwrap();
+            for key in ["scrollValues","horizontalPercent","verticalPercent","verticalAtEnd"] { assert!(!serialized.contains(&format!("\"{key}\""))); }
+            read(100.0, true);
+            assert_eq!(probe_text(), "end;scroll=False;focus=False;selection=False");
+        });
+        let outcome = reader.join();
+        desktop.close();
+        let closed = session.close();
+        let after = SessionEndpoint::capture();
+        outcome.unwrap();
+        assert_eq!(closed["data"]["processCleanupVerified"], true);
+        assert_eq!(closed["data"]["workerCleanup"]["workerExitObserved"], true);
+        assert_eq!(closed["data"]["workerCleanup"]["workerIoReleased"], true);
+        assert_eq!(before.foreground.zip(after.foreground).map(|(a,b)| a == b), Some(true));
+        assert_eq!(before.cursor.zip(after.cursor).map(|(a,b)| a == b), Some(true));
+        println!("scroll-state={}", json!({"scrollStateCasesPassed":3,"scrollStateReplaySkippedRead":true,
+            "scrollPreserved":true,"focusPreserved":true,"selectionPreserved":true,
+            "cleanupVerified":true,"foregroundPreserved":true,"cursorPreserved":true}));
+    }
+
     pub(super) fn scroll_into_view_fixture() {
         // Keep every item realized so the offscreen target can be resolved before
         // scrolling. WPF supplies ScrollItemPattern; no custom provider is used.
@@ -2945,6 +3135,7 @@ $window.Add_ContentRendered({
 
     pub(super) fn acceptance() {
         document_readback_fixture();
+        scroll_state_fixture();
         scroll_into_view_fixture();
         let foreground_before = unsafe { GetForegroundWindow() }.0 as isize;
         assert_ne!(foreground_before, 0, "independent foreground sample unavailable");
