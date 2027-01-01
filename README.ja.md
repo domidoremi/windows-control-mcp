@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.67.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.68.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -195,7 +195,7 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 
 ## 変更前にコントロールの状態を読む
 
-`target.resolve` がウィンドウ範囲の UIA `targetId` を返した後、`target.read` に `{"targetId":"<targetId>"}` を渡すと、`isEnabled`、`isOffscreen`、`isReadOnly`、`isSelected`、`toggleState` を取得できます。未対応または読み取り不能な属性は `false` ではなく `null` です。これは現在の状態の読み取りです。`target.preview` は引き続きキャッシュのみを読みます。座標、画像、OCR、DOM、デスクトップ全体の対象は非対応です。
+`target.resolve` がウィンドウ範囲の UIA `targetId` を返した後、`target.read` に `{"targetId":"<targetId>"}` を渡すと、`isEnabled`、`isOffscreen`、`isReadOnly`、`isSelected`、`toggleState` を取得できます。未対応または読み取り不能な属性は `false` ではなく `null` です。これは現在の状態の読み取りです。`target.preview` は引き続きキャッシュのみを読みます。DOM は下記のフォーム状態の読み取りに対応します。座標、画像、OCR、デスクトップ全体の対象は非対応です。
 
 入力値を読む場合は `{"targetId":"<targetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}` を明示します。非パスワードと確認できた場合のみ ValuePattern の本文を `data.values[0].text` に返します。`valueObservation`、`valueLength`（Unicode スカラー数）、`valueTruncated` を確認してください。空文字の取得成功と値の取得不能は区別されます。既定の要約とワークフローのレシートは本文を含みません。`maxChars` は 1–16384、既定値は 4096 です。
 
@@ -204,6 +204,18 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 文書本文を読む場合は `{"targetId":"<targetId>","includeText":true,"maxChars":4096,"evidenceLevel":"standard"}` を明示します。`includeText` は既定で `false`、`includeValue` とは独立です。保護されていないと確認した後、TextPattern の `DocumentRange` のみを読み、`data.texts[0].text` に返します。`textObservation` は `not_requested`、`observed`、`unsupported_pattern`、`protected_control`、`protection_unknown`、`read_failed` を返します。`textReadAttempted` は DocumentRange 読み取りの開始を示します。未対応の場合、別の本文ソースにはフォールバックしません。
 
 `textReturnedChars` は返された Unicode スカラー数、`textTruncated` は `maxChars` を超えるサンプルの検出を示します。取得できない場合は両方とも `null` です。有限 UTF-16 予算と追加スカラーのプローブを使用し、全文長は報告しません。空文書の取得成功は `""` を返します。本文は要約、evidence、ワークフロー・リプレイのレシートには入りません。DocumentRange はヘッダー、脚注、注釈などを含まない場合があります。
+
+### DOM フォームの状態を読み取る
+
+`target.resolve(kind="dom")` が返す `targetId` に対して、`target.read` は現在の `isEnabled`、`isReadOnly`、`isSelected`、`toggleState` を読み取ります。未対応属性は null、`isOffscreen` と `expansionState` は常に null です。各読み取りはキャッシュされたページの WebSocket エンドポイントと selector/text/role を再検索します。`identitySemantics="locator_requery"` は呼び出し間で同じ DOM ノードが保持されたことを保証しません。対象消失、接続失敗、スクリプト例外では停止し、別ページやキャッシュ状態へフォールバックしません。
+
+```json
+{"targetId":"<domTargetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}
+```
+
+値は明示的な要求時のみ読み取ります。対象は textarea または `input type="text"` で、いずれも `autocomplete` が空・`on`・`off` の場合に限定します。他の入力型や自動入力の意味を持つ項目から値を返しません。空文字の取得成功は有効です。Unicode スカラー数で制限した本文は `data.values[0].text` のみに返し、evidence・要約・ワークフローのレシートには含めません。DOM は `includeText=true` と `includeRangeValue=true` をページへのアクセス前に拒否します。
+
+`timeoutMs` は `min(timeoutMs,2500)` ミリ秒のクライアント CDP I/O 予算です。リモート JavaScript の停止やブラウザー実行の厳密な期限は保証しません。期限後のサンプルは破棄します。ワークフローの `targetFromStep` も同じ制約で DOM 解決元を受け付けます。リプレイは再検索せず、値本文を保持しない過去のレシートを返します。
 
 ### スライダーや進捗表示を読み取る
 
@@ -285,7 +297,7 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 }
 ```
 
-プレビューは `targetBindings: {"1":0,"2":0,"3":0}` を返し、コントロールの解決やキャッシュの読み取りを行いません。インデックスは 0 始まりで、待機や操作ではなく、前の `target.resolve` のみを参照できます。読み取り元はウィンドウ範囲の UIA ターゲットとし、直接指定または既存のウィンドウ・セッションのステップ参照で範囲を指定します。操作には既存のルート・識別・権限チェックが適用され、参照による権限やフォールバックの追加はありません。後続の読み取りは独立した観測で、操作の成功を自動検証しません。
+プレビューは `targetBindings: {"1":0,"2":0,"3":0}` を返し、コントロールの解決やキャッシュの読み取りを行いません。インデックスは 0 始まりで、待機や操作ではなく、前の `target.resolve` のみを参照できます。読み取り元は DOM またはウィンドウ範囲の UIA ターゲットとし、UIA は直接指定または既存のウィンドウ・セッションのステップ参照で範囲を指定します。DOM は実行前に `includeText=true` と `includeRangeValue=true` を拒否します。操作には既存のルート・識別・権限チェックが適用され、参照による権限やフォールバックの追加はありません。後続の読み取りは独立した観測で、操作の成功を自動検証しません。
 
 参照ステップでは `arguments.targetId`、`arguments.windowHandleHash`、`windowFromStep`、`sessionFromStep` を省略します。パッチ適用後の競合は最初のステップ前に拒否されます。解決が成功しても ID がない場合は `targetBindingSatisfied=false` として解決元で停止し、中間・後続ステップを実行しません。レシートは `targetFromStep` を記録し、値の読み取りを指定しても本文を含みません。冪等リプレイは再解決・再読み取り・操作の再実行を行わず、履歴のレシートのみを返します。ステップ間の状態変化は防ぎません。
 

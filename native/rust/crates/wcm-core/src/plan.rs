@@ -1305,10 +1305,21 @@ pub fn build_workflow_plan_checked(
             if step.tool == "target.read" {
                 let scoped = resolve.window_from_step.is_some() || resolve.session_from_step.is_some()
                     || resolve_window_hash("uia", &resolve.arguments).ok().flatten().is_some();
-                if resolve.arguments.get("kind").and_then(Value::as_str) != Some("uia") || !scoped {
+                let kind = resolve.arguments.get("kind").and_then(Value::as_str);
+                if kind != Some("dom") && (kind != Some("uia") || !scoped) {
                     return Err(WorkflowPlanError::new(
-                        format!("$.steps[{index}].targetFromStep"), "target.read requires a window-scoped UIA target.resolve source.",
+                        format!("$.steps[{index}].targetFromStep"), "target.read requires a DOM or window-scoped UIA target.resolve source.",
                     ));
+                }
+                if kind == Some("dom") {
+                    for field in ["includeText", "includeRangeValue"] {
+                        if step.arguments.get(field) == Some(&Value::Bool(true)) {
+                            return Err(WorkflowPlanError::new(
+                                format!("$.steps[{index}].arguments.{field}"),
+                                "DOM target.read supports form state and optional includeValue only.",
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1675,7 +1686,7 @@ mod tests {
         for tool in ["health", "action.click", "target.resolve"] {
             assert_eq!(plan(json!({"steps":[resolve,{"tool":tool,"targetFromStep":0}]})).unwrap_err().input_path, "$.steps[1].targetFromStep");
         }
-        for arguments in [json!({"kind":"point"}),json!({"kind":"uia"}),json!({"kind":"dom"})] {
+        for arguments in [json!({"kind":"point"}),json!({"kind":"uia"})] {
             assert_eq!(plan(json!({"steps":[{"tool":"target.resolve","arguments":arguments},
                 {"tool":"target.read","targetFromStep":0}]})).unwrap_err().input_path, "$.steps[1].targetFromStep");
         }
@@ -1685,6 +1696,29 @@ mod tests {
         let patched = plan(json!({"steps":[resolve,{"tool":"target.read","targetFromStep":0}],
             "recoveryPatches":[{"stepIndex":0,"arguments":{"kind":"point"}}]})).unwrap_err();
         assert_eq!(patched.input_path, "$.steps[1].targetFromStep");
+    }
+
+    #[test]
+    fn workflow_dom_read_bindings_validate_final_flags_before_execution() {
+        let plan = |args: Value| build_workflow_plan_checked(args.as_object().unwrap());
+        let resolve = json!({"tool":"target.resolve","arguments":{"kind":"dom","query":{"selector":"#entry"}}});
+        let read = json!({"tool":"target.read","targetFromStep":0,"arguments":{"includeValue":true}});
+        let base = json!({"steps":[resolve,read]});
+        assert!(plan(base.clone()).is_ok());
+        for field in ["includeText", "includeRangeValue"] {
+            for patched in [false, true] {
+                let mut args = base.clone();
+                if patched {
+                    args["recoveryPatches"] = json!([{ "stepIndex":1,"arguments":{(field):true} }]);
+                } else {
+                    args["steps"][1]["arguments"][field] = json!(true);
+                }
+                assert_eq!(plan(args).unwrap_err().input_path, format!("$.steps[1].arguments.{field}"));
+            }
+            let mut allowed = base.clone();
+            allowed["steps"][1]["arguments"][field] = json!(false);
+            assert!(plan(allowed).is_ok());
+        }
     }
 
     #[test]

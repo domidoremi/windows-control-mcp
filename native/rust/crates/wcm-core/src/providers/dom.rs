@@ -1208,6 +1208,184 @@ fn dom_find_dispatch(env: &RuntimeEnv, query: &JsonObject) -> Result<JsonObject,
     Ok(out)
 }
 
+fn dom_read_evidence(include_value: bool, timeout_ms: u64) -> JsonObject {
+    let mut out = json!({
+        "provider": "dom", "route": "dom-script",
+        "identitySemantics": "locator_requery",
+        "liveReadAttempted": false, "targetRequeryAttempted": false,
+        "observationCompleted": false, "observationStatus": "unavailable",
+        "dispatched": false, "verified": false, "visualChangeObserved": null,
+        "minimizedWakeAttempted": false, "minimizedWakeApplied": false,
+        "includeValue": include_value, "valueReadAttempted": false,
+        "requestedTimeoutMs": timeout_ms,
+        "effectiveTimeoutMs": timeout_ms.min(CDP_TIMEOUT.as_millis() as u64),
+        "timeoutScope": "cdp_transport",
+        "cdpRequestWriteAttempted": false
+    }).as_object().cloned().unwrap();
+    out.insert("valueObservation".into(), json!(if include_value { "unavailable" } else { "not_requested" }));
+    out
+}
+
+fn dom_read_error(code: &str, reason: &str, evidence: &JsonObject) -> ProviderError {
+    let mut payload = evidence.clone();
+    for key in ["values", "valueLength", "valueTruncated", "isEnabled", "isReadOnly",
+        "isSelected", "toggleState", "isOffscreen", "expansionState"] {
+        payload.remove(key);
+    }
+    if payload.get("valueObservation").and_then(Value::as_str) == Some("observed") {
+        payload.insert("valueObservation".into(), json!("unavailable"));
+    }
+    payload.insert("degradedReason".into(), json!(reason));
+    // Never propagate CDP exceptions, transport text, or the evaluated object: each
+    // can contain page text even when no value was requested.
+    ProviderError::new(code, "The DOM target could not be read.", payload)
+}
+
+/// Re-query one stored locator on its original CDP page without input or capture.
+/// The timeout bounds the CDP transport budget (capped at CDP_TIMEOUT), not DNS
+/// resolution or execution continuing in the browser after the client disconnects.
+pub fn dom_read(
+    target: &JsonObject, include_value: bool, max_chars: usize, timeout_ms: u64,
+) -> Result<JsonObject, ProviderError> {
+    let mut out = dom_read_evidence(include_value, timeout_ms);
+    if !(1..=16384).contains(&max_chars) || !(50..=5000).contains(&timeout_ms) {
+        return Err(dom_read_error("validation_failed", "dom_read_limits_invalid", &out));
+    }
+    let Some(ws_url) = target.get("wsUrl").and_then(Value::as_str)
+        .filter(|url| !url.trim().is_empty()) else {
+        return Err(dom_read_error("validation_failed", "dom_read_target_invalid", &out));
+    };
+    if !ws_url.starts_with("ws://") {
+        return Err(dom_read_error("validation_failed", "dom_read_target_invalid", &out));
+    }
+    if let Err(error) = parse_loopback_host_port(ws_url) {
+        return Err(dom_read_error(&error.code, "dom_read_target_invalid", &out));
+    }
+    if ["selector", "text", "role"].iter().any(|key|
+        target.get(*key).is_some_and(|value| !value.is_string())) {
+        return Err(dom_read_error("validation_failed", "dom_read_locator_invalid", &out));
+    }
+    let query = |key: &str| target.get(key).and_then(Value::as_str).unwrap_or("");
+    let (selector, text, role) = (query("selector"), query("text"), query("role"));
+    if selector.is_empty() && text.is_empty() && role.is_empty() {
+        return Err(dom_read_error("validation_failed", "dom_read_locator_invalid", &out));
+    }
+    let preamble = dom_match_js_preamble(selector, text, role, "el");
+    let expression = format!(r#"(() => {{
+{preamble}
+  if (!el) return {{ found: false }};
+  const input = el instanceof HTMLInputElement;
+  const textarea = el instanceof HTMLTextAreaElement;
+  const disabled = el.matches(':disabled');
+  const enabled = el.matches(':enabled');
+  const readonlyInput = input && ![
+    'hidden', 'range', 'color', 'checkbox', 'radio', 'file',
+    'submit', 'image', 'reset', 'button'
+  ].includes(el.type);
+  const sample = {{
+    found: true,
+    isEnabled: disabled || enabled ? !disabled : null,
+    isReadOnly: textarea || readonlyInput ? el.readOnly : null,
+    isSelected: el instanceof HTMLOptionElement ? el.selected : null,
+    toggleState: input && ['checkbox', 'radio'].includes(el.type)
+      ? (el.type === 'checkbox' && el.indeterminate ? 'indeterminate' : el.checked ? 'on' : 'off') : null,
+    valueObservation: 'not_requested', valueReadAttempted: false, value: null
+  }};
+  if ({include_value}) {{
+    if (!textarea && !(input && el.type === 'text')) {{
+      sample.valueObservation = 'unsupported_control';
+    }} else if (!['', 'on', 'off'].includes(el.autocomplete)) {{
+      sample.valueObservation = 'protected_control';
+    }} else {{
+      sample.valueReadAttempted = true;
+      const value = el.value;
+      sample.valueObservation = typeof value === 'string' ? 'observed' : 'read_failed';
+      if (typeof value === 'string') sample.value = value;
+    }}
+  }}
+  if (!el.isConnected || el.ownerDocument !== document) return {{ found: false }};
+  return sample;
+}})()"#);
+    let deadline = CdpDeadline::new(Duration::from_millis(timeout_ms).min(CDP_TIMEOUT));
+    let mut request_write_attempted = false;
+    out.insert("liveReadAttempted".into(), json!(true));
+    let response = ws_cdp_call_inner(ws_url, "Runtime.evaluate",
+        json!({"expression": expression, "returnByValue": true, "silent": true}),
+        deadline, &mut request_write_attempted);
+    out.insert("targetRequeryAttempted".into(), json!(request_write_attempted));
+    out.insert("cdpRequestWriteAttempted".into(), json!(request_write_attempted));
+    if include_value && request_write_attempted {
+        out.insert("valueReadAttempted".into(), Value::Null);
+    }
+    out.insert("cdpCallElapsedMs".into(), json!(deadline.started.elapsed().as_millis()));
+    out.insert("cdpCallDeadlineExceeded".into(), json!(deadline.started.elapsed() >= deadline.budget));
+    let response = response.map_err(|_|
+        dom_read_error("provider_unavailable", "dom_read_transport_failed", &out))?;
+    if response.get("exceptionDetails").is_some() {
+        return Err(dom_read_error("provider_unavailable", "dom_read_script_exception", &out));
+    }
+    let remote = response.get("result");
+    let sample = remote.filter(|result| result.get("type").and_then(Value::as_str) == Some("object")
+        && result.get("subtype").is_none())
+        .and_then(|result| result.get("value")).and_then(Value::as_object)
+        .ok_or_else(|| dom_read_error("provider_unavailable", "dom_read_response_invalid", &out))?;
+    match sample.get("found").and_then(Value::as_bool) {
+        Some(false) => return Err(dom_read_error("stale_target", "dom_read_target_missing", &out)),
+        Some(true) => {}
+        None => return Err(dom_read_error("provider_unavailable", "dom_read_response_invalid", &out)),
+    }
+    let nullable_bool = |key: &str| sample.get(key).is_some_and(|value| value.is_null() || value.is_boolean());
+    let toggle_valid = sample.get("toggleState").is_some_and(|value| value.is_null()
+        || matches!(value.as_str(), Some("on" | "off" | "indeterminate")));
+    if !["isEnabled", "isReadOnly", "isSelected"].iter().all(|key| nullable_bool(key)) || !toggle_valid {
+        return Err(dom_read_error("provider_unavailable", "dom_read_response_invalid", &out));
+    }
+    let observation = sample.get("valueObservation").and_then(Value::as_str);
+    let attempted = sample.get("valueReadAttempted").and_then(Value::as_bool);
+    let value = sample.get("value");
+    let valid_value = match (include_value, observation, attempted) {
+        (false, Some("not_requested"), Some(false))
+        | (true, Some("unsupported_control" | "protected_control"), Some(false)) => value == Some(&Value::Null),
+        (true, Some("observed"), Some(true)) => value.is_some_and(Value::is_string),
+        (true, Some("read_failed"), Some(true)) => {
+            out.insert("valueReadAttempted".into(), json!(true));
+            out.insert("valueObservation".into(), json!("read_failed"));
+            return Err(dom_read_error("provider_unavailable", "dom_read_value_failed", &out));
+        }
+        _ => false,
+    };
+    if !valid_value {
+        return Err(dom_read_error("provider_unavailable", "dom_read_response_invalid", &out));
+    }
+    for key in ["isEnabled", "isReadOnly", "isSelected", "toggleState", "valueObservation", "valueReadAttempted"] {
+        out.insert(key.into(), sample[key].clone());
+    }
+    out.insert("isOffscreen".into(), Value::Null);
+    out.insert("expansionState".into(), Value::Null);
+    out.insert("valueLength".into(), Value::Null);
+    out.insert("valueTruncated".into(), Value::Null);
+    if let Some(value) = value.and_then(Value::as_str) {
+        let length = value.chars().count();
+        let bounded: String = value.chars().take(max_chars).collect();
+        out.insert("values".into(), json!([{"text": bounded}]));
+        out.insert("valueLength".into(), json!(length));
+        out.insert("valueTruncated".into(), json!(length > max_chars));
+    }
+    dom_read_complete(out, deadline)
+}
+
+fn dom_read_complete(mut out: JsonObject, deadline: CdpDeadline) -> Result<JsonObject, ProviderError> {
+    out.insert("cdpCallElapsedMs".into(), json!(deadline.started.elapsed().as_millis()));
+    let expired = deadline.remaining().is_err();
+    out.insert("cdpCallDeadlineExceeded".into(), json!(expired));
+    if expired {
+        return Err(dom_read_error("provider_unavailable", "dom_read_deadline_exceeded", &out));
+    }
+    out.insert("observationCompleted".into(), json!(true));
+    out.insert("observationStatus".into(), json!("observed"));
+    Ok(out)
+}
+
 pub fn dom_action(
     target: &JsonObject,
     action: &str,
@@ -2770,6 +2948,242 @@ mod tests {
                 let _ = worker.join();
             }
         }
+    }
+
+    fn dom_read_sample(observation: &str, attempted: bool, value: Value) -> Value {
+        json!({
+            "found": true, "isEnabled": true, "isReadOnly": false,
+            "isSelected": null, "toggleState": null,
+            "valueObservation": observation, "valueReadAttempted": attempted, "value": value
+        })
+    }
+
+    fn dom_read_response(sample: Value) -> Value {
+        json!({"result": {"type": "object", "value": sample}})
+    }
+
+    #[test]
+    fn dom_read_expired_final_deadline_discards_sampled_values_without_sleeping() {
+        let private_value = "synthetic-private-dom-value🙂";
+        let mut out = dom_read_evidence(true, 1000);
+        out.insert("liveReadAttempted".into(), json!(true));
+        out.insert("targetRequeryAttempted".into(), json!(true));
+        out.insert("valueReadAttempted".into(), json!(true));
+        out.insert("valueObservation".into(), json!("observed"));
+        out.insert("values".into(), json!([{"text":private_value}]));
+        out.insert("valueLength".into(), json!(private_value.chars().count()));
+        out.insert("valueTruncated".into(), json!(false));
+        out.insert("isEnabled".into(), json!(true));
+        out.insert("isReadOnly".into(), json!(false));
+        out.insert("isSelected".into(), json!(true));
+        out.insert("toggleState".into(), json!("on"));
+        let error = dom_read_complete(out, CdpDeadline::new(Duration::ZERO)).unwrap_err();
+        assert_eq!(error.code, "provider_unavailable");
+        assert_eq!(error.payload["degradedReason"], "dom_read_deadline_exceeded");
+        assert_eq!(error.payload["cdpCallDeadlineExceeded"], true);
+        assert_eq!(error.payload["observationCompleted"], false);
+        assert_eq!(error.payload["observationStatus"], "unavailable");
+        assert_eq!(error.payload["valueReadAttempted"], true);
+        assert_eq!(error.payload["valueObservation"], "unavailable");
+        for key in ["values", "valueLength", "valueTruncated", "isEnabled", "isReadOnly",
+            "isSelected", "toggleState", "isOffscreen", "expansionState"] {
+            assert!(!error.payload.contains_key(key), "{key}");
+        }
+        assert!(!serde_json::to_string(&error.payload).unwrap().contains(private_value));
+        assert!(!error.message.contains(private_value));
+    }
+
+    #[test]
+    fn dom_read_requeries_the_original_locator_without_actions_or_cached_state() {
+        let mut changed = dom_read_sample("not_requested", false, Value::Null);
+        changed["isEnabled"] = json!(false);
+        changed["isSelected"] = json!(true);
+        changed["toggleState"] = json!("indeterminate");
+        let mock = MockCdp::start(vec![
+            Some(dom_read_response(dom_read_sample("not_requested", false, Value::Null))),
+            Some(dom_read_response(changed)),
+        ]);
+        let mut target = mock.target.clone();
+        target.insert("selector".into(), json!("#fixture input"));
+        target.insert("text".into(), json!("specific label"));
+        target.insert("role".into(), json!("textbox"));
+        target.insert("isEnabled".into(), json!("cached state must not be used"));
+        let before = target.clone();
+        let first = dom_read(&target, false, 4096, 5000).unwrap();
+        let second = dom_read(&target, false, 4096, 5000).unwrap();
+        assert_eq!(target, before);
+        assert_eq!(first["isEnabled"], true);
+        assert_eq!(second["isEnabled"], false);
+        assert_eq!(second["isSelected"], true);
+        assert_eq!(second["toggleState"], "indeterminate");
+        for out in [&first, &second] {
+            for key in ["liveReadAttempted", "targetRequeryAttempted", "observationCompleted", "cdpRequestWriteAttempted"] {
+                assert_eq!(out[key], true, "{key}");
+            }
+            for key in ["dispatched", "verified", "valueReadAttempted", "minimizedWakeAttempted", "minimizedWakeApplied"] {
+                assert_eq!(out[key], false, "{key}");
+            }
+            assert_eq!(out["provider"], "dom");
+            assert_eq!(out["route"], "dom-script");
+            assert_eq!(out["identitySemantics"], "locator_requery");
+            assert_eq!(out["observationStatus"], "observed");
+            assert_eq!(out["valueObservation"], "not_requested");
+            assert_eq!(out["requestedTimeoutMs"], 5000);
+            assert_eq!(out["effectiveTimeoutMs"], 2500);
+            assert_eq!(out["timeoutScope"], "cdp_transport");
+            assert_eq!(out["isOffscreen"], Value::Null);
+            assert_eq!(out["expansionState"], Value::Null);
+            assert!(!out.contains_key("values"));
+        }
+        let requests = mock.finish();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            assert_eq!(request["method"], "Runtime.evaluate");
+            let params = request["params"].as_object().unwrap();
+            assert_eq!(params.len(), 3);
+            assert_eq!(params["returnByValue"], true);
+            assert_eq!(params["silent"], true);
+            let expression = params["expression"].as_str().unwrap();
+            for expected in ["const sel = \"#fixture input\"", "const txt = \"specific label\"", "const role = \"textbox\"",
+                "document.querySelectorAll(sel)", "el.isConnected", "el.ownerDocument !== document",
+                "el.matches(':disabled')", "el.matches(':enabled')", "HTMLOptionElement", "el.indeterminate",
+                "el.type === 'text'", "['', 'on', 'off'].includes(el.autocomplete)", "if (false)"] {
+                assert!(expression.contains(expected), "{expected}");
+            }
+            for forbidden in [".click(", ".focus(", "dispatchEvent", "el.value =", "el.selected =", "el.checked =", ".scrollBy(", "captureScreenshot", "cached state must not be used"] {
+                assert!(!expression.contains(forbidden), "{forbidden}");
+            }
+        }
+    }
+
+    #[test]
+    fn dom_read_values_are_opt_in_empty_valid_and_bounded_by_rust_unicode_scalars() {
+        for (value, limit, expected, length, truncated) in [
+            ("", 1, "", 0, false),
+            ("  ", 2, "  ", 2, false),
+            ("A🙂中e\u{301}Z", 3, "A🙂中", 6, true),
+            ("🙂", 1, "🙂", 1, false),
+        ] {
+            let mut sample = dom_read_sample("observed", true, json!(value));
+            sample["unexpectedLabel"] = json!("synthetic-private-label");
+            sample["target"] = json!({"text":"synthetic-private-label"});
+            let mock = MockCdp::start(vec![Some(dom_read_response(sample))]);
+            let out = dom_read(&mock.target, true, limit, 1000).unwrap();
+            assert_eq!(out["values"], json!([{"text": expected}]));
+            assert_eq!(out["valueObservation"], "observed");
+            assert_eq!(out["valueReadAttempted"], true);
+            assert_eq!(out["valueLength"], length);
+            assert_eq!(out["valueTruncated"], truncated);
+            assert!(!out.contains_key("value"));
+            assert!(!serde_json::to_string(&out).unwrap().contains("synthetic-private-label"));
+            assert_eq!(mock.finish().len(), 1);
+        }
+        for reason in ["unsupported_control", "protected_control"] {
+            let mock = MockCdp::start(vec![Some(dom_read_response(dom_read_sample(reason, false, Value::Null)))]);
+            let out = dom_read(&mock.target, true, 4096, 1000).unwrap();
+            assert_eq!(out["valueObservation"], reason);
+            assert_eq!(out["valueReadAttempted"], false);
+            assert_eq!(out["valueLength"], Value::Null);
+            assert_eq!(out["valueTruncated"], Value::Null);
+            assert!(!out.contains_key("values"));
+            assert_eq!(mock.finish().len(), 1);
+        }
+        let maximum = "🙂".repeat(16385);
+        let mock = MockCdp::start(vec![Some(dom_read_response(dom_read_sample("observed", true, json!(maximum))))]);
+        let out = dom_read(&mock.target, true, 16384, 5000).unwrap();
+        assert_eq!(out["values"][0]["text"].as_str().unwrap().chars().count(), 16384);
+        assert_eq!(out["valueLength"], 16385);
+        assert_eq!(out["valueTruncated"], true);
+        assert_eq!(out["effectiveTimeoutMs"], 2500);
+        assert_eq!(mock.finish().len(), 1);
+    }
+
+    #[test]
+    fn dom_read_rejects_missing_malformed_exception_and_disconnect_without_page_text() {
+        let mut missing_state = dom_read_sample("observed", true, json!("synthetic-private-value"));
+        missing_state.as_object_mut().unwrap().remove("isEnabled");
+        let mut invalid_toggle = dom_read_sample("observed", true, json!("synthetic-private-value"));
+        invalid_toggle["toggleState"] = json!("synthetic-private-value");
+        let cases = [
+            (Some(dom_read_response(json!({"found":false, "value":"synthetic-private-value"}))), "stale_target", "dom_read_target_missing"),
+            (Some(json!({"exceptionDetails":{"text":"synthetic-private-value"}})), "provider_unavailable", "dom_read_script_exception"),
+            (None, "provider_unavailable", "dom_read_transport_failed"),
+            (Some(json!({"result":{"type":"undefined"}})), "provider_unavailable", "dom_read_response_invalid"),
+            (Some(dom_read_response(Value::Null)), "provider_unavailable", "dom_read_response_invalid"),
+            (Some(dom_read_response(json!([]))), "provider_unavailable", "dom_read_response_invalid"),
+            (Some(json!({"result":{"type":"object","subtype":"null",
+                "value":dom_read_sample("observed", true, json!("synthetic-private-value"))}})),
+                "provider_unavailable", "dom_read_response_invalid"),
+            (Some(json!({"result":{"type":"object","subtype":"array",
+                "value":dom_read_sample("observed", true, json!("synthetic-private-value"))}})),
+                "provider_unavailable", "dom_read_response_invalid"),
+            (Some(dom_read_response(missing_state)), "provider_unavailable", "dom_read_response_invalid"),
+            (Some(dom_read_response(invalid_toggle)), "provider_unavailable", "dom_read_response_invalid"),
+            (Some(dom_read_response(dom_read_sample("observed", true, Value::Null))), "provider_unavailable", "dom_read_response_invalid"),
+            (Some(dom_read_response(dom_read_sample("read_failed", true, Value::Null))), "provider_unavailable", "dom_read_value_failed"),
+            (Some(dom_read_response(dom_read_sample("synthetic-private-value", false, Value::Null))), "provider_unavailable", "dom_read_response_invalid"),
+        ];
+        for (response, code, reason) in cases {
+            let mock = MockCdp::start(vec![response]);
+            let error = dom_read(&mock.target, true, 4096, 1000).unwrap_err();
+            assert_eq!(error.code, code);
+            assert_eq!(error.payload["degradedReason"], reason);
+            assert_eq!(error.payload["observationCompleted"], false);
+            assert_eq!(error.payload["dispatched"], false);
+            assert_eq!(error.payload["verified"], false);
+            assert!(!error.message.contains("synthetic-private-value"));
+            assert!(!serde_json::to_string(&error.payload).unwrap().contains("synthetic-private-value"));
+            assert_eq!(mock.finish().len(), 1);
+        }
+        let mock = MockCdp::start_raw(vec![Some(json!({
+            "id":1, "error": {"message":"synthetic-private-value"}
+        }))]);
+        let error = dom_read(&mock.target, true, 4096, 1000).unwrap_err();
+        assert_eq!(error.payload["degradedReason"], "dom_read_transport_failed");
+        assert!(!serde_json::to_string(&error.payload).unwrap().contains("synthetic-private-value"));
+        assert!(!error.message.contains("synthetic-private-value"));
+        assert_eq!(mock.finish().len(), 1);
+    }
+
+    #[test]
+    fn dom_read_rejects_unrequested_or_inconsistent_values_without_exposing_them() {
+        for (include_value, sample) in [
+            (false, dom_read_sample("observed", true, json!("synthetic-private-value"))),
+            (false, dom_read_sample("not_requested", false, json!("synthetic-private-value"))),
+            (true, dom_read_sample("protected_control", false, json!("synthetic-private-value"))),
+            (true, dom_read_sample("observed", false, json!("synthetic-private-value"))),
+        ] {
+            let mock = MockCdp::start(vec![Some(dom_read_response(sample))]);
+            let error = dom_read(&mock.target, include_value, 4096, 1000).unwrap_err();
+            assert_eq!(error.payload["degradedReason"], "dom_read_response_invalid");
+            assert!(!serde_json::to_string(&error.payload).unwrap().contains("synthetic-private-value"));
+            assert_eq!(mock.finish().len(), 1);
+        }
+    }
+
+    #[test]
+    fn dom_read_validates_limits_and_stored_locator_before_transport() {
+        let mock = MockCdp::start(vec![None]);
+        for (limit, timeout) in [(0, 1000), (16385, 1000), (1, 49), (1, 5001)] {
+            let error = dom_read(&mock.target, false, limit, timeout).unwrap_err();
+            assert_eq!(error.code, "validation_failed");
+            assert_eq!(error.payload["degradedReason"], "dom_read_limits_invalid");
+            assert_eq!(error.payload["liveReadAttempted"], false);
+        }
+        for target in [
+            json!({}),
+            json!({"wsUrl":mock.target["wsUrl"]}),
+            json!({"wsUrl":mock.target["wsUrl"],"selector":null}),
+            json!({"wsUrl":mock.target["wsUrl"],"selector":"#fixture","role":false}),
+            json!({"wsUrl":"http://127.0.0.1:9222","selector":"#fixture"}),
+        ] {
+            let error = dom_read(target.as_object().unwrap(), false, 4096, 1000).unwrap_err();
+            assert_eq!(error.code, "validation_failed");
+            for key in ["liveReadAttempted", "targetRequeryAttempted", "cdpRequestWriteAttempted", "observationCompleted", "valueReadAttempted"] {
+                assert_eq!(error.payload[key], false, "{key}");
+            }
+        }
+        assert!(mock.finish().is_empty());
     }
 
     fn screenshot_png_fixture() -> Vec<u8> {
@@ -5680,6 +6094,79 @@ mod tests {
 
     fn direct_page_runtime(mock: &MockCdp) -> crate::runtime::Runtime {
         crate::runtime::Runtime::new(direct_page_env(mock))
+    }
+
+    #[test]
+    fn dom_read_runtime_and_workflow_keep_values_out_of_receipts_summaries_and_audit() {
+        let root = std::env::current_dir().unwrap()
+            .join(format!("wcm-dom-read-workflow-{}", crate::result::trace_id()));
+        std::fs::create_dir(&root).unwrap();
+        let private_value = "synthetic-private-dom-value🙂";
+        let hit = json!({"result":{"value":{"tagName":"INPUT"}}});
+        let read_response = dom_read_response(dom_read_sample("observed", true, json!(private_value)));
+        let mock = MockCdp::start(vec![
+            Some(hit.clone()), Some(read_response.clone()), Some(hit), Some(read_response),
+        ]);
+        let mut env = direct_page_env(&mock);
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), root.display().to_string());
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+        let runtime = crate::runtime::Runtime::new(env);
+        let resolve_args = json!({"kind":"dom","query":{"selector":"#fixture"}});
+        let resolved = runtime.run_tool("target.resolve", &resolve_args);
+        let target_id = resolved["data"]["targetId"].as_str().unwrap();
+        let cached = runtime.get_target(target_id).unwrap();
+        let read = runtime.run_tool("target.read", &json!({
+            "targetId":target_id, "includeValue":true, "timeoutMs":2500
+        }));
+        let after_read = runtime.get_target(target_id).unwrap();
+        let mut args = json!({"idempotencyKey":"private-dom-read-workflow", "steps":[
+            {"tool":"target.resolve","arguments":resolve_args},
+            {"tool":"target.read","targetFromStep":0,"arguments":{"includeValue":true,"timeoutMs":2500}}
+        ]});
+        let workflow = runtime.run_tool("workflow.run", &args);
+        args["replayOnly"] = json!(true);
+        let replay = runtime.run_tool("workflow.run", &args);
+        let requests = mock.finish();
+        let audit = std::fs::read_to_string(crate::audit::audit_log_path(runtime.env())).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(read["ok"], true, "{read:?}");
+        assert_eq!(read["data"]["values"], json!([{"text":private_value}]));
+        assert!(!serde_json::to_string(&read["evidence"]).unwrap().contains(private_value));
+        assert_eq!(after_read, cached);
+        for level in ["standard", "debug"] {
+            let view = crate::result::apply_evidence_level(read.clone(), Some(level), None);
+            assert_eq!(view["data"]["values"], json!([{"text":private_value}]));
+            assert!(!serde_json::to_string(&view["evidence"]).unwrap().contains(private_value));
+        }
+        let summary = crate::result::apply_evidence_level(read, Some("summary"), None);
+        assert_eq!(summary["summary"]["valuesCount"], 1);
+        assert!(!serde_json::to_string(&summary).unwrap().contains(private_value));
+        assert_eq!(workflow["ok"], true, "{workflow:?}");
+        assert_eq!(workflow["data"]["stepsRun"], 2);
+        let receipts = &workflow["evidence"]["stepReceipts"];
+        assert_eq!(receipts["0"]["targetBindingSatisfied"], true);
+        assert_eq!(receipts["1"]["targetFromStep"], 0);
+        assert_eq!(receipts["1"]["result"]["evidence"]["valueObservation"], "observed");
+        assert_eq!(receipts["1"]["result"]["evidence"]["valueReadAttempted"], true);
+        assert_eq!(receipts["1"]["result"]["evidence"]["valueLength"], private_value.chars().count());
+        assert!(receipts["1"]["result"].get("data").is_none());
+        assert_eq!(replay["ok"], true, "{replay:?}");
+        assert_eq!(replay["evidence"]["replayed"], true);
+        assert_eq!(replay["evidence"]["stepsRun"], 0);
+        for result in [workflow, replay] {
+            assert!(!serde_json::to_string(&result).unwrap().contains(private_value));
+            for level in ["summary", "standard", "debug"] {
+                let view = crate::result::apply_evidence_level(result.clone(), Some(level), None);
+                assert!(!serde_json::to_string(&view).unwrap().contains(private_value));
+            }
+        }
+        assert!(!serde_json::to_string(&cached).unwrap().contains(private_value));
+        assert!(!audit.contains(private_value));
+        assert_eq!(requests.len(), 4, "workflow replay must not read the page again");
+        for request in &requests {
+            assert_eq!(request["method"], "Runtime.evaluate");
+        }
     }
 
     #[test]

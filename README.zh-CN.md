@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.67.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.68.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -195,7 +195,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 ## 修改控件前读取当前状态
 
-`target.resolve` 返回窗口范围的 UIA `targetId` 后，调用 `target.read`，参数为 `{"targetId":"<targetId>"}`，可读取 `isEnabled`、`isOffscreen`、`isReadOnly`、`isSelected` 和 `toggleState`。不支持或不可读的属性返回 `null`，不伪造为 `false`。这是实时读取；`target.preview` 仍只读取缓存元数据。`target.read` 不支持点、图像、OCR、DOM 或整个桌面范围的目标。
+`target.resolve` 返回窗口范围的 UIA `targetId` 后，调用 `target.read`，参数为 `{"targetId":"<targetId>"}`，可读取 `isEnabled`、`isOffscreen`、`isReadOnly`、`isSelected` 和 `toggleState`。不支持或不可读的属性返回 `null`，不伪造为 `false`。这是实时读取；`target.preview` 仍只读取缓存元数据。DOM 目标使用下述表单状态读取路径；点、图像、OCR 或整个桌面范围的目标仍不支持。
 
 读取输入值必须显式传入 `{"targetId":"<targetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}`。仅明确为非密码控件时才读取 ValuePattern 正文，并在 `data.values[0].text` 返回。检查 `valueObservation`、`valueLength`（Unicode 标量数）和 `valueTruncated`；成功读取空字符串与值不可用不同。默认摘要和工作流回执不包含正文。`maxChars` 范围为 1–16384，默认 4096。
 
@@ -204,6 +204,18 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 读取文档正文时，显式传入 `{"targetId":"<targetId>","includeText":true,"maxChars":4096,"evidenceLevel":"standard"}`。`includeText` 默认 `false`，与 `includeValue` 独立；确认控件未受保护后，仅读取 TextPattern 的 `DocumentRange`，在 `data.texts[0].text` 返回样本。`textObservation` 返回 `not_requested`、`observed`、`unsupported_pattern`、`protected_control`、`protection_unknown` 或 `read_failed`。`textReadAttempted` 标记已进入 DocumentRange 读取；不支持时不回退到其他正文来源。
 
 `textReturnedChars` 为返回的 Unicode 标量数；`textTruncated` 标记样本超出 `maxChars`。未获得样本时两者均为 `null`。向 provider 传递有限 UTF-16 预算并预留一个额外标量作为截断探针，不报告全文长度。成功读取空文档返回 `""`。正文不进入摘要、evidence 或工作流及重放回执。DocumentRange 可能不包含页眉、脚注、批注等辅助内容。
+
+### 读取 DOM 表单状态
+
+对 `target.resolve(kind="dom")` 返回的 `targetId`，`target.read` 实时读取表单属性 `isEnabled`、`isReadOnly`、`isSelected` 和 `toggleState`。不支持的属性为 null；`isOffscreen` 和 `expansionState` 保持 null。每次读取在缓存的页面 WebSocket 端点按 selector/text/role 定位器重新查询。`identitySemantics="locator_requery"` 不证明多次调用间仍为同一 DOM 节点。目标缺失、连接失败或脚本异常会停止读取，不改选其他页面，不使用缓存状态。
+
+```json
+{"targetId":"<domTargetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}
+```
+
+值读取须显式启用，仅支持 textarea 或 `input type="text"`，且 `autocomplete` 为空、`on` 或 `off`。其他字段类型及自动填充语义不返回值。观察到的空串合法。文本按 Unicode 标量数截断，仅出现在 standard/debug 级别直接响应的 `data.values[0].text`，不进入 evidence、审计元数据、工作流回执或缓存 target。检查 `valueObservation`、`valueLength` 和 `valueTruncated`。DOM 在访问页面前拒绝 `includeText=true` 或 `includeRangeValue=true`，允许 false。不点击、不设焦点、不写入、不截图，不回退到 OCR／剪贴板。
+
+`timeoutMs` 接受 50–5000，默认 1000；DOM 客户端 CDP I/O 预算为 `min(timeoutMs,2500)` 毫秒，不取消远端 JavaScript，也不保证浏览器执行的硬期限。超时样本丢弃。工作流 `targetFromStep` 支持 DOM resolve 来源并沿用相同限制；重放返回历史回执，不重新查询，不保留值正文。
 
 ### 读取滑块或进度指示器
 
@@ -285,7 +297,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 }
 ```
 
-预览返回 `targetBindings: {"1":0,"2":0,"3":0}`，不定位控件或读取缓存。索引从 0 开始，只能引用更早的 `target.resolve`，不能引用等待或动作步骤。读取来源必须是窗口范围的 UIA 目标，窗口可直接指定，也可来自已有的窗口或会话步骤绑定。动作仍执行原有路由、身份及权限检查，绑定不增加授权或回退；后读是独立观察，不自动证明动作成功。
+预览返回 `targetBindings: {"1":0,"2":0,"3":0}`，不定位控件或读取缓存。索引从 0 开始，只能引用更早的 `target.resolve`，不能引用等待或动作步骤。读取来源必须是 DOM 目标或窗口范围的 UIA 目标，UIA 窗口可直接指定，也可来自已有的窗口或会话步骤绑定。DOM 读取在执行前拒绝 `includeText=true` 和 `includeRangeValue=true`。动作仍执行原有路由、身份及权限检查，绑定不增加授权或回退；后读是独立观察，不自动证明动作成功。
 
 引用步骤不得同时设置 `arguments.targetId`、`arguments.windowHandleHash`、`windowFromStep` 或 `sessionFromStep`；补丁后的冲突在第一步前被拒绝。来源成功但未提供 ID 时在来源处停止，`targetBindingSatisfied=false`，不运行中间或后续步骤。回执中的 `targetFromStep` 记录引用关系；即使启用值读取也不含正文。幂等重放只返回历史回执，不重新定位、读取或分发动作，状态仍可能在步骤之间变化。
 

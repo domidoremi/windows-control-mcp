@@ -811,7 +811,14 @@ impl Runtime {
             ),
             "target.resolve" => self.target_resolve(tool, started_at, &args),
             "target.preview" => self.target_preview(tool, started_at, &args),
-            "target.read" => self.target_read(tool, started_at, &Value::Object(args.into_owned()), crate::providers::uia::uia_read),
+            "target.read" => self.target_read(tool, started_at, &Value::Object(args.into_owned()),
+                |target, value, text, range, limit, timeout| {
+                    if target.get("kind").and_then(Value::as_str) == Some("dom") {
+                        crate::providers::dom::dom_read(target, value, limit, timeout)
+                    } else {
+                        crate::providers::uia::uia_read(target, value, text, range, limit, timeout)
+                    }
+                }),
             "action.click" => self.action_click(tool, started_at, &args),
             "action.scroll" => self.action_scroll(tool, started_at, &args),
             "action.interact" => self.action_interact(tool, started_at, &args),
