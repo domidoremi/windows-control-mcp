@@ -1580,7 +1580,13 @@ impl Runtime {
             .and_then(Value::as_str)
             .unwrap_or("");
 
-        if matches!(action, "scrollIntoView" | "setRangeValue" | "setToggleState" | "setScrollPercent" | "expand" | "collapse")
+        if action == "scrollIntoView"
+            && (!matches!(execution_mode, "auto" | "semantic") || !matches!(target_route, "uia" | "dom"))
+        {
+            return self.action_interact_validation_failure(tool, started_at, Some("$.action"),
+                "scrollIntoView requires a resolved UIA or DOM target and executionMode auto or semantic; no fallback is available.");
+        }
+        if matches!(action, "setRangeValue" | "setToggleState" | "setScrollPercent" | "expand" | "collapse")
             && (!matches!(execution_mode, "auto" | "semantic") || target_route != "uia")
         {
             return self.action_interact_validation_failure(
@@ -1607,6 +1613,22 @@ impl Runtime {
                 return blocked;
             }
             return self.action_interact_intrusive(tool, started_at, planned);
+        }
+
+        // DOM scrolling is a semantic script, never CDP pointer/key input.
+        if action == "scrollIntoView" && target_route == "dom" && let Some(t) = target {
+            return match dom::dom_scroll_into_view(t, timeout_ms) {
+                Ok(payload) => {
+                    let mut ev = JsonObject::new();
+                    ev.insert("provider".into(), json!("dom"));
+                    ev.insert("executionMode".into(), json!(execution_mode));
+                    ev.insert("nativeRuntime".into(), json!("rust"));
+                    copy_action_evidence(&payload, &mut ev);
+                    success(tool, started_at, payload, ev)
+                }
+                Err(err) => self.interaction_provider_failure(tool, started_at, &err, "dom-script",
+                    "Resolve the DOM target again and check its current state before retrying."),
+            };
         }
 
         // 2. DOM / CDP route. A protocol acknowledgement is not an outcome assertion.
@@ -5565,7 +5587,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_into_view_routes_only_to_uia_and_retains_observations() {
+    fn scroll_into_view_preserves_uia_observations_and_rejects_nonsemantic_modes() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let tool = crate::catalog::tool_by_name("action.interact").unwrap();
         runtime.set_target("item", json!({"route":"uia"}).as_object().unwrap().clone());
@@ -5602,7 +5624,7 @@ mod tests {
             }
         }
         assert_eq!(calls.get(), 3);
-        for (mode, route) in [("background", "uia"), ("intrusive", "uia"), ("auto", "dom"), ("semantic", "point")] {
+        for (mode, route) in [("background", "uia"), ("intrusive", "uia"), ("background", "dom"), ("intrusive", "dom"), ("semantic", "point")] {
             runtime.set_target("other", json!({"route":route, "windowHandleHash":"not-a-window"}).as_object().unwrap().clone());
             let args = json!({"action":"scrollIntoView", "targetId":"other", "executionMode":mode});
             let mut wake = None;

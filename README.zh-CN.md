@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.83.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.84.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -220,11 +220,15 @@ UIA 客户端在访问控件前禁用并确认 `AutoSetFocus`。客户端创建�
 ]}
 ```
 
-## 将已定位的 UIA 项滚动入视口
+## 将已定位的项目滚动入视口
 
 对已定位且提供 ScrollItemPattern 的项目调用 `action.interact`：`{"action":"scrollIntoView","targetId":"<targetId>","executionMode":"semantic"}`，也支持 `auto`。项目本身无需提供 ScrollPattern；已有 `action.scroll` 仍按方向和数量滚动容器。
 
 `timeoutMs` 限制目标查找，不是 COM provider 调用的硬截止时间。该动作不显式选择、点击或聚焦项目，不回退到窗口消息、系统输入或虚拟项实体化。第三方 provider 仍可能改变焦点，须检查前台/光标观测。`scrollIntoViewAcknowledged` 记录 API 确认，`offscreenBefore/After` 采样 IsOffscreen，`targetInViewObserved` 表示读到未离屏状态。`visibilityChangeObserved` 区分状态变化与原本已在视口。`scrollIntoViewVerified` 要求 API 确认及身份匹配的未离屏样本，不证明完全可见、无遮挡或可点击；整体 `verified` 仍为 false。未知样本保持 null；身份丢失时清空样本，但保留分发进度。分发部分完成或未确认时不得盲目重试。
+
+对已定位的 DOM 目标，同一动作支持 auto/semantic 模式，使用固定 instant/nearest 选项执行一次语义脚本滚动。它在原页面重新查询已存定位条件，可能滚动多个祖先容器；不发送 CDP 鼠标/键盘输入、focus、click 或滚轮回退。页面事件处理仍可能改变状态。DOM 不使用 UIA IsOffscreen 字段：检查可为 null 的 `viewportIntersectionBefore/After`、`viewportIntersectionChangeObserved` 和 `domTargetMatchedAfter`。这些字段只描述边界矩形与页面视口的相交，不证明未被祖先裁剪、无遮挡或可点击；整体 `verified` 保持 false。同一性丢失或读回失败会清空后采样，不撤销调用确认。
+
+DOM 的 `timeoutMs` 限制 CDP 传输等待（50–5000 ms，有效上限 2500 ms），不取消浏览器已经收到的 JavaScript。已写出但未确认的命令保留未知分发状态，禁止盲目重试。滚动改变几何位置，后续坐标输入前须重新定位。background/intrusive 模式及其他目标类型在执行前拒绝，不回退。
 
 ## 修改控件前读取当前状态
 
