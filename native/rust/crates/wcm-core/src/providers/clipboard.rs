@@ -22,11 +22,47 @@ fn empty_then_set<T>(
     })
 }
 
+#[cfg(any(windows, test))]
+fn guarded_empty_then_set<T>(
+    prepared: T,
+    expected_sequence: Option<u32>,
+    read_sequence: impl FnOnce() -> u32,
+    empty: impl FnOnce() -> Result<(), crate::providers::ProviderError>,
+    set: impl FnOnce(T) -> Result<(), crate::providers::ProviderError>,
+) -> Result<Option<u32>, crate::providers::ProviderError> {
+    let observed_sequence = if let Some(expected) = expected_sequence {
+        let observed = read_sequence();
+        if observed == 0 || observed != expected {
+            let mut error = crate::providers::ProviderError::unavailable(
+                "Clipboard sequence is unknown or changed; the clipboard was not replaced.",
+            );
+            error.payload.insert("expectedSequenceNumber".into(), serde_json::json!(expected));
+            error.payload.insert("observedSequenceNumber".into(), serde_json::json!((observed != 0).then_some(observed)));
+            error.payload.insert("sequenceMatched".into(), serde_json::json!(false));
+            error.payload.insert("clipboardEmptied".into(), serde_json::json!(false));
+            error.payload.insert("wroteText".into(), serde_json::json!(false));
+            return Err(error);
+        }
+        Some(observed)
+    } else {
+        None
+    };
+    empty_then_set(prepared, empty, set).map_err(|mut error| {
+        if let Some(observed) = observed_sequence {
+            error.payload.insert("expectedSequenceNumber".into(), serde_json::json!(expected_sequence));
+            error.payload.insert("observedSequenceNumber".into(), serde_json::json!(observed));
+            error.payload.insert("sequenceMatched".into(), serde_json::json!(true));
+        }
+        error
+    })?;
+    Ok(observed_sequence)
+}
+
 #[cfg(test)]
 mod replacement_tests {
     use std::cell::{Cell, RefCell};
 
-    use super::{empty_then_set, prepare_before_replace};
+    use super::{empty_then_set, guarded_empty_then_set, prepare_before_replace};
     use crate::providers::ProviderError;
 
     #[test]
@@ -123,6 +159,77 @@ mod replacement_tests {
         assert!(result.is_ok());
         assert_eq!(*stages.borrow(), ["empty", "set"]);
     }
+
+    #[test]
+    fn matching_sequence_is_checked_before_clearing_and_setting() {
+        let stages = RefCell::new(Vec::new());
+        let result = guarded_empty_then_set(
+            "prepared text", Some(42),
+            || { stages.borrow_mut().push("sequence"); 42 },
+            || { stages.borrow_mut().push("empty"); Ok(()) },
+            |prepared| {
+                assert_eq!(prepared, "prepared text");
+                stages.borrow_mut().push("set");
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap(), Some(42));
+        assert_eq!(*stages.borrow(), ["sequence", "empty", "set"]);
+    }
+
+    #[test]
+    fn unknown_or_changed_sequence_never_clears_or_sets() {
+        for observed in [0, 41, 43] {
+            let error = guarded_empty_then_set(
+                (), Some(42), || observed,
+                || panic!("sequence rejection must not clear the clipboard"),
+                |_| panic!("sequence rejection must not set clipboard data"),
+            ).unwrap_err();
+            assert_eq!(error.payload["expectedSequenceNumber"], serde_json::json!(42));
+            assert_eq!(error.payload["observedSequenceNumber"], serde_json::json!((observed != 0).then_some(observed)));
+            for key in ["sequenceMatched", "clipboardEmptied", "wroteText"] {
+                assert_eq!(error.payload[key], serde_json::json!(false));
+            }
+        }
+    }
+
+    #[test]
+    fn unconditional_replacement_does_not_read_a_sequence() {
+        let stages = RefCell::new(Vec::new());
+        let result = guarded_empty_then_set(
+            (), None, || panic!("unconditional writes must not require a sequence"),
+            || { stages.borrow_mut().push("empty"); Ok(()) },
+            |_| { stages.borrow_mut().push("set"); Ok(()) },
+        );
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(*stages.borrow(), ["empty", "set"]);
+    }
+
+    #[test]
+    fn matched_sequence_preserves_clear_then_set_failure_receipt() {
+        for clear_succeeds in [false, true] {
+            let set_called = Cell::new(false);
+            let error = guarded_empty_then_set(
+                (), Some(u32::MAX), || u32::MAX,
+                || if clear_succeeds { Ok(()) } else {
+                    Err(ProviderError::unavailable("controlled clear failure"))
+                },
+                |_| {
+                    set_called.set(true);
+                    Err(ProviderError::unavailable("controlled set failure"))
+                },
+            ).unwrap_err();
+            assert_eq!(set_called.get(), clear_succeeds);
+            assert_eq!(error.payload["expectedSequenceNumber"], serde_json::json!(u32::MAX));
+            assert_eq!(error.payload["observedSequenceNumber"], serde_json::json!(u32::MAX));
+            assert_eq!(error.payload["sequenceMatched"], serde_json::json!(true));
+            if clear_succeeds {
+                assert_eq!(error.payload["clipboardEmptied"], serde_json::json!(true));
+            } else {
+                assert!(!error.payload.contains_key("clipboardEmptied"));
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -133,7 +240,7 @@ mod imp {
     use serde_json::{Value, json};
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
         OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{
@@ -286,7 +393,8 @@ mod imp {
         let _guard = ClipboardGuard::open_with_retry(None)?;
 
         if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_err() {
-            return Ok(text_payload(None, max_chars, include_text));
+            let payload = text_payload(None, max_chars, include_text);
+            return Ok(with_sequence_number(payload, unsafe { GetClipboardSequenceNumber() }));
         }
 
         let handle = unsafe { GetClipboardData(CF_UNICODETEXT) }
@@ -302,10 +410,16 @@ mod imp {
         };
         let payload = text_payload(Some(units), max_chars, include_text);
         drop(lock);
-        Ok(payload)
+        Ok(with_sequence_number(payload, unsafe { GetClipboardSequenceNumber() }))
     }
 
-    pub fn clipboard_set(text: &str) -> Result<JsonObject, ProviderError> {
+    fn with_sequence_number(mut payload: JsonObject, sequence: u32) -> JsonObject {
+        payload.get_mut("clipboard").and_then(Value::as_object_mut).unwrap()
+            .insert("sequenceNumber".into(), json!((sequence != 0).then_some(sequence)));
+        payload
+    }
+
+    pub fn clipboard_set(text: &str, expected_sequence: Option<u32>) -> Result<JsonObject, ProviderError> {
         let units: Vec<u16> = text.encode_utf16().collect();
         let byte_size = units
             .len()
@@ -313,6 +427,7 @@ mod imp {
             .and_then(|unit_count| unit_count.checked_mul(2))
             .ok_or_else(|| ProviderError::unavailable("clipboard text is too large"))?;
 
+        let mut observed_sequence = None;
         super::prepare_before_replace(
             || {
                 let memory = GlobalMemoryGuard::allocate(byte_size)?;
@@ -328,8 +443,10 @@ mod imp {
             |memory| {
                 let owner = ClipboardOwnerWindow::create()?;
                 let _guard = ClipboardGuard::open_with_retry(Some(owner.0))?;
-                super::empty_then_set(
+                observed_sequence = super::guarded_empty_then_set(
                     memory,
+                    expected_sequence,
+                    || unsafe { GetClipboardSequenceNumber() },
                     || unsafe { EmptyClipboard() }.map_err(|err| {
                         ProviderError::unavailable(format!("EmptyClipboard failed: {err}"))
                     }),
@@ -344,13 +461,19 @@ mod imp {
                             "SetClipboardData failed after clearing the clipboard: {err}"
                         ))),
                     },
-                )
+                )?;
+                Ok(())
             },
         )?;
 
         let mut out = JsonObject::new();
         out.insert("type".to_string(), json!("text"));
         out.insert("length".to_string(), json!(units.len()));
+        if let Some(expected) = expected_sequence {
+            out.insert("expectedSequenceNumber".into(), json!(expected));
+            out.insert("observedSequenceNumber".into(), json!(observed_sequence));
+            out.insert("sequenceMatched".into(), json!(true));
+        }
         Ok(out)
     }
 
@@ -408,6 +531,18 @@ mod imp {
             assert_eq!(payload["clipboard"]["truncated"], true);
             assert_eq!(payload["clipboard"]["text"].as_str().unwrap().len(), 200_000);
         }
+
+        #[test]
+        fn clipboard_sequence_metadata_covers_text_empty_and_missing_formats() {
+            for text in [None, Some(&[][..]), Some(&[65, 0][..])] {
+                for sequence in [0, 1, u32::MAX] {
+                    let payload = with_sequence_number(text_payload(text, 10, false), sequence);
+                    assert_eq!(payload["clipboard"]["sequenceNumber"], json!((sequence != 0).then_some(sequence)));
+                    assert_eq!(payload["clipboard"]["textAvailable"], json!(text.is_some()));
+                    assert!(payload["clipboard"].get("text").is_none());
+                }
+            }
+        }
     }
 }
 
@@ -427,6 +562,7 @@ pub fn clipboard_get(
 #[cfg(not(windows))]
 pub fn clipboard_set(
     _text: &str,
+    _expected_sequence: Option<u32>,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     Err(crate::providers::ProviderError::unavailable(
         "Win32 clipboard provider is only available on Windows.",

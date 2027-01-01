@@ -4013,6 +4013,7 @@ mod tests {
             "WINDOWS_CONTROL_MCP_ENABLE_EXEC",
             "WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW",
             "WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY",
+            "WINDOWS_CONTROL_MCP_ENABLE_CLIPBOARD_WRITE",
         ] {
             env.insert(flag.to_string(), "1".to_string());
         }
@@ -4039,6 +4040,16 @@ mod tests {
                 Some(200000),
                 json!({ "includeText": false }),
                 "clipboardReadAttempted",
+            ),
+            (
+                "clipboard.set",
+                "/properties/expectedSequenceNumber",
+                "$.expectedSequenceNumber",
+                1,
+                4294967295_i64,
+                None,
+                json!({ "text": "not dispatched" }),
+                "wroteText",
             ),
             (
                 "pointer.move",

@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.54.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.55.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -405,6 +405,10 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 默认调用 `clipboard.get` 只返回元数据。先检查 `summary.clipboard.textAvailable`：false 表示 Windows 没有提供 Unicode 文本格式；true 且 `length=0` 表示文本为空。长度为零不代表剪贴板里没有其他格式的数据。
 
 需要正文时，传入 `{"includeText":true,"maxChars":2000,"evidenceLevel":"standard"}`，读取 `data.clipboard.text`。`length`、`maxChars` 和 `returnedLength` 分别表示原文长度、上限和返回长度，单位均为 UTF-16 代码单元。遇到代理对边界会缩短前缀，例如 `A😀B` 在上限为 2 时返回 `A`，`returnedLength=1`、`truncated=true`。`truncated` 只说明读取时是否截短；默认摘要还可能将正文缩为 `textPreview`。
+
+`summary.clipboard.sequenceNumber` 返回非零 32 位序号，不可用时为 `null`。序号在文本读取／呈现完成后、剪贴板仍打开时采样。显式启用剪贴板写入后，将该值作为 `clipboard.set.expectedSequenceNumber`，同时提供 `text`。序号已变化或未知时，在清空前拒绝写入（`sequenceMatched=false`、`clipboardEmptied=false`、`wroteText=false`、`dispatched=false`）。必须重新读取并确认当前剪贴板，再选择新的期望序号；不得静默刷新序号后重试。省略此字段保持原有无条件替换行为。
+
+这是一次写入前的版本检查，不是长期锁或内容相等判断。序号可能回绕，延迟呈现可能推迟递增，其他应用也可能在调用结束后更新剪贴板。条件写入成功时返回 `expectedSequenceNumber`、`observedSequenceNumber` 和 `sequenceMatched=true`；observed 值描述替换**之前**的检查，不能作为下一次写入的序号。
 
 ## 运行时控制
 

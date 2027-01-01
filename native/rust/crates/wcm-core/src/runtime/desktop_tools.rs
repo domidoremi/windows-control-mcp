@@ -511,7 +511,7 @@ impl Runtime {
         tool: &ToolDefinition,
         started_at: i64,
         args: &JsonObject,
-        write: impl FnOnce(&str) -> Result<JsonObject, ProviderError>,
+        write: impl FnOnce(&str, Option<u32>) -> Result<JsonObject, ProviderError>,
     ) -> JsonObject {
         // CF_UNICODETEXT readers stop at the first NUL, even inside a Rust string.
         let Some(text) = args.get("text").and_then(Value::as_str).filter(|s| !s.contains('\0')) else {
@@ -532,7 +532,26 @@ impl Runtime {
                 false,
             );
         };
-        match write(text) {
+        let expected_sequence = match args.get("expectedSequenceNumber") {
+            None => None,
+            Some(value) => {
+                let Some(parsed) = crate::plan::integral_json_i64(value, 1..=i64::from(u32::MAX)) else {
+                    let mut result = self.validation_failure(
+                        tool, started_at,
+                        "clipboard.set.expectedSequenceNumber must be an integer between 1 and 4294967295.",
+                    );
+                    if let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut) {
+                        evidence.insert("inputPath".into(), json!("$.expectedSequenceNumber"));
+                        evidence.insert("wroteText".into(), json!(false));
+                        evidence.insert("dispatched".into(), json!(false));
+                        evidence.insert("verified".into(), json!(false));
+                    }
+                    return result;
+                };
+                Some(parsed as u32)
+            }
+        };
+        match write(text, expected_sequence) {
             Ok(payload) => {
                 let mut ev = JsonObject::new();
                 ev.insert("provider".to_string(), json!("windows-rust"));
@@ -541,6 +560,11 @@ impl Runtime {
                 ev.insert("wroteText".to_string(), json!(true));
                 ev.insert("nativeRuntime".to_string(), json!("rust"));
                 ev.insert("nativeHostRoute".to_string(), json!(true));
+                for key in ["expectedSequenceNumber", "observedSequenceNumber", "sequenceMatched"] {
+                    if let Some(value) = payload.get(key) {
+                        ev.insert(key.into(), value.clone());
+                    }
+                }
                 success(tool, started_at, payload, ev)
             }
             Err(err) => {
@@ -548,6 +572,8 @@ impl Runtime {
                     err.payload.get("clipboardEmptied").and_then(Value::as_bool) == Some(true);
                 let next_action = if clipboard_emptied {
                     "Do not automatically retry. Check the current clipboard; the previous contents cannot be restored by this call."
+                } else if err.payload.get("sequenceMatched") == Some(&Value::Bool(false)) {
+                    "Do not automatically retry. Read clipboard.get again and confirm the current clipboard before choosing a new expectedSequenceNumber."
                 } else {
                     "Verify clipboard access on Windows and retry."
                 };
@@ -2192,8 +2218,10 @@ mod tests {
 
         // An empty Unicode string and an unavailable format have the same length.
         for available in [true, false] {
-            let metadata = json!({"type":"text", "length":0, "textAvailable":available});
-            assert_eq!(read(json!({}), metadata.clone()), metadata);
+            for sequence in [json!(u32::MAX), Value::Null] {
+                let metadata = json!({"type":"text", "length":0, "textAvailable":available, "sequenceNumber":sequence});
+                assert_eq!(read(json!({}), metadata.clone()), metadata);
+            }
         }
         let prefix = json!({
             "type":"text", "length":3, "textAvailable":true,
@@ -2287,7 +2315,7 @@ mod tests {
                 &tool,
                 now_ms(),
                 json!({"text": text}).as_object().unwrap(),
-                |_| panic!("invalid text reached the clipboard"),
+                |_, _| panic!("invalid text reached the clipboard"),
             );
             assert_eq!(result["error"]["code"], json!("validation_failed"));
             assert_eq!(result["evidence"]["inputPath"], json!("$.text"));
@@ -2299,12 +2327,75 @@ mod tests {
                 &tool,
                 now_ms(),
                 json!({"text": text}).as_object().unwrap(),
-                |received| {
+                |received, expected_sequence| {
                     assert_eq!(received, text);
+                    assert_eq!(expected_sequence, None);
                     Ok(JsonObject::new())
                 },
             );
             assert_eq!(result["ok"], json!(true));
+        }
+    }
+
+    #[test]
+    fn clipboard_set_validates_sequence_before_provider_and_preserves_guard_receipts() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("clipboard.set").unwrap();
+        for value in [json!(0), json!(-1), json!(4294967296_u64), json!(1.5),
+            json!("1"), json!(true), Value::Null] {
+            let result = runtime.clipboard_set_with_provider(
+                &tool, now_ms(),
+                json!({"text":"fixture", "expectedSequenceNumber":value}).as_object().unwrap(),
+                |_, _| panic!("invalid sequence reached the provider"),
+            );
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["evidence"]["inputPath"], "$.expectedSequenceNumber");
+            assert_eq!(result["evidence"]["wroteText"], false);
+            assert_eq!(result["evidence"]["dispatched"], false);
+        }
+        for (value, expected) in [(json!(1), 1), (json!(123.0), 123), (json!(u32::MAX), u32::MAX)] {
+            let raw = runtime.clipboard_set_with_provider(
+                &tool, now_ms(),
+                json!({"text":"fixture", "expectedSequenceNumber":value}).as_object().unwrap(),
+                |text, sequence| {
+                    assert_eq!(text, "fixture");
+                    assert_eq!(sequence, Some(expected));
+                    Ok(json!({"expectedSequenceNumber":expected, "observedSequenceNumber":expected,
+                        "sequenceMatched":true}).as_object().unwrap().clone())
+                },
+            );
+            for level in [None, Some("standard")] {
+                let result = crate::apply_evidence_level(raw.clone(), level, None);
+                assert_eq!(result["ok"], true);
+                assert_eq!(result["summary"]["sequenceMatched"], true);
+                assert_eq!(result["evidence"]["sequenceMatched"], true);
+                assert_eq!(result["evidence"]["observedSequenceNumber"], expected);
+            }
+        }
+        for observed in [json!(124), Value::Null] {
+            let raw = runtime.clipboard_set_with_provider(
+                &tool, now_ms(),
+                json!({"text":"fixture", "expectedSequenceNumber":123}).as_object().unwrap(),
+                |_, _| {
+                    let mut error = ProviderError::unavailable("clipboard sequence mismatch");
+                    error.payload.extend(json!({"expectedSequenceNumber":123, "observedSequenceNumber":observed,
+                        "sequenceMatched":false, "clipboardEmptied":false}).as_object().unwrap().clone());
+                    Err(error)
+                },
+            );
+            for level in [None, Some("standard")] {
+                let result = crate::apply_evidence_level(raw.clone(), level, None);
+                assert_eq!(result["ok"], false);
+                let evidence = &result["evidence"];
+                assert_eq!(evidence["expectedSequenceNumber"], 123);
+                assert_eq!(evidence["observedSequenceNumber"], observed);
+                for key in ["sequenceMatched", "clipboardEmptied", "wroteText", "dispatched", "verified"] {
+                    assert_eq!(evidence[key], false, "{key}: {result:?}");
+                }
+                let next = result["error"]["nextAction"].as_str().unwrap();
+                assert!(next.contains("Do not automatically retry"));
+                assert!(next.contains("clipboard.get"));
+            }
         }
     }
 
@@ -2321,7 +2412,7 @@ mod tests {
                 &tool,
                 now_ms(),
                 json!({"text": "fixture"}).as_object().unwrap(),
-                |_| Err(error),
+                |_, _| Err(error),
             );
             let result = crate::apply_evidence_level(raw, None, None);
 
