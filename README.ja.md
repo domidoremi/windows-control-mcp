@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.65.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.65.2](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -95,6 +95,8 @@ Cargo 経由で起動する場合、`client-config-check` と `install-client` �
 ツール呼び出し、ウィンドウ検査、観測セッション作成、クライアント設定変更は行いません。外部クライアントからの起動やアプリ操作の成功は検証しません。`windows-control-smoke.exe handshake --server-bin <path-to-exe>` でも直接実行できます。
 
 stdio 要求の失敗や異常終了では、smoke 診断の serverStderr に今回の子プロセスの stderr の末尾 8 KiB、総受信・保持バイト数、切り詰めと読み取り完了状態を含めます。非 UTF-8 バイトは置換文字で表示します。専用スレッドで stderr を継続的に読み取り、stdout に混在させず、要求・終了処理の期限も延長しません。正常成功時はログを出力しません。core モードの Cargo フォールバックにも適用します。アプリの出力を含む場合があるため、失敗レポートを共有する前に機密情報を確認して除去してください。
+
+core smoke では、応答が転送検証を通過しても内容検証に失敗した場合（サーバー識別情報の不一致やツールメタデータの欠落など）、子プロセスを終了し、クリーンアップ結果と stderr 診断を含めます。元の検証エラーを保持し、後続の検証を実行しません。
 
 ## 画像取得と観測
 
