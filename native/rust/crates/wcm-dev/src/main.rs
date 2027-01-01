@@ -282,10 +282,7 @@ fn run() -> ExitCode {
             }
         }
         "client-config-check" => {
-            let mut opts = ClientConfigOptions {
-                client: "auto".to_owned(),
-                ..ClientConfigOptions::default()
-            };
+            let mut opts = ClientConfigOptions::default();
             let mut idx = 0;
             while idx < rest.len() {
                 match rest[idx].as_str() {
@@ -298,8 +295,8 @@ fn run() -> ExitCode {
                             return ExitCode::from(2);
                         }
                     },
-                    "--client" | "--Client" => match next_arg(rest, &mut idx, "--client") {
-                        Ok(v) => opts.client = v,
+                    "--client" | "--Client" => match next_arg(rest, &mut idx, "--client").and_then(|value| value.parse()) {
+                        Ok(client) => opts.client = client,
                         Err(e) => {
                             eprintln!("{e}");
                             return ExitCode::from(2);
@@ -444,6 +441,30 @@ mod tests {
                 "missing value for --config-path"
             );
         }
+    }
+
+    #[test]
+    fn client_option_accepts_only_documented_clients_before_config_checks() {
+        use wcm_dev::checks::ConfigClient;
+
+        assert_eq!(ClientConfigOptions::default().client, ConfigClient::Auto);
+        for (value, expected) in [("auto", ConfigClient::Auto), ("AUTO", ConfigClient::Auto),
+            ("codex", ConfigClient::Codex), ("CoDeX", ConfigClient::Codex)] {
+            let args = ["--client", value, "--strict"].map(str::to_owned);
+            let mut idx = 0;
+            let client = next_arg(&args, &mut idx, "--client").and_then(|value| value.parse());
+            assert_eq!(client, Ok(expected));
+            assert_eq!(args[idx + 1], "--strict");
+        }
+        for value in ["codez", "claude", "", " ", " auto", "codex ", "--strict"] {
+            let args = ["--client", value].map(str::to_owned);
+            let mut idx = 0;
+            let client = next_arg(&args, &mut idx, "--client")
+                .and_then(|value| value.parse::<ConfigClient>());
+            assert!(client.is_err(), "{value:?}");
+        }
+        assert!("".parse::<ConfigClient>().is_err());
+        assert!(" \t".parse::<ConfigClient>().is_err());
     }
 
     #[test]
