@@ -1842,6 +1842,8 @@ impl Runtime {
                 | "frame_changed"
                 | "window_present"
                 | "window_absent"
+                | "dom_present"
+                | "dom_absent"
         ) {
             return self.wait_validation_failure(
                 tool,
@@ -1934,6 +1936,24 @@ impl Runtime {
                 );
             }
         };
+        if dom_wait_condition(condition) {
+            if let Some(field) = ["windowHandleHash", "sessionId"].into_iter().find(|key| args.contains_key(*key)) {
+                return self.wait_validation_failure(tool, started_at, &format!("$.{field}"),
+                    "dom_wait_scope_invalid", "DOM waits use CDP page filters, not a window or native session.");
+            }
+            if let Err(error) = dom::validate_dom_wait_query(&query) {
+                let path = error.payload.get("inputPath").and_then(Value::as_str).unwrap_or("$");
+                return self.wait_validation_failure(tool, started_at, path,
+                    "dom_wait_query_invalid", &error.message);
+            }
+            if !self.dom_wait_enabled() {
+                let mut evidence = JsonObject::new();
+                mark_wait_skipped(&mut evidence, "dom_provider_disabled");
+                evidence.insert("enableEnv".into(), json!("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER"));
+                return failure(tool, started_at, "capability_disabled", "DOM waiting requires the DOM provider.",
+                    "Enable the DOM provider for this trusted runtime and configure a loopback CDP endpoint.", evidence, false);
+            }
+        }
         if let Some(value) = query.get("processId") {
             if !matches!(condition, "window_present" | "window_absent") {
                 return self.wait_validation_failure(
@@ -2056,6 +2076,10 @@ impl Runtime {
             mark_wait_skipped(evidence, degraded_reason);
         }
         failure
+    }
+
+    pub(super) fn dom_wait_enabled(&self) -> bool {
+        crate::catalog::tool_by_name("dom.find").is_some_and(|tool| crate::catalog::is_tool_enabled(&tool, &self.env))
     }
 
     fn wait_integer_argument(
@@ -2290,6 +2314,7 @@ impl Runtime {
         } else {
             #[cfg(windows)]
             let mut visual_target = screenshot::VisualWait::default();
+            let mut dom_reader = dom::DomWaitReader::default();
             #[cfg(windows)]
             let mut image = vision::ImageQuery::new(&query);
             let mut uia_reader = uia::WaitReader::default();
@@ -2324,6 +2349,7 @@ impl Runtime {
                     "uia_present" | "uia_absent" => uia_reader.find(&query, timeout_ms.min(800))
                         .and_then(uia_wait_observation),
                     "window_present" | "window_absent" => find_matching_window(&query),
+                    "dom_present" | "dom_absent" => dom_reader.read(&self.env, &query, deadline.saturating_duration_since(Instant::now())),
                     "uia_value_equals" => uia_reader.value_equals(&query, expected_value, timeout_ms.min(800))
                         .and_then(uia_wait_observation),
                     _ => {
@@ -2366,7 +2392,9 @@ impl Runtime {
                 } else {
                     observation
                 };
-                let evaluated = if let Some((property, expected)) = &state {
+                let evaluated = if dom_wait_condition(condition) {
+                    evaluate_dom_wait_observation(condition, observation)
+                } else if let Some((property, expected)) = &state {
                     evaluate_state_observation(*property, expected, observation)
                 } else {
                     evaluate_presence_observation(condition, observation)
@@ -3423,6 +3451,8 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
     screenshot::copy_capture_evidence(source, destination);
     for key in [
         "route", "requestedIndex", "uiaSearchTiming", "searchComplete", "visitedNodes", "maxDepthReached", "truncated",
+        "found", "domPageMatched", "domPageIdentityMatched", "domEvaluateAttempted", "domEvaluateResultReceived",
+        "observationCompleted",
         "truncationReason", "providerReadError", "enumerationScope", "enumerationComplete", "requestedProcessId", "windowMatchCount",
         "beforeCapture", "afterCapture", "visualChangeObserved", "visualChangeObservedDuringWait",
         "resized", "diff", "frameRegion", "imageMatch",
@@ -3456,6 +3486,24 @@ fn uia_wait_observation(payload: JsonObject) -> Result<JsonObject, crate::provid
 fn older_visual_frame(error: &crate::providers::ProviderError) -> bool {
     error.code == "stale_observation"
         && error.payload.get("discardedReason").and_then(Value::as_str) == Some("older_wgc_composition")
+}
+
+pub(super) fn dom_wait_condition(condition: &str) -> bool {
+    matches!(condition, "dom_present" | "dom_absent")
+}
+
+fn evaluate_dom_wait_observation(
+    condition: &str, observation: Result<JsonObject, crate::providers::ProviderError>,
+) -> Result<(bool, JsonObject), crate::providers::ProviderError> {
+    let payload = observation?;
+    if payload.get("observationCompleted").and_then(Value::as_bool) == Some(true)
+        && payload.get("searchComplete").and_then(Value::as_bool) == Some(true)
+        && let Some(found) = payload.get("found").and_then(Value::as_bool)
+    {
+        return Ok((found == (condition == "dom_present"), payload));
+    }
+    Err(crate::providers::ProviderError::new("provider_unavailable",
+        "DOM existence query did not return a complete boolean sample.", payload))
 }
 
 fn evaluate_presence_observation(
@@ -3878,6 +3926,49 @@ pub(crate) fn diff_window_summaries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dom_wait_requires_complete_boolean_samples_and_never_promotes_errors() {
+        for found in [false, true] {
+            for condition in ["dom_present", "dom_absent"] {
+                let payload = json!({"found":found,"searchComplete":true,"observationCompleted":true}).as_object().unwrap().clone();
+                assert_eq!(evaluate_dom_wait_observation(condition, Ok(payload)).unwrap().0, found == (condition == "dom_present"));
+            }
+        }
+        for payload in [json!({"found":false}),
+            json!({"found":false,"searchComplete":false,"observationCompleted":true}),
+            json!({"found":false,"searchComplete":true,"observationCompleted":false}),
+            json!({"found":null,"searchComplete":true,"observationCompleted":true})] {
+            assert!(evaluate_dom_wait_observation("dom_absent", Ok(payload.as_object().unwrap().clone())).is_err());
+        }
+        let error = crate::providers::ProviderError::new("target_not_found", "page exited",
+            json!({"found":false,"searchComplete":true,"observationCompleted":true}).as_object().unwrap().clone());
+        assert!(evaluate_dom_wait_observation("dom_absent", Err(error)).is_err());
+    }
+
+    #[test]
+    fn dom_wait_validates_query_scope_and_provider_gate_without_target_cache_writes() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for condition in ["dom_present","dom_absent"] {
+            let valid = json!({"condition":condition,"query":{"selector":"#saved"}});
+            let blocked = runtime.run_tool("observe.waitFor", &valid);
+            assert_eq!(blocked["error"]["code"], "capability_disabled");
+            for key in ["captureAttempted","minimizedWakeAttempted","dispatched","conditionVerified","verified"] {
+                assert_eq!(blocked["evidence"][key], false, "{key}: {blocked:?}");
+            }
+            for query in [json!({}),json!({"selector":" "}),json!({"selector":true}),
+                json!({"selector":"#saved","pageId":null}),json!({"selector":"#saved","unknown":true})] {
+                let invalid = runtime.run_tool("observe.waitFor", &json!({"condition":condition,"query":query}));
+                assert_eq!(invalid["error"]["code"], "validation_failed");
+            }
+            for field in ["sessionId","windowHandleHash"] {
+                let mut args = valid.clone(); args[field] = json!("must-not-be-looked-up");
+                let invalid = runtime.run_tool("observe.waitFor", &args);
+                assert_eq!(invalid["error"]["code"], "validation_failed");
+            }
+        }
+        assert!(runtime.state.read().unwrap().targets.is_empty());
+    }
 
     #[test]
     fn value_wait_validates_expectation_and_control_before_session_lookup() {

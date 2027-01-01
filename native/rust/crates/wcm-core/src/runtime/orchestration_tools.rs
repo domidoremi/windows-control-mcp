@@ -1218,6 +1218,16 @@ impl Runtime {
                         ev, false,
                     );
                 }
+                if step.tool == "observe.waitFor"
+                    && step.arguments.get("condition").and_then(Value::as_str).is_some_and(super::core_tools::dom_wait_condition)
+                    && !self.dom_wait_enabled()
+                {
+                    let mut ev = step_evidence(&path);
+                    ev.insert("enableEnv".into(), json!("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER"));
+                    return failure(tool, started_at, "capability_disabled",
+                        "Workflow DOM waiting requires the DOM provider. No steps ran.",
+                        "Enable the DOM provider for this trusted runtime and configure a loopback CDP endpoint.", ev, false);
+                }
                 // A bound session's hints are known after patching. Do not inspect live
                 // sessions during preflight when the caller supplies a literal sessionId.
                 let source = step.session_from_step.map(|source| &plan.steps[source]);

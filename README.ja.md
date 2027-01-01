@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.72.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.73.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -250,6 +250,14 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 値は明示的な要求時のみ読み取ります。対象は textarea または `input type="text"` で、いずれも `autocomplete` が空・`on`・`off` の場合に限定します。他の入力型や自動入力の意味を持つ項目から値を返しません。空文字の取得成功は有効です。Unicode スカラー数で制限した本文は `data.values[0].text` のみに返し、evidence・要約・ワークフローのレシートには含めません。DOM は `includeText=true` と `includeRangeValue=true` をページへのアクセス前に拒否します。
 
 `timeoutMs` は `min(timeoutMs,2500)` ミリ秒のクライアント CDP I/O 予算です。リモート JavaScript の停止やブラウザー実行の厳密な期限は保証しません。期限後のサンプルは破棄します。ワークフローの `targetFromStep` も同じ制約で DOM 解決元を受け付けます。リプレイは再検索せず、値本文を保持しない過去のレシートを返します。
+
+### Web 要素の出現・消失を待つ
+
+DOM provider を有効にし、ループバック CDP を設定してから `observe.waitFor` を呼び出します：`{"condition":"dom_present","query":{"pageId":"<pageId>","selector":"#save-success"},"timeoutMs":5000}`。読み込み表示の消失には `dom_absent` を使います。`query` は `selector`、`text`、`role`、`pageId`、`pageUrl`、`pageTitle` のみを受け付け、指定値は空白以外を含む文字列とし、要素の条件を一つ以上指定します。ウィンドウハッシュとネイティブ観測 sessionId は受け付けません。
+
+最初の読み取りでページが一意に一致する必要があります。pageId は完全一致、pageUrl/pageTitle は大文字小文字を区別する部分一致です。同じ endpoint と target ID を固定し、各読み取りの前後で確認します。ページが失われても別ページへ切り替えません。ロケーターを再検索する方式で、ノードや文書を固定せず、同じページ内のナビゲーションも防ぎません。トップレベル document のみを検査し、iframe 内や shadow tree は対象外です。存在は可視性、有効状態、クリック可能性、保存完了を証明しません。
+
+完全な Boolean サンプルだけが条件を満たせます。ページ終了、スクリプト・通信失敗、識別情報の不一致を消失とみなしません。各読み取りは待機の残り時間を共有し、CDP 通信は最大 2500ms です。遅延サンプルは成功せず、期限はリモート JavaScript を強制停止しません。結果は found、完全性、識別情報の診断のみで、本文、フォーム値、ターゲットオブジェクトを返しません。入力、フォーカス、キャプチャ、ターゲットキャッシュへの書き込みは行いません。`conditionVerified=true` はその条件サンプルのみを確認し、全体の `verified=false` を維持します。成功したワークフローを同じキーで再生しても、履歴の回収だけでページを再検索しません。
 
 ### スライダーや進捗表示を読み取る
 

@@ -309,6 +309,39 @@ fn wait_region_constraint() -> Value {
     })
 }
 
+pub(crate) static DOM_WAIT_QUERY_SCHEMA: LazyLock<JsonObject> = LazyLock::new(|| {
+    let nonblank = json!({"type":"string", "minLength":1, "pattern":"\\S"});
+    let mut schema = object_schema(json!({
+        "selector": nonblank, "text": nonblank, "role": nonblank,
+        "pageId": nonblank, "pageUrl": nonblank, "pageTitle": nonblank
+    }), &[]);
+    schema.insert("anyOf".into(), json!([
+        {"required":["selector"]}, {"required":["text"]}, {"required":["role"]}
+    ]));
+    schema.insert("description".into(), json!("DOM waits require the enabled DOM provider, at least one non-blank selector/text/role, and one uniquely matching CDP page. pageId is exact; pageUrl/pageTitle are case-sensitive substrings. The first page endpoint and target ID are pinned for this wait, not a node or document. Queries inspect the top-level document only, not iframe contents or shadow trees. A completed boolean existence sample can satisfy dom_present/dom_absent; page loss, transport/script failure and incomplete samples never confirm absence. No input, focus, capture or target cache write. Client transport uses the remaining wait budget capped at 2500ms per read; remote JavaScript is not hard-cancelled and late samples cannot succeed."));
+    schema
+});
+
+fn add_dom_wait_constraint(schema: &mut JsonObject) {
+    let mut prior = JsonObject::new();
+    for key in ["if", "then", "else"] {
+        if let Some(value) = schema.remove(key) { prior.insert(key.into(), value); }
+    }
+    schema.insert("if".into(), json!({
+        "required":["condition"], "properties":{"condition":{"enum":["dom_present","dom_absent"]}}
+    }));
+    schema.insert("then".into(), json!({
+        "required":["query"],
+        "properties":{
+            "query": &*DOM_WAIT_QUERY_SCHEMA, "windowHandleHash":{"not":{}},
+            "sessionId":{"not":{}}, "expectedToggleState":{"not":{}},
+            "expectedExpansionState":{"not":{}}, "expectedValue":{"not":{}},
+            "minimumRangeValue":{"not":{}}, "maximumRangeValue":{"not":{}}
+        }
+    }));
+    schema.insert("else".into(), Value::Object(prior));
+}
+
 fn visual_query_schema() -> Value {
     json!({
         "type": "object",
@@ -710,7 +743,8 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                                 "frame_changed",
                                 "uia_present", "uia_absent", "uia_toggle_state", "uia_expansion_state", "uia_range_value", "uia_value_equals",
                                 "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected",
-                                "window_present", "window_absent"
+                                "window_present", "window_absent",
+                                "dom_present", "dom_absent"
                             ]
                         },
                         "expectedToggleState": { "type": "string", "enum": ["off", "on", "indeterminate"], "description": "Required only for condition=uia_toggle_state; other conditions reject this argument. A matching independent CurrentToggleState read establishes conditionVerified only and leaves the original click receipt unchanged." },
@@ -788,6 +822,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 );
                 add_range_wait_constraint(&mut schema, boolean_wait_constraint());
                 add_value_wait_constraint(&mut schema, boolean_wait_constraint());
+                add_dom_wait_constraint(&mut schema);
                 schema
             },
         },
@@ -2007,25 +2042,24 @@ mod tests {
 
     #[test]
     fn wait_for_schema_requires_toggle_expectation_only_for_toggle_condition() {
-        let root = Value::Object(tool_by_name("observe.waitFor").unwrap().input_schema);
-        assert_eq!(root["required"], json!(["condition"]));
-        let schema = &root["else"]["else"];
-        assert_eq!(
-            schema["if"],
-            json!({
-                "properties": { "condition": { "const": "uia_toggle_state" } },
-                "required": ["condition"]
-            }),
-        );
-        assert_eq!(
-            schema["then"],
-            json!({ "required": ["expectedToggleState"], "properties":{"query": &*UIA_QUERY_SCHEMA},
-                "not":{"required":["expectedExpansionState"]} }),
-        );
-        assert_eq!(
-            schema["else"]["not"],
-            json!({ "required": ["expectedToggleState"] }),
-        );
+        let tool = tool_by_name("observe.waitFor").unwrap();
+        let validate = |args: &Value| crate::schema_validation::validate_against_schema(args, &tool.input_schema, "$");
+        let mut args = json!({"condition":"uia_toggle_state",
+            "query":{"windowHandleHash":"w","automationId":"Toggle"}});
+        assert!(validate(&args).is_some());
+        for state in ["off", "on", "indeterminate"] {
+            args["expectedToggleState"] = json!(state);
+            assert!(validate(&args).is_none(), "{args}");
+        }
+        args["expectedExpansionState"] = json!("expanded");
+        assert!(validate(&args).is_some());
+        for mut args in [json!({"condition":"window_present","windowHandleHash":"w"}),
+            json!({"condition":"dom_present","query":{"selector":"#saved"}}),
+            json!({"condition":"uia_enabled","query":{"windowHandleHash":"w","automationId":"Toggle"}})] {
+            assert!(validate(&args).is_none(), "{args}");
+            args["expectedToggleState"] = json!("on");
+            assert!(validate(&args).is_some(), "{args}");
+        }
     }
 
     #[test]
