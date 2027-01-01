@@ -1517,7 +1517,7 @@ mod imp {
                 Self::Enabled => Some((UIA_IsEnabledPropertyId, "IsEnabled")),
                 Self::Offscreen => Some((UIA_IsOffscreenPropertyId, "IsOffscreen")),
                 Self::Selected => Some((UIA_SelectionItemIsSelectedPropertyId, "SelectionItem.IsSelected")),
-                Self::Toggle => None,
+                Self::Toggle | Self::Expansion => None,
             }
         }
     }
@@ -1561,6 +1561,19 @@ mod imp {
             self.raw_state = Some(state.0);
             if toggle_state_name(state).is_none() {
                 let message = format!("CurrentToggleState returned an unknown state: {}.", state.0);
+                self.error = Some(message.clone());
+                return Err(uia_error("provider_unavailable", message, self.property.action()));
+            }
+            Ok(())
+        }
+
+        fn complete_expansion(&mut self, result: windows::core::Result<ExpandCollapseState>) -> Result<(), ProviderError> {
+            self.read_attempted = true;
+            let state = result.map_err(|error| self.failed("CurrentExpandCollapseState", error))?;
+            self.read_completed = true;
+            self.raw_state = Some(state.0);
+            if expansion_name(state).is_none() {
+                let message = format!("CurrentExpandCollapseState returned an unknown state: {}.", state.0);
                 self.error = Some(message.clone());
                 return Err(uia_error("provider_unavailable", message, self.property.action()));
             }
@@ -1644,6 +1657,13 @@ mod imp {
                         resolved.element.GetCurrentPropertyValueEx(id, true)
                     });
                 }
+                if matches!(observation.property, StateProperty::Expansion) {
+                    let pattern = unsafe {
+                        resolved.element.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                    }.map_err(|error| observation.failed("GetCurrentPatternAs(IUIAutomationExpandCollapsePattern)", error))?;
+                    observation.read_attempted = true;
+                    return observation.complete_expansion(unsafe { pattern.CurrentExpandCollapseState() });
+                }
                 let pattern = unsafe {
                     resolved
                         .element
@@ -1719,6 +1739,10 @@ mod imp {
         let (state, raw_state) = match property {
             StateProperty::Toggle => (
                 json!(observation.raw_state.and_then(|raw| toggle_state_name(ToggleState(raw)))),
+                json!(observation.raw_state),
+            ),
+            StateProperty::Expansion => (
+                json!(observation.raw_state.and_then(|raw| expansion_name(ExpandCollapseState(raw)))),
                 json!(observation.raw_state),
             ),
             StateProperty::Enabled | StateProperty::Offscreen | StateProperty::Selected => {
@@ -4047,6 +4071,130 @@ mod imp {
         }
 
         #[test]
+        fn expansion_state_reader_preserves_four_valid_states_and_read_only_boundary() {
+            assert_eq!(StateProperty::Expansion.control_flag(), None);
+            for (state, expected) in [
+                (ExpandCollapseState_Collapsed, "collapsed"),
+                (ExpandCollapseState_Expanded, "expanded"),
+                (ExpandCollapseState_PartiallyExpanded, "partiallyExpanded"),
+                (ExpandCollapseState_LeafNode, "leafNode"),
+            ] {
+                let mut observation = StateObservation { property: StateProperty::Expansion, ..Default::default() };
+                observation.complete_expansion(Ok(state)).unwrap();
+                let payload = finish_state_read(Ok(state_payload(true)), &observation, 11).unwrap();
+                assert_eq!(payload["action"], "read_expansion_state");
+                assert_eq!(payload["expansionState"], expected);
+                assert_eq!(payload["observationCompleted"], true);
+                assert_eq!(payload["observationStatus"], "state_read");
+                assert_eq!(payload["expansionStateObservation"], json!({
+                    "method":"IUIAutomationExpandCollapsePattern.CurrentExpandCollapseState",
+                    "readAttempted":true, "readCompleted":true, "rawState":state.0,
+                    "hresult":null, "error":null, "elapsedMs":11,
+                }));
+                assert_eq!(payload["requestedIndex"], 2);
+                assert_eq!(payload["uiaSearchTiming"]["elapsedMs"], 7);
+                assert!(!payload.contains_key("toggleState"));
+                assert_state_read_only(&payload);
+            }
+        }
+
+        #[test]
+        fn expansion_state_reader_rejects_unknown_state_without_confirming_an_observation() {
+            let mut observation = StateObservation { property: StateProperty::Expansion, ..Default::default() };
+            let mut error = observation.complete_expansion(Ok(ExpandCollapseState(99))).unwrap_err();
+            error.payload.extend(state_payload(true));
+            let error = finish_state_read(Err(error), &observation, 11).unwrap_err();
+            assert_eq!(error.code, "provider_unavailable");
+            assert_eq!(error.payload["expansionState"], Value::Null);
+            assert_eq!(error.payload["expansionStateObservation"]["rawState"], 99);
+            assert_eq!(error.payload["expansionStateObservation"]["readAttempted"], true);
+            assert_eq!(error.payload["expansionStateObservation"]["readCompleted"], true);
+            assert_eq!(error.payload["expansionStateObservation"]["hresult"], Value::Null);
+            assert!(error.payload["expansionStateObservation"]["error"].as_str().unwrap().contains("unknown state"));
+            assert_eq!(error.payload["observationCompleted"], false);
+            assert_eq!(error.payload["observationStatus"], "unavailable");
+            assert_state_read_only(&error.payload);
+        }
+
+        #[test]
+        fn expansion_state_reader_retains_pattern_and_getter_failures_without_fallback() {
+            let hresult = windows::core::HRESULT(-2_147_467_259);
+            for getter_read in [false, true] {
+                let mut observation = StateObservation { property: StateProperty::Expansion, ..Default::default() };
+                let failure = windows::core::Error::from_hresult(hresult);
+                let mut error = if getter_read {
+                    observation.complete_expansion(Err(failure)).unwrap_err()
+                } else {
+                    observation.failed("GetCurrentPatternAs(IUIAutomationExpandCollapsePattern)", failure)
+                };
+                error.payload.extend(state_payload(true));
+                let error = finish_state_read(Err(error), &observation, 11).unwrap_err();
+                assert_eq!(error.code, "provider_unavailable");
+                let payload = error.payload;
+                assert_eq!(payload["expansionState"], Value::Null);
+                assert_eq!(payload["expansionStateObservation"]["hresult"], hresult.0);
+                assert_eq!(payload["expansionStateObservation"]["readAttempted"], getter_read);
+                assert_eq!(payload["expansionStateObservation"]["readCompleted"], false);
+                assert_eq!(payload["expansionStateObservation"]["rawState"], Value::Null);
+                assert!(payload["expansionStateObservation"]["error"].as_str().unwrap().contains(
+                    if getter_read { "CurrentExpandCollapseState" } else { "GetCurrentPatternAs" }
+                ));
+                assert_eq!(payload["observationCompleted"], false);
+                assert_state_read_only(&payload);
+            }
+        }
+
+        #[test]
+        fn expansion_state_reader_identity_loss_revokes_target_and_state_but_keeps_diagnostics() {
+            let mut observation = StateObservation { property: StateProperty::Expansion, ..Default::default() };
+            observation.complete_expansion(Ok(ExpandCollapseState_Expanded)).unwrap();
+            for operation_failed in [false, true] {
+                let payload = state_payload(false);
+                let result = if operation_failed {
+                    let mut error = uia_error("timeout", "Synthetic search timeout.", "find");
+                    error.payload.extend(payload);
+                    Err(error)
+                } else {
+                    Ok(payload)
+                };
+                let error = finish_state_read(result, &observation, 11).unwrap_err();
+                assert_eq!(error.code, "stale_target");
+                let payload = error.payload;
+                assert_eq!(payload["expansionState"], Value::Null);
+                assert!(!payload.contains_key("target"));
+                assert_eq!(payload["targetResolved"], false);
+                assert_eq!(payload["uiaStateIdentityMatched"], false);
+                assert_eq!(payload["expansionStateObservation"]["rawState"], ExpandCollapseState_Expanded.0);
+                assert_eq!(payload["observationCompleted"], false);
+                assert_eq!(payload["observationStatus"], "unavailable");
+                if operation_failed {
+                    assert_eq!(payload["uiaStateReadFailure"]["code"], "timeout");
+                }
+                assert_state_read_only(&payload);
+            }
+        }
+
+        #[test]
+        fn expansion_state_reader_preserves_only_completed_negative_searches_as_observations() {
+            let observation = StateObservation { property: StateProperty::Expansion, ..Default::default() };
+            for complete in [false, true] {
+                let mut error = uia_error("target_not_found", "No matching element.", "find");
+                error.payload.extend(state_payload(true));
+                error.payload.remove("target");
+                error.payload.insert("targetResolved".into(), json!(false));
+                error.payload.insert("observationCompleted".into(), json!(complete));
+                error.payload.insert("observationStatus".into(), json!(if complete { "not_found" } else { "incomplete" }));
+                let error = finish_state_read(Err(error), &observation, 11).unwrap_err();
+                assert_eq!(error.code, "target_not_found");
+                assert_eq!(error.payload["expansionState"], Value::Null);
+                assert_eq!(error.payload["observationCompleted"], complete);
+                assert_eq!(error.payload["observationStatus"], if complete { "not_found" } else { "unavailable" });
+                assert_eq!(error.payload["expansionStateObservation"]["readAttempted"], false);
+                assert_state_read_only(&error.payload);
+            }
+        }
+
+        #[test]
         fn toggle_state_reader_preserves_three_valid_states_and_read_only_boundary() {
             for (state, expected) in [
                 (ToggleState_Off, "off"), (ToggleState_On, "on"),
@@ -5222,6 +5370,7 @@ pub(crate) use imp::{ComGuard, WaitReader, create_automation, uia_list};
 pub(crate) enum StateProperty {
     #[default]
     Toggle,
+    Expansion,
     Enabled,
     Offscreen,
     Selected,
@@ -5231,6 +5380,7 @@ impl StateProperty {
     fn action(self) -> &'static str {
         match self {
             Self::Toggle => "read_toggle_state",
+            Self::Expansion => "read_expansion_state",
             Self::Enabled => "read_enabled",
             Self::Offscreen => "read_offscreen",
             Self::Selected => "read_selected",
@@ -5240,6 +5390,7 @@ impl StateProperty {
     fn method(self) -> &'static str {
         match self {
             Self::Toggle => "IUIAutomationTogglePattern.CurrentToggleState",
+            Self::Expansion => "IUIAutomationExpandCollapsePattern.CurrentExpandCollapseState",
             Self::Enabled => "IUIAutomationElement.GetCurrentPropertyValueEx(IsEnabled, true)",
             Self::Offscreen => "IUIAutomationElement.GetCurrentPropertyValueEx(IsOffscreen, true)",
             Self::Selected => "IUIAutomationElement.GetCurrentPropertyValueEx(SelectionItem.IsSelected, true)",
@@ -5249,6 +5400,7 @@ impl StateProperty {
     pub(crate) fn field(self) -> &'static str {
         match self {
             Self::Toggle => "toggleState",
+            Self::Expansion => "expansionState",
             Self::Enabled => "isEnabled",
             Self::Offscreen => "isOffscreen",
             Self::Selected => "isSelected",
@@ -5258,6 +5410,7 @@ impl StateProperty {
     fn observation(self) -> &'static str {
         match self {
             Self::Toggle => "toggleStateObservation",
+            Self::Expansion => "expansionStateObservation",
             Self::Enabled => "enabledObservation",
             Self::Offscreen => "offscreenObservation",
             Self::Selected => "selectedObservation",

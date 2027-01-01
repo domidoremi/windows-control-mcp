@@ -2075,11 +2075,55 @@ $window.Content = $panel
                     assert_eq!(result[section]["fallbackAttempted"], false);
                 }
                 assert_eq!(read_expansion(&parent), state);
+                let waited = runtime.run_tool("observe.waitFor", &json!({
+                    "condition":"uia_expansion_state","expectedExpansionState":state,
+                    "query":{"windowHandleHash":hash,"automationId":"87"},
+                    "timeoutMs":3000,"intervalMs":50
+                }));
+                assert_eq!(waited["ok"], true, "{waited:?}");
+                for section in ["data","evidence"] {
+                    assert_eq!(waited[section]["expansionState"], state);
+                    assert_eq!(waited[section]["expectedExpansionState"], state);
+                    assert_eq!(waited[section]["conditionVerified"], true);
+                    assert_eq!(waited[section]["verified"], false);
+                    assert_eq!(waited[section]["dispatched"], false);
+                    assert_eq!(waited[section]["captureAttempted"], false);
+                    assert_eq!(waited[section]["minimizedWakeAttempted"], false);
+                }
             }
+            let mismatched = runtime.run_tool("observe.waitFor", &json!({
+                "condition":"uia_expansion_state","expectedExpansionState":"expanded",
+                "query":{"windowHandleHash":hash,"automationId":"87"},
+                "timeoutMs":100,"intervalMs":50
+            }));
+            assert_eq!(mismatched["error"]["code"], "timeout", "{mismatched:?}");
+            assert_eq!(mismatched["evidence"]["conditionVerified"], false);
+            assert_eq!(mismatched["evidence"]["dispatched"], false);
+            let wait_workflow = json!({"idempotencyKey":"owned-expansion-wait","steps":[{
+                "tool":"observe.waitFor","arguments":{
+                    "condition":"uia_expansion_state","expectedExpansionState":"collapsed",
+                    "query":{"windowHandleHash":hash,"automationId":"87"},"timeoutMs":3000,"intervalMs":50
+                }
+            }]});
+            let workflow_waited = runtime.run_tool("workflow.run", &wait_workflow);
+            assert_eq!(workflow_waited["ok"], true, "{workflow_waited:?}");
             let expanded = runtime.run_tool("action.interact", &json!({"action":"expand","targetId":parent}));
             assert_eq!(expanded["ok"], true, "{expanded:?}");
+            let wait_replay = runtime.run_tool("workflow.run", &wait_workflow);
+            assert_eq!(wait_replay["ok"], true, "{wait_replay:?}");
+            assert_eq!(wait_replay["evidence"]["replayed"], true);
+            assert_eq!(wait_replay["evidence"]["stepsRun"], 0);
+            assert_eq!(read_expansion(&parent), "expanded");
             let leaf = resolve(88);
             assert_eq!(read_expansion(&leaf), "leafNode");
+            let leaf_waited = runtime.run_tool("observe.waitFor", &json!({
+                "condition":"uia_expansion_state","expectedExpansionState":"leafNode",
+                "query":{"windowHandleHash":hash,"automationId":"88"},"timeoutMs":3000,"intervalMs":50
+            }));
+            assert_eq!(leaf_waited["ok"], true, "{leaf_waited:?}");
+            assert_eq!(leaf_waited["data"]["expansionState"], "leafNode");
+            assert_eq!(leaf_waited["evidence"]["conditionVerified"], true);
+            assert_eq!(leaf_waited["evidence"]["dispatched"], false);
             for action in ["expand", "collapse"] {
                 let result = runtime.run_tool("action.interact", &json!({"action":action,"targetId":leaf}));
                 assert_eq!(result["error"]["code"], "unsupported_target", "{result:?}");
@@ -2230,6 +2274,7 @@ $window.Content = $panel
         println!("document-readback={}", json!({"documentCasesPassed":cases,"rangeValueCasesPassed":3,
             "rangeValueWriteCasesPassed":9,"rangeValueWorkflowReplaySkippedDispatch":true,
             "expansionCasesPassed":7,
+            "expansionWaitCasesPassed":7,"expansionWaitWorkflowReplaySkippedRead":true,
             "cleanupVerified":true, "foregroundPreserved":true, "cursorPreserved":true}));
     }
 

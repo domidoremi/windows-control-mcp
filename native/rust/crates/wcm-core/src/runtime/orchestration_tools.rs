@@ -1689,7 +1689,7 @@ fn check_bound_observation(
         return Ok(());
     }
     if !native_wait_condition(args["condition"].as_str().unwrap_or_default()) {
-        return invalid("condition", "A bound wait requires uia_present, uia_absent, uia_toggle_state, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected or uia_unselected.");
+        return invalid("condition", "A bound wait requires uia_present, uia_absent, uia_toggle_state, uia_expansion_state, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected or uia_unselected.");
     }
     if !scoped || start.get("includeUiaEvents") != Some(&Value::Bool(true)) {
         return invalid("sessionFromStep", "Reference an observe.start with includeUiaEvents=true and a target window.");
@@ -2480,6 +2480,7 @@ mod tests {
             json!({"condition":"uia_absent", "query":{"windowHandleHash":" fixture "},
                    "intervalMs":200.0, "eventFallbackMs":200.0}),
             json!({"condition":"uia_toggle_state", "expectedToggleState":"off", "query":{"automationId":"box"}}),
+            json!({"condition":"uia_expansion_state", "expectedExpansionState":"expanded", "query":{"automationId":"tree"}}),
             json!({"condition":"uia_enabled", "query":{"automationId":"save"}}),
             json!({"condition":"uia_disabled", "query":{"nameExact":"Save"}}),
             json!({"condition":"uia_onscreen", "query":{"nameExact":"Save"}}),
@@ -2497,6 +2498,8 @@ mod tests {
             (0, json!({"includeUiaEvents":false}), "sessionFromStep"),
             (1, json!({"condition":"window_present","query":{"titleContains":"Fixture"}}), "arguments.condition"),
             (1, json!({"condition":"uia_toggle_state"}), "arguments.expectedToggleState"),
+            (1, json!({"condition":"uia_expansion_state","query":{"automationId":"tree"}}), "arguments.expectedExpansionState"),
+            (1, json!({"condition":"uia_expansion_state","expectedExpansionState":"expanded","query":{"index":0}}), "arguments.query"),
             (1, json!({"condition":"uia_enabled", "query":{"index":1}}), "arguments.query"),
             (1, json!({"condition":"uia_disabled", "query":{"nameExact":"Save", "windowHandleHash":"other"}}), "arguments.query.windowHandleHash"),
             (1, json!({"windowHandleHash":" "}), "arguments.windowHandleHash"),

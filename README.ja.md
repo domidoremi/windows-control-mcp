@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.62.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.63.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -223,6 +223,18 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 
 `expansionSetAcknowledged` は API 応答を記録します。`expansionVerified` は応答、同一性、一致する後状態を必要とし、no-op では false のままです。全体の `verified` も false です。同一性が失われた場合は状態サンプルと比較を破棄し、応答と送信進捗を保持します。`timeoutMs` は検索を制限しますが、同期 COM 呼び出しの上限ではありません。不明な送信を再試行する前に状態を確認してください。アプリケーションの完了や外部 provider の副作用がないことは保証しません。
 
+### 展開状態を待つ
+
+展開要求の後に `observe.waitFor` で独立して状態を待ち、操作を繰り返しません。
+
+```json
+{"condition":"uia_expansion_state","expectedExpansionState":"expanded","windowHandleHash":"<windowHandleHash>","query":{"automationId":"FolderNode"},"timeoutMs":3000,"evidenceLevel":"standard"}
+```
+
+この条件だけが `expectedExpansionState` を必須として受け付けます。値は `collapsed`、`expanded`、`partiallyExpanded`、`leafNode` です。ウィンドウ範囲とコントロールセレクターが必要です。毎回 `CurrentExpandCollapseState` を読み取り、pattern 不在、不明な値、読み取り失敗、ウィンドウ同一性の喪失で停止します。完全な検索でコントロールが未検出の場合や、有効な状態が一致しない場合は待機を続けます。展開操作とは異なり、読み取り専用の待機では `leafNode` と照合できます。
+
+一致時は `conditionVerified=true`、`verified=false`、`dispatched=false` を返し、先行操作との因果関係は検証しません。`expansionStateObservation` に診断を保持します。入力、画像取得、ウィンドウ復帰は行いません。任意のネイティブ UIA セッションでは展開属性通知で独立読み取りを起こし、定期再確認も行います。通知自体は状態を検証せず、イベントキューを消費しません。同期 COM が期限を超える場合も、遅れて一致した状態では成功しません。ワークフローのウィンドウ／セッション参照と `automation.step.verify.expected`（`query.windowHandleHash` が必要）にも対応します。再実行は過去の結果を返し、読み取りを繰り返しません。
+
 ### 同じワークフローで解決・操作・読み取りを行う
 
 `workflow.run` を有効にした後、`targetFromStep` で先行する `target.resolve` の ID を `target.read`、`target.preview`、`screenshot.capture` または `action.interact` に渡せます。次の例をプレビューし、実行時は `dryRun` を `false` にします。ウィンドウハッシュと AutomationId は実際の値に置き換えてください。
@@ -369,7 +381,7 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 }
 ```
 
-この参照を利用できる条件は `uia_present`、`uia_absent`、`uia_toggle_state`、`uia_enabled`、`uia_disabled`、`uia_onscreen`、`uia_offscreen` です。待機時のウィンドウハッシュは省略するか、開始時と同じ値を指定します。`eventFallbackMs` は `intervalMs` 以上に設定します。待機に失敗しても `alwaysRun: true` によりセッションの停止を試みます。結果は `evidence.observationStops` で確認できます。
+この参照を利用できる条件は `uia_present`、`uia_absent`、`uia_toggle_state`、`uia_expansion_state`、`uia_enabled`、`uia_disabled`、`uia_onscreen`、`uia_offscreen`、`uia_selected`、`uia_unselected` です。待機時のウィンドウハッシュは省略するか、開始時と同じ値を指定します。`eventFallbackMs` は `intervalMs` 以上に設定します。待機に失敗しても `alwaysRun: true` によりセッションの停止を試みます。結果は `evidence.observationStops` で確認できます。
 
 「保存」ボタンが表示されてもまだ使えない場合は、待機ステップの `condition` を `uia_enabled` に変更します。無効になるまで待つ場合は `uia_disabled` を指定します。どちらもウィンドウまたはネイティブセッションと、`automationId` や `nameExact` などのコントロールセレクターが必要です。セッションがない場合、`observe.waitFor` は対象ウィンドウをポーリングします。コントロールが見つからない場合は待機を続け、プロパティを取得できない場合はエラーを返します。読み取り結果は `evidence.isEnabled` と `evidence.enabledObservation` に残ります。一致は取得時の状態だけを示し、クリックの実行や保存の成功は確認しません。
 
@@ -420,7 +432,7 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 
 一致するコントロールの出現を待つには `uia_present`、検索が完了して一致がないことを確認するには `uia_absent` を指定します。例えば、進捗バーの `automationId` と `uia_absent` を組み合わせると、バーが消えるまで待機できます。対象ウィンドウの消失やツリーの読み取り失敗は不在の証明になりません。
 
-無効になるのを待つ場合は `uia_disabled`、トグル状態を待つ場合は `uia_toggle_state` と `expectedToggleState`（`on`、`off`、`indeterminate`）を指定します。`uia_onscreen` と `uia_offscreen` も指定できます。7 つの UIA 条件はいずれも `query.windowHandleHash` とコントロールのセレクターが必要です。セッションを使わずにポーリングし、入力、画面取得、ウィンドウの復帰は行いません。見つからないコントロールを無効とは判定しません。
+無効になるのを待つ場合は `uia_disabled`、トグル状態を待つ場合は `uia_toggle_state` と `expectedToggleState`（`on`、`off`、`indeterminate`）を指定します。`uia_onscreen`、`uia_offscreen`、`uia_selected`、`uia_unselected`、`uia_expansion_state` も指定でき、展開状態には `expectedExpansionState` が必要です。`verify.expected` 内のすべての UIA 条件に `query.windowHandleHash` とコントロールセレクターが必要です。セッションを使わずにポーリングし、入力、画面取得、ウィンドウの復帰は行いません。見つからないコントロールを無効とは判定しません。
 
 待機は最大 4 ステップのうち 1 ステップを使い、操作と任意のプレビューの後、任意の画面取得の前に実行されます。タイムアウトすると画面取得は行いません。`evidence.conditionResult` と `actionResult` は別々に確認してください。`conditionVerified: true` は観測時の状態を示し、操作との因果関係は証明しません。再生時は過去の結果を返します。操作が送信された可能性がある場合、同じ条件で `observe.waitFor` のみを再試行します。
 
