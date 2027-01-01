@@ -10,6 +10,35 @@ use crate::types::JsonObject;
 
 pub const WORKFLOW_MAX_STEPS: usize = 20;
 
+pub(crate) fn validate_range_wait(args: &JsonObject) -> Result<(), AutomationPlanError> {
+    let range_wait = args.get("condition").and_then(Value::as_str) == Some("uia_range_value");
+    for field in ["minimumRangeValue", "maximumRangeValue"] {
+        if let Some(value) = args.get(field) {
+            if !range_wait {
+                return Err(AutomationPlanError::new(format!("$.{field}"),
+                    "Range bounds are supported only for condition=uia_range_value."));
+            }
+            if !value.as_f64().is_some_and(f64::is_finite) {
+                return Err(AutomationPlanError::new(format!("$.{field}"),
+                    "Range bounds must be finite numbers."));
+            }
+        }
+    }
+    if range_wait {
+        let minimum = args.get("minimumRangeValue").and_then(Value::as_f64);
+        let maximum = args.get("maximumRangeValue").and_then(Value::as_f64);
+        if minimum.is_none() && maximum.is_none() {
+            return Err(AutomationPlanError::new("$.minimumRangeValue",
+                "uia_range_value requires minimumRangeValue or maximumRangeValue."));
+        }
+        if minimum.zip(maximum).is_some_and(|(min, max)| min > max) {
+            return Err(AutomationPlanError::new("$.maximumRangeValue",
+                "maximumRangeValue must be at least minimumRangeValue."));
+        }
+    }
+    Ok(())
+}
+
 pub fn is_workflow_allowlisted(tool_name: &str) -> bool {
     if DEFAULT_TOOL_NAMES.contains(&tool_name) {
         return true;
@@ -867,9 +896,13 @@ pub fn build_automation_plan_checked(
             if let Some(issue) = validate_against_schema(expected, &EXPECTED_CONDITION_SCHEMA, "$.verify.expected") {
                 return Err(AutomationPlanError::new(
                     issue.path,
-                    "Use a nonempty window query for window_present/window_absent. For uia_present, uia_absent, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected, uia_unselected, uia_toggle_state or uia_expansion_state supply query.windowHandleHash and a control selector; supply expectedToggleState only for uia_toggle_state and expectedExpansionState only for uia_expansion_state.",
+                    "Use a nonempty window query for window_present/window_absent. For UIA conditions supply query.windowHandleHash and a control selector; supply expectedToggleState only for uia_toggle_state, expectedExpansionState only for uia_expansion_state, and at least one minimumRangeValue/maximumRangeValue bound only for uia_range_value.",
                 ));
             }
+            let expected_args = expected.as_object().unwrap();
+            validate_range_wait(expected_args).map_err(|error| AutomationPlanError::new(
+                format!("$.verify.expected{}", error.input_path.trim_start_matches('$')), error.message,
+            ))?;
             Some(expected.clone())
         }
     };
@@ -1849,6 +1882,26 @@ mod tests {
         }
         args["verify"]["screenshot"] = json!(true);
         assert_eq!(build(&args).unwrap().exceeded_budget_field(), Some("$.budget.maxSteps"));
+    }
+
+    #[test]
+    fn automation_plan_binds_range_bounds_and_rejects_reversed_interval_before_actions() {
+        let mut args = json!({
+            "resolve":{"kind":"point","bounds":{"left":1,"top":1,"width":0,"height":0}},
+            "action":{"type":"click"},
+            "verify":{"expected":{"condition":"uia_range_value","minimumRangeValue":80,
+                "query":{"windowHandleHash":"fixture","automationId":"progress"}}}
+        });
+        let build = |args: &Value| build_automation_plan_checked(args.as_object().unwrap());
+        let first = build(&args).unwrap();
+        assert_eq!(first.planned_tools, ["target.resolve", "action.click", "observe.waitFor"]);
+        assert_eq!(first.planned_screenshots, 0);
+        args["verify"]["expected"]["maximumRangeValue"] = json!(100);
+        assert_ne!(first.current_plan_id, build(&args).unwrap().current_plan_id);
+        args["verify"]["expected"]["maximumRangeValue"] = json!(79);
+        assert_eq!(build(&args).unwrap_err().input_path, "$.verify.expected.maximumRangeValue");
+        args["verify"]["expected"]["maximumRangeValue"] = json!(80);
+        assert!(build(&args).is_ok());
     }
 
     #[test]

@@ -612,6 +612,7 @@ mod imp {
         UIA_NamePropertyId as UIA_NAME_PROPERTY_ID, UIA_PROPERTY_ID,
         UIA_ToggleToggleStatePropertyId as UIA_TOGGLE_TOGGLE_STATE_PROPERTY_ID,
         UIA_ValueValuePropertyId as UIA_VALUE_VALUE_PROPERTY_ID,
+        UIA_RangeValueValuePropertyId as UIA_RANGE_VALUE_PROPERTY_ID,
     };
     use windows::core::{Ref, implement};
 
@@ -622,13 +623,14 @@ mod imp {
     const MAX_REGISTRATIONS: usize = 64;
     const MAX_COMMANDS: usize = 64;
     const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
-    const PROPERTIES: [UIA_PROPERTY_ID; 6] = [
+    const PROPERTIES: [UIA_PROPERTY_ID; 7] = [
         UIA_NAME_PROPERTY_ID,
         UIA_IS_ENABLED_PROPERTY_ID,
         UIA_IS_OFFSCREEN_PROPERTY_ID,
         UIA_VALUE_VALUE_PROPERTY_ID,
         UIA_TOGGLE_TOGGLE_STATE_PROPERTY_ID,
         UIA_EXPANSION_STATE_PROPERTY_ID,
+        UIA_RANGE_VALUE_PROPERTY_ID,
     ];
 
     #[implement(IUIAutomationStructureChangedEventHandler)]
@@ -680,6 +682,7 @@ mod imp {
                 UIA_VALUE_VALUE_PROPERTY_ID => "value",
                 UIA_TOGGLE_TOGGLE_STATE_PROPERTY_ID => "toggleState",
                 UIA_EXPANSION_STATE_PROPERTY_ID => "expansionState",
+                UIA_RANGE_VALUE_PROPERTY_ID => "rangeValue",
                 _ => return Ok(()),
             };
             let mut signal = JsonObject::new();
@@ -1529,14 +1532,14 @@ mod imp {
                 .unwrap();
             }
             let batch = buffer.drain().unwrap();
-            assert_eq!(batch.events.len(), 13);
-            let properties: Vec<_> = batch.events[..6]
+            assert_eq!(batch.events.len(), 14);
+            let properties: Vec<_> = batch.events[..7]
                 .iter()
                 .map(|event| event["property"].as_str().unwrap())
                 .collect();
-            assert_eq!(properties, ["name", "enabled", "offscreen", "value", "toggleState", "expansionState"]);
-            assert_eq!(batch.events[6]["changeType"], json!("child_added"));
-            assert_eq!(batch.events[12]["changeType"], json!("unknown"));
+            assert_eq!(properties, ["name", "enabled", "offscreen", "value", "toggleState", "expansionState", "rangeValue"]);
+            assert_eq!(batch.events[7]["changeType"], json!("child_added"));
+            assert_eq!(batch.events[13]["changeType"], json!("unknown"));
             assert!(batch.events.iter().all(|event| {
                 event["eventSource"] == json!("uia-native")
                     && event["windowHandleHash"] == json!("controlled-window")

@@ -248,6 +248,31 @@ fn expansion_wait_constraint() -> Value {
     schema
 }
 
+fn add_range_wait_constraint(schema: &mut JsonObject, scope: Value) {
+    let mut prior = JsonObject::new();
+    for key in ["if", "then", "else"] {
+        if let Some(value) = schema.remove(key) {
+            prior.insert(key.into(), value);
+        }
+    }
+    prior.insert("properties".into(), json!({
+        "minimumRangeValue": {"not":{}},
+        "maximumRangeValue": {"not":{}}
+    }));
+    let mut upper_only = scope.clone();
+    upper_only["required"] = json!(["query", "maximumRangeValue"]);
+    schema.insert("if".into(), json!({
+        "required":["condition"], "properties":{"condition":{"const":"uia_range_value"}}
+    }));
+    schema.insert("then".into(), json!({
+        "properties":{"expectedToggleState":{"not":{}}, "expectedExpansionState":{"not":{}}},
+        "if":{"required":["minimumRangeValue"]},
+        "then":scope,
+        "else":upper_only
+    }));
+    schema.insert("else".into(), Value::Object(prior));
+}
+
 fn wait_region_constraint() -> Value {
     let mut region = CAPTURE_REGION_SCHEMA.clone();
     region.insert("description".into(), json!("frame_changed only: compare this rectangle in physical pixels from each captured frame's top left. Capture still covers the full window. Both frames must contain the entire rectangle. diff.sampledPixels is its area; diff.changedBounds stays relative to the full frame. frameRegion reports the selected rectangle."));
@@ -402,10 +427,12 @@ pub(crate) static EXPECTED_CONDITION_SCHEMA: LazyLock<JsonObject> = LazyLock::ne
     // Reject malformed indices before dispatch, even on hosts with a wider usize.
     control["properties"]["index"] = json!({"type":"integer", "minimum":0, "maximum":u32::MAX});
     let mut schema = object_schema(json!({
-        "condition": {"type":"string", "enum":["window_present", "window_absent", "uia_present", "uia_absent", "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected", "uia_toggle_state", "uia_expansion_state"]},
+        "condition": {"type":"string", "enum":["window_present", "window_absent", "uia_present", "uia_absent", "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected", "uia_toggle_state", "uia_expansion_state", "uia_range_value"]},
         "query": {"type":"object"},
         "expectedToggleState": {"type":"string", "enum":["off", "on", "indeterminate"]},
         "expectedExpansionState": {"type":"string", "enum":["collapsed", "expanded", "partiallyExpanded", "leafNode"]},
+        "minimumRangeValue": {"type":"number", "description":"Inclusive finite lower bound, only for uia_range_value. Supply at least one bound; minimumRangeValue must not exceed maximumRangeValue."},
+        "maximumRangeValue": {"type":"number", "description":"Inclusive finite upper bound, only for uia_range_value. Supply at least one bound; minimumRangeValue must not exceed maximumRangeValue."},
         "timeoutMs": {"type":"integer", "minimum":50, "maximum":30000, "default":3000},
         "intervalMs": {"type":"integer", "minimum":50, "maximum":2000, "default":200}
     }), &[]);
@@ -437,7 +464,10 @@ pub(crate) static EXPECTED_CONDITION_SCHEMA: LazyLock<JsonObject> = LazyLock::ne
         },
         "else":{"const":{}}
     }));
-    schema.insert("description".into(), json!("After the action and optional preview, before any screenshot, poll for window presence/absence (nonempty window query) or UIA control presence, absence or state (query.windowHandleHash and at least one control selector, e.g. automationId). uia_absent requires a completed search with no matching control; losing the window does not count. uia_onscreen and uia_offscreen require a fresh IsOffscreen=false or true respectively, not a missing control. uia_selected and uia_unselected require a fresh SelectionItem.IsSelected=true or false respectively; unsupported selection is neither. Only uia_toggle_state requires and accepts expectedToggleState. Only uia_expansion_state requires and accepts expectedExpansionState (collapsed, expanded, partiallyExpanded or leafNode), read through GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true) without expanding or collapsing the control. No session, wake or capture during this wait. Costs one step. Empty object skips the wait. conditionVerified describes an observation, not causation. Replay returns the historical result without checking again."));
+    add_range_wait_constraint(&mut schema, json!({
+        "required":["query"], "properties":{"query":control}
+    }));
+    schema.insert("description".into(), json!("After the action and optional preview, before any screenshot, poll for window presence/absence (nonempty window query) or UIA control presence, absence or state (query.windowHandleHash and at least one control selector, e.g. automationId). uia_absent requires a completed search with no matching control; losing the window does not count. uia_onscreen and uia_offscreen require a fresh IsOffscreen=false or true respectively, not a missing control. uia_selected and uia_unselected require a fresh SelectionItem.IsSelected=true or false respectively; unsupported selection is neither. Only uia_toggle_state requires and accepts expectedToggleState. Only uia_range_value accepts minimumRangeValue and maximumRangeValue; at least one finite inclusive bound is required and minimumRangeValue must not exceed maximumRangeValue. The fresh RangeValue.Value must be within the supplied bounds; values are not normalized to percentages. Only uia_expansion_state requires and accepts expectedExpansionState (collapsed, expanded, partiallyExpanded or leafNode), read through GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true) without expanding or collapsing the control. No session, wake or capture during this wait. Costs one step. Empty object skips the wait. conditionVerified describes an observation, not causation. Replay returns the historical result without checking again."));
     schema
 });
 
@@ -628,7 +658,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.waitFor",
             title: "Wait For Condition",
-            description: "Observe a condition without activating a window. Frame waits retain sampled wake/state/session evidence across captures; beforeCapture and afterCapture retain the baseline and latest capture, including failures. A baseline alone does not complete a comparison. Frame, text and image waits check the original top-level handle, thread and process before and after each capture. Missing or changed identity ends the wait with target_not_found and visualTargetIdentityPhase. frame_changed keeps its baseline and skips route changes (routeMismatchCount) and WGC frames older than the latest usable composition time seen in this wait (olderCompositionCount). Fixed-window text and image waits also skip older WGC frames before recognition and count them in olderCompositionCount. Missing times and route changes do not reset this bound. If the latest fixed-window text or image sample is incomplete, lastCompletedVisualObservation summarizes the last completed read when available. It cannot satisfy the wait. Frame and fixed-window visual waits report wgcCursorSettingFailureCount and lastWgcCursorSettingError across samples. wgcErrorCount counts samples with a wgcError string, including successful PrintWindow fallbacks. lastWgcError retains the latest such error after recovery. Optional sessionId reuses a live native UIA target subscription for uia_present/uia_absent/uia_toggle_state/uia_expansion_state/uia_enabled/uia_disabled/uia_onscreen/uia_offscreen/uia_selected/uia_unselected; signals trigger independent condition reads with bounded periodic rechecks and do not consume events. Default is interval polling. UIA state waits resolve the query afresh and read CurrentToggleState, GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true), IsEnabled, IsOffscreen or SelectionItem.IsSelected without wake, capture or input. Expansion-state waits require ExpandCollapsePattern, accept VT_I4 only, ignore UIA default values and never invoke Expand or Collapse. These waits and window-scoped uia_present/uia_absent pin the top-level handle, thread and process on the first read. A changed or lost identity before or after a search cannot confirm presence or absence. See uiaStateIdentityPhase and uiaStateIdentityMatched. Matching state sets conditionVerified=true with verified=false, dispatched=false and visualChangeObserved=null; it does not verify an action, establish cause or rewrite an earlier click receipt. Cancellation/errors do not fall back. Absence requires a completed negative read; conditionVerified does not verify an action or cause. Same-connection stdio stop is queued; TTL or concurrent same-Runtime stop can cancel.",
+            description: "Observe a condition without activating a window. Frame waits retain sampled wake/state/session evidence across captures; beforeCapture and afterCapture retain the baseline and latest capture, including failures. A baseline alone does not complete a comparison. Frame, text and image waits check the original top-level handle, thread and process before and after each capture. Missing or changed identity ends the wait with target_not_found and visualTargetIdentityPhase. frame_changed keeps its baseline and skips route changes (routeMismatchCount) and WGC frames older than the latest usable composition time seen in this wait (olderCompositionCount). Fixed-window text and image waits also skip older WGC frames before recognition and count them in olderCompositionCount. Missing times and route changes do not reset this bound. If the latest fixed-window text or image sample is incomplete, lastCompletedVisualObservation summarizes the last completed read when available. It cannot satisfy the wait. Frame and fixed-window visual waits report wgcCursorSettingFailureCount and lastWgcCursorSettingError across samples. wgcErrorCount counts samples with a wgcError string, including successful PrintWindow fallbacks. lastWgcError retains the latest such error after recovery. Optional sessionId reuses a live native UIA target subscription for uia_present/uia_absent/uia_toggle_state/uia_expansion_state/uia_range_value/uia_enabled/uia_disabled/uia_onscreen/uia_offscreen/uia_selected/uia_unselected; signals trigger independent condition reads with bounded periodic rechecks and do not consume events. Default is interval polling. UIA state waits resolve the query afresh and read CurrentToggleState, GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true), IsEnabled, IsOffscreen or SelectionItem.IsSelected without wake, capture or input. Range-value waits require RangeValuePattern, read a finite RangeValue.Value within at least one inclusive minimumRangeValue/maximumRangeValue bound, and report rangeValue plus rangeValueObservation. Values are not normalized to percentages. Expansion-state waits require ExpandCollapsePattern, accept VT_I4 only, ignore UIA default values and never invoke Expand or Collapse. These waits and window-scoped uia_present/uia_absent pin the top-level handle, thread and process on the first read. A changed or lost identity before or after a search cannot confirm presence or absence. See uiaStateIdentityPhase and uiaStateIdentityMatched. Matching state sets conditionVerified=true with verified=false, dispatched=false and visualChangeObserved=null; it does not verify an action, establish cause or rewrite an earlier click receipt. Cancellation/errors do not fall back. Absence requires a completed negative read; conditionVerified does not verify an action or cause. Same-connection stdio stop is queued; TTL or concurrent same-Runtime stop can cancel.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -643,19 +673,21 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     json!({
                         "condition": {
                             "type": "string",
-                            "description": "image_present and image_absent reuse the first decoded PNG for this wait. A new wait reads the template again. Template input and decoding failures return minimizedWakeAttempted=false, captureAttempted=false and conditionVerified=false. For window_present and window_absent, enumerationComplete does not guarantee searchComplete. A complete search reports windowMatchCount. Only a complete window_present match with windowMatchCount=1 can supply windowFromStep. If no definite match exists and a remaining candidate lacks a required field, return conditionVerified=false with window_title_unavailable, window_class_name_unavailable, window_process_name_unavailable or window_process_id_unavailable. uia_toggle_state, uia_expansion_state, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected and uia_unselected require an explicit windowHandleHash, query.windowHandleHash or native session window. uia_toggle_state requires expectedToggleState and reports toggleState. uia_expansion_state requires expectedExpansionState and a control selector, reads GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true) and reports expansionState (collapsed, expanded, partiallyExpanded or leafNode). uia_enabled and uia_disabled require a control selector in query and match isEnabled=true and false respectively. uia_onscreen and uia_offscreen require a control selector and match isOffscreen=false and true respectively. uia_selected and uia_unselected match isSelected=true and false respectively. This does not prove visibility or clickability. All three boolean properties require a VT_BOOL from GetCurrentPropertyValueEx with ignoreDefaultValue=true. Missing or unavailable is neither disabled, offscreen nor unselected. enabledObservation, offscreenObservation, selectedObservation, toggleStateObservation and expansionStateObservation retain method, readAttempted, readCompleted, rawState, hresult, error and elapsedMs. uiaStateIdentityScope, uiaStateIdentityPhase and uiaStateIdentityMatched retain identity evidence. Read failures, unknown states, missing TogglePattern/ExpandCollapsePattern or identity changes end immediately without retry or fallback. A completed query finding no element or a valid nonmatching state can keep waiting; incomplete or failed reads cannot count as nonmatches. Synchronous COM can exceed the overall deadline; late matches cannot succeed.",
+                            "description": "image_present and image_absent reuse the first decoded PNG for this wait. A new wait reads the template again. Template input and decoding failures return minimizedWakeAttempted=false, captureAttempted=false and conditionVerified=false. For window_present and window_absent, enumerationComplete does not guarantee searchComplete. A complete search reports windowMatchCount. Only a complete window_present match with windowMatchCount=1 can supply windowFromStep. If no definite match exists and a remaining candidate lacks a required field, return conditionVerified=false with window_title_unavailable, window_class_name_unavailable, window_process_name_unavailable or window_process_id_unavailable. uia_toggle_state, uia_expansion_state, uia_range_value, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected and uia_unselected require an explicit windowHandleHash, query.windowHandleHash or native session window. uia_range_value requires at least one inclusive minimumRangeValue/maximumRangeValue bound and a control selector, reads a finite RangeValue.Value and reports rangeValue and rangeValueObservation. Values are not normalized to percentages. uia_toggle_state requires expectedToggleState and reports toggleState. uia_expansion_state requires expectedExpansionState and a control selector, reads GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true) and reports expansionState (collapsed, expanded, partiallyExpanded or leafNode). uia_enabled and uia_disabled require a control selector in query and match isEnabled=true and false respectively. uia_onscreen and uia_offscreen require a control selector and match isOffscreen=false and true respectively. uia_selected and uia_unselected match isSelected=true and false respectively. This does not prove visibility or clickability. All three boolean properties require a VT_BOOL from GetCurrentPropertyValueEx with ignoreDefaultValue=true. Missing or unavailable is neither disabled, offscreen nor unselected. enabledObservation, offscreenObservation, selectedObservation, toggleStateObservation and expansionStateObservation retain method, readAttempted, readCompleted, rawState, hresult, error and elapsedMs. uiaStateIdentityScope, uiaStateIdentityPhase and uiaStateIdentityMatched retain identity evidence. Read failures, unknown states, missing TogglePattern/ExpandCollapsePattern/RangeValuePattern or identity changes end immediately without retry or fallback. A completed query finding no element or a valid nonmatching state can keep waiting; incomplete or failed reads cannot count as nonmatches. Synchronous COM can exceed the overall deadline; late matches cannot succeed.",
                             "enum": [
                                 "text_present", "text_absent",
                                 "image_present", "image_absent",
                                 "frame_changed",
-                                "uia_present", "uia_absent", "uia_toggle_state", "uia_expansion_state",
+                                "uia_present", "uia_absent", "uia_toggle_state", "uia_expansion_state", "uia_range_value",
                                 "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected",
                                 "window_present", "window_absent"
                             ]
                         },
                         "expectedToggleState": { "type": "string", "enum": ["off", "on", "indeterminate"], "description": "Required only for condition=uia_toggle_state; other conditions reject this argument. A matching independent CurrentToggleState read establishes conditionVerified only and leaves the original click receipt unchanged." },
                         "expectedExpansionState": { "type": "string", "enum": ["collapsed", "expanded", "partiallyExpanded", "leafNode"], "description": "Required only for condition=uia_expansion_state; other conditions reject this argument. Independently reads GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true). A match establishes conditionVerified only, without input, wake, capture, expansion/collapse dispatch or action replay." },
-                        "sessionId": { "type": "string", "description": "Explicit native UIA waiting through an observe.start(includeUiaEvents=true) session. The query must use that session's window. Only uia_present/uia_absent/uia_toggle_state/uia_expansion_state/uia_enabled/uia_disabled/uia_onscreen/uia_offscreen/uia_selected/uia_unselected are supported. Signals wake independent reads with periodic rechecks; they do not prove the requested condition." },
+                        "minimumRangeValue": {"type":"number", "description":"Inclusive finite lower bound, accepted only for condition=uia_range_value. Supply at least one bound; minimumRangeValue must not exceed maximumRangeValue. No percentage normalization or tolerance is applied."},
+                        "maximumRangeValue": {"type":"number", "description":"Inclusive finite upper bound, accepted only for condition=uia_range_value. Supply at least one bound; minimumRangeValue must not exceed maximumRangeValue. No percentage normalization or tolerance is applied."},
+                        "sessionId": { "type": "string", "description": "Explicit native UIA waiting through an observe.start(includeUiaEvents=true) session. The query must use that session's window. Only uia_present/uia_absent/uia_toggle_state/uia_expansion_state/uia_range_value/uia_enabled/uia_disabled/uia_onscreen/uia_offscreen/uia_selected/uia_unselected are supported. Signals wake independent reads with periodic rechecks; they do not prove the requested condition." },
                         "windowHandleHash": { "type": "string", "description": "Supply here or in query.windowHandleHash. Both are trimmed and must be non-empty when provided. If both are supplied, they must match ignoring ASCII case. Invalid values stop the wait before session lookup, capture or wake." },
                         "query": query,
                         "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 30000, "default": 3000 },
@@ -723,6 +755,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                         }
                     }),
                 );
+                add_range_wait_constraint(&mut schema, boolean_wait_constraint());
                 schema
             },
         },
@@ -1406,7 +1439,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                                 },
                                 "sessionFromStep": {
                                     "type": "integer", "minimum": 0, "maximum": 18,
-                                    "description": "For observe.snapshot, observe.events, observe.waitFor, observe.stop or target.resolve: use the session from an earlier observe.start without requestKey (zero-based index). Omit arguments.sessionId. A bound target.resolve requires a non-DOM kind and the start's explicit window scope. A bound observe.waitFor requires includeUiaEvents=true and uia_present, uia_absent, uia_toggle_state, uia_expansion_state, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected or uia_unselected on the same window. uia_expansion_state independently reads ExpandCollapsePattern state and requires expectedExpansionState; no input, wake, capture or action replay. Plan retries use the workflow idempotencyKey. Preview shows sessionBindings. Stop explicitly; failure skips later steps by default. Inspect observationSessionIds for cleanup."
+                                    "description": "For observe.snapshot, observe.events, observe.waitFor, observe.stop or target.resolve: use the session from an earlier observe.start without requestKey (zero-based index). Omit arguments.sessionId. A bound target.resolve requires a non-DOM kind and the start's explicit window scope. A bound observe.waitFor requires includeUiaEvents=true and uia_present, uia_absent, uia_toggle_state, uia_expansion_state, uia_range_value, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected or uia_unselected on the same window. uia_range_value independently reads RangeValue.Value within at least one inclusive minimumRangeValue/maximumRangeValue bound. uia_expansion_state independently reads ExpandCollapsePattern state and requires expectedExpansionState; no input, wake, capture or action replay. Plan retries use the workflow idempotencyKey. Preview shows sessionBindings. Stop explicitly; failure skips later steps by default. Inspect observationSessionIds for cleanup."
                                 },
                                 "alwaysRun": {
                                     "type": "boolean",
@@ -1863,7 +1896,7 @@ mod tests {
         let conditions = schema["properties"]["condition"]["enum"]
             .as_array()
             .unwrap();
-        for name in ["uia_toggle_state", "uia_expansion_state", "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected"] {
+        for name in ["uia_toggle_state", "uia_expansion_state", "uia_range_value", "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected"] {
             assert!(conditions.contains(&json!(name)));
             assert!(schema["properties"]["sessionId"]["description"]
                 .as_str()
@@ -1878,8 +1911,9 @@ mod tests {
 
     #[test]
     fn wait_for_schema_requires_toggle_expectation_only_for_toggle_condition() {
-        let schema = Value::Object(tool_by_name("observe.waitFor").unwrap().input_schema);
-        assert_eq!(schema["required"], json!(["condition"]));
+        let root = Value::Object(tool_by_name("observe.waitFor").unwrap().input_schema);
+        assert_eq!(root["required"], json!(["condition"]));
+        let schema = &root["else"];
         assert_eq!(
             schema["if"],
             json!({
@@ -1928,6 +1962,69 @@ mod tests {
     }
 
     #[test]
+    fn range_wait_schema_requires_scoped_control_and_at_least_one_numeric_bound() {
+        let tool = tool_by_name("observe.waitFor").unwrap();
+        let validate = |args: &Value| crate::schema_validation::validate_against_schema(args, &tool.input_schema, "$");
+        for scope in [
+            json!({"windowHandleHash":"w", "query":{"automationId":"Progress"}}),
+            json!({"query":{"windowHandleHash":"w", "automationId":"Progress"}}),
+            json!({"sessionId":"native-session", "query":{"automationId":"Progress"}}),
+        ] {
+            for bounds in [
+                json!({"minimumRangeValue":50}),
+                json!({"maximumRangeValue":-0.5}),
+                json!({"minimumRangeValue":50, "maximumRangeValue":50}),
+            ] {
+                let mut args = scope.clone();
+                args["condition"] = json!("uia_range_value");
+                args.as_object_mut().unwrap().extend(bounds.as_object().unwrap().clone());
+                assert!(validate(&args).is_none(), "{args}");
+            }
+        }
+        for args in [
+            json!({"condition":"uia_range_value", "query":{"windowHandleHash":"w", "automationId":"Progress"}}),
+            json!({"condition":"uia_range_value", "minimumRangeValue":10, "query":{"automationId":"Progress"}}),
+            json!({"condition":"uia_range_value", "minimumRangeValue":10, "windowHandleHash":"w"}),
+            json!({"condition":"uia_range_value", "minimumRangeValue":10, "query":{"windowHandleHash":"w"}}),
+            json!({"condition":"uia_range_value", "minimumRangeValue":"10", "query":{"windowHandleHash":"w", "automationId":"Progress"}}),
+            json!({"condition":"uia_range_value", "maximumRangeValue":null, "query":{"windowHandleHash":"w", "automationId":"Progress"}}),
+            json!({"condition":"uia_range_value", "minimumRangeValue":10, "expectedToggleState":"on", "query":{"windowHandleHash":"w", "automationId":"Progress"}}),
+            json!({"condition":"uia_range_value", "minimumRangeValue":10, "expectedExpansionState":"expanded", "query":{"windowHandleHash":"w", "automationId":"Progress"}}),
+        ] {
+            assert!(validate(&args).is_some(), "{args}");
+        }
+        for condition in ["window_present", "uia_present", "uia_toggle_state", "uia_expansion_state", "uia_enabled"] {
+            for bound in ["minimumRangeValue", "maximumRangeValue"] {
+                let mut args = json!({"condition":condition, "query":{"windowHandleHash":"w", "automationId":"Progress"}});
+                args[bound] = json!(10);
+                if condition == "uia_toggle_state" { args["expectedToggleState"] = json!("on"); }
+                if condition == "uia_expansion_state" { args["expectedExpansionState"] = json!("expanded"); }
+                assert!(validate(&args).is_some(), "{args}");
+            }
+        }
+    }
+
+    #[test]
+    fn automation_expected_range_schema_requires_explicit_window_and_numeric_bounds() {
+        let validate = |args: &Value| crate::schema_validation::validate_against_schema(args, &EXPECTED_CONDITION_SCHEMA, "$.expected");
+        assert!(validate(&json!({})).is_none());
+        for bounds in [json!({"minimumRangeValue":0}), json!({"maximumRangeValue":100}), json!({"minimumRangeValue":42, "maximumRangeValue":42})] {
+            let mut args = json!({"condition":"uia_range_value", "query":{"windowHandleHash":"w", "automationId":"Progress"}});
+            args.as_object_mut().unwrap().extend(bounds.as_object().unwrap().clone());
+            assert!(validate(&args).is_none(), "{args}");
+        }
+        for args in [
+            json!({"minimumRangeValue":0}),
+            json!({"condition":"uia_range_value", "query":{"windowHandleHash":"w", "automationId":"Progress"}}),
+            json!({"condition":"uia_range_value", "minimumRangeValue":0, "query":{"automationId":"Progress"}}),
+            json!({"condition":"uia_range_value", "minimumRangeValue":false, "query":{"windowHandleHash":"w", "automationId":"Progress"}}),
+            json!({"condition":"uia_enabled", "maximumRangeValue":100, "query":{"windowHandleHash":"w", "automationId":"Progress"}}),
+        ] {
+            assert!(validate(&args).is_some(), "{args}");
+        }
+    }
+
+    #[test]
     fn mcp_catalog_preserves_toggle_state_wait_contract() {
         let raw = Value::Object(tool_by_name("observe.waitFor").unwrap().input_schema);
         let exported = list_mcp_tool_definitions(&RuntimeEnv::new())
@@ -1939,6 +2036,8 @@ mod tests {
             "/properties/condition",
             "/properties/expectedToggleState",
             "/properties/expectedExpansionState",
+            "/properties/minimumRangeValue",
+            "/properties/maximumRangeValue",
             "/properties/sessionId",
             "/if",
             "/then",
