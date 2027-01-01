@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.88.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.89.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -103,6 +103,16 @@ JSON の修復ヒントは実行中の `windows-control-dev` と PowerShell の�
 stdio 要求の失敗や異常終了では、smoke 診断の serverStderr に今回の子プロセスの stderr の末尾 8 KiB、総受信・保持バイト数、切り詰めと読み取り完了状態を含めます。非 UTF-8 バイトは置換文字で表示します。専用スレッドで stderr を継続的に読み取り、stdout に混在させず、要求・終了処理の期限も延長しません。正常成功時はログを出力しません。core モードの Cargo フォールバックにも適用します。アプリの出力を含む場合があるため、失敗レポートを共有する前に機密情報を確認して除去してください。
 
 core smoke では、応答が転送検証を通過しても内容検証に失敗した場合（サーバー識別情報の不一致やツールメタデータの欠落など）、子プロセスを終了し、クリーンアップ結果と stderr 診断を含めます。元の検証エラーを保持し、後続の検証を実行しません。
+
+確認済みのクライアント設定から単独 EXE を選ぶ場合は、サーバーパスを再入力せず次を実行できます。
+
+~~~powershell
+./native/rust/target/debug/windows-control-dev.exe smoke-run client-handshake --config-path '<client-config-path>'
+~~~
+
+JSON/TOML 設定パスの明示指定が必要です。最初に client-config-check と同じ静的検証を実行し、無効・無効化済み・不一致のエントリではプローブを開始しません。プロジェクトの debug/release EXE は自動認識し、別の場所では --entrypoint-path が必要です。Cargo エントリは standalone_binary_required を返し、Cargo のビルドや起動を行いません。事前に smoke 実行ファイルをビルドしてください。他の smoke-run と同様、同じディレクトリにない場合は dev ラッパーが Cargo で smoke 自体をビルドする場合があります。
+
+client.entrypoint は configurationValid、stdioProbeAttempted、stdioProbePassed を分けて報告します。有効な単独 EXE には同じ四段階のハンドシェイクを実行し、合計五ステップを報告します。子プロセスは manual とし、trusted full-auto 上書きと監査を無効にします。設定の環境値は適用も出力もしません。その他の環境は現在のプロセスから継承し、外部クライアントの環境・作業ディレクトリ・起動を再現しません。realClientVerified は常に false です。ツール呼び出し、設定変更、バックアップ作成は行いません。静的検証またはプローブの失敗は終了コード 1、CLI エラーは 2 です。既存の client-config-check は静的なままでプロセスを起動しません。
 
 ## 画像取得と観測
 
