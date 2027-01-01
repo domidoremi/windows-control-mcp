@@ -2102,6 +2102,72 @@ mod windows_test {
             assert_eq!(refused["evidence"]["dispatched"], false);
             assert_eq!(rect(), current);
             assert_eq!(stable_state(), stable);
+            for source in ["window.list", "observe.waitFor"] {
+                let lookup = if source == "window.list" {
+                    json!({"tool":source,"arguments":{"processId":fixture_pid,"titleExact":TITLE,"limit":1}})
+                } else {
+                    json!({"tool":source,"arguments":{"condition":"window_present","query":{"processId":fixture_pid,"titleExact":TITLE}}})
+                };
+                let bound_workflow = json!({"idempotencyKey":format!("owned-bounds-bound-{source}"),"steps":[
+                    lookup, {"tool":"window.setBounds","windowFromStep":0,"arguments":workflow_bounds}
+                ]});
+                let bound = runtime.run_tool("workflow.run", &bound_workflow);
+                assert_eq!(bound["ok"], true, "{bound:?}");
+                assert_eq!(bound["evidence"]["stepsRun"], 2);
+                assert_eq!(bound["evidence"]["stepReceipts"]["0"]["windowBindingSatisfied"], true);
+                assert_eq!(bound["evidence"]["stepReceipts"]["1"]["windowFromStep"], 0);
+                assert_eq!(bound["evidence"]["stepReceipts"]["1"]["result"]["evidence"]["boundsSetAcknowledged"], true);
+                assert_eq!(rect(), workflow_bounds);
+                assert_eq!(stable_state(), stable);
+                set(current.clone(), false);
+                // Remove the source match. A replay must neither search nor move again.
+                let renamed: Vec<u16> = "Wcm layout replay source changed".encode_utf16().chain(Some(0)).collect();
+                unsafe { SetWindowTextW(hwnd, PCWSTR(renamed.as_ptr())) }.unwrap();
+                let replay = runtime.run_tool("workflow.run", &bound_workflow);
+                let title: Vec<u16> = TITLE.encode_utf16().chain(Some(0)).collect();
+                unsafe { SetWindowTextW(hwnd, PCWSTR(title.as_ptr())) }.unwrap();
+                assert_eq!(replay["ok"], true, "{replay:?}");
+                assert_eq!(replay["data"]["replayed"], true);
+                assert_eq!(replay["evidence"]["stepsRun"], 0);
+                assert_eq!(replay["evidence"]["dispatched"], false);
+                assert!(replay["evidence"].get("stepReceipts").is_none());
+                assert_eq!(rect(), current);
+                assert_eq!(stable_state(), stable);
+                let mut failing = bound_workflow.clone();
+                failing["idempotencyKey"] = json!(format!("owned-bounds-bound-failed-{source}"));
+                failing["steps"].as_array_mut().unwrap().push(json!({"tool":"target.read","arguments":{"targetId":"missing"}}));
+                let failed = runtime.run_tool("workflow.run", &failing);
+                assert_eq!(failed["ok"], false, "{failed:?}");
+                assert_eq!(failed["evidence"]["failedStepIndex"], 2);
+                assert_eq!(failed["error"]["recoverable"], false);
+                assert_eq!(rect(), workflow_bounds);
+                set(current.clone(), false);
+                let refused = runtime.run_tool("workflow.run", &failing);
+                assert_eq!(refused["error"]["code"], "observation_cancelled");
+                assert_eq!(refused["evidence"]["stepsRun"], 0);
+                assert_eq!(refused["evidence"]["dispatched"], false);
+                assert_eq!(rect(), current);
+                // The fixture has a visible anchor in the same process. A one-row
+                // list of both windows must not be mistaken for a unique match.
+                let ambiguous = if source == "window.list" {
+                    json!({"tool":source,"arguments":{"processId":fixture_pid,"limit":1}})
+                } else {
+                    json!({"tool":source,"arguments":{"condition":"window_present","query":{"processId":fixture_pid}}})
+                };
+                for lookup in [ambiguous, json!({"tool":"window.list","arguments":{"processId":fixture_pid,"titleExact":"Wcm missing layout source"}})] {
+                    let result = runtime.run_tool("workflow.run", &json!({"steps":[
+                        lookup, {"tool":"window.setBounds","windowFromStep":0,"arguments":workflow_bounds}
+                    ]}));
+                    assert_eq!(result["ok"], false, "{result:?}");
+                    assert_eq!(result["evidence"]["stepsRun"], 1);
+                    assert_eq!(result["evidence"]["failedStepIndex"], 0);
+                    assert_eq!(result["evidence"]["stepReceipts"]["0"]["windowBindingSatisfied"], false);
+                    assert_eq!(result["evidence"]["stepReceipts"]["0"]["result"]["evidence"]["dispatched"], false);
+                    assert!(result["evidence"]["stepReceipts"].get("1").is_none());
+                    assert_eq!(rect(), current);
+                    assert_eq!(stable_state(), stable);
+                }
+            }
         });
         let outcome = reader.join();
         desktop.close();
@@ -2116,6 +2182,7 @@ mod windows_test {
         println!("window-bounds={}", json!({"windowBoundsIndependentWin32Readback":true,
             "windowBoundsNoopSkippedDispatch":true,"windowBoundsWorkflowReplaySkippedDispatch":true,
             "windowBoundsFailedWorkflowReplaySkippedDispatch":true,"zOrderPreserved":true,
+            "windowBoundsListAndWaitBindingsVerified":true,"windowBoundsNonuniqueBindingsStoppedAtSource":true,
             "focusPreserved":true,"selectionPreserved":true,"foregroundPreserved":true,
             "cursorPreserved":true,"cleanupVerified":true}));
     }

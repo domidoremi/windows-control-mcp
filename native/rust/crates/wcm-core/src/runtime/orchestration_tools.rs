@@ -1245,7 +1245,7 @@ impl Runtime {
                 {
                     Err((error.input_path.trim_start_matches("$.").into(), error.message))
                 } else if step.tool == "window.setBounds"
-                    && let Err(error) = crate::plan::parse_window_bounds(&step.arguments)
+                    && let Err(error) = crate::plan::parse_window_bounds(arguments.as_object().unwrap())
                 {
                     Err((error.input_path.trim_start_matches("$.").into(), error.message))
                 } else if uia_query
@@ -2585,6 +2585,7 @@ mod tests {
             consumer("observe.start", 0), consumer("screenshot.capture", 1), consumer("screenshot.capture", 0),
             consumer("observe.waitFor", 0), consumer("observe.waitFor", 1),
             consumer("target.resolve", 0), consumer("target.resolve", 1),
+            consumer("window.setBounds", 0), consumer("window.setBounds", 1),
         ];
         let page = json!({"windows":[{"windowHandleHash":"first"}],"truncated":true});
         assert_eq!(bind_observation_windows(2, "window.list", &page, &mut pending), None);
@@ -2597,6 +2598,8 @@ mod tests {
         assert_eq!(pending[2].arguments["windowHandleHash"], "selected");
         assert_eq!(pending[3].arguments["windowHandleHash"], "selected");
         assert_eq!(pending[5].arguments["windowHandleHash"], "selected");
+        assert_eq!(pending[7].arguments["windowHandleHash"], "selected");
+        assert!(pending[8].arguments.is_empty());
 
         let wait = json!({"condition":"window_present", "windowHandleHash":"echo", "searchComplete":true,
             "windowMatchCount":1, "window":{"windowHandleHash":"matched"}});
@@ -2611,11 +2614,13 @@ mod tests {
             assert!(pending[1].arguments.is_empty());
             assert!(pending[4].arguments.is_empty());
             assert!(pending[6].arguments.is_empty());
+            assert!(pending[8].arguments.is_empty());
         }
         assert_eq!(bind_observation_windows(1, "observe.waitFor", &wait, &mut pending), Some(true));
         assert_eq!(pending[1].arguments["windowHandleHash"], "matched");
         assert_eq!(pending[4].arguments["windowHandleHash"], "matched");
         assert_eq!(pending[6].arguments["windowHandleHash"], "matched");
+        assert_eq!(pending[8].arguments["windowHandleHash"], "matched");
         assert_eq!(pending[0].arguments["windowHandleHash"], "selected");
     }
 
