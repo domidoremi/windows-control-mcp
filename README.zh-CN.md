@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.82.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.83.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -468,6 +468,25 @@ Toggle 已确认但读到明确相反状态时，按 10 ms 间隔进行只读复
 ```
 
 单独等待 `window_present` 时，找到一个确定匹配即可成功。使用 `windowFromStep` 时，如果匹配不唯一或搜索不完整，工作流会在等待步骤停止，不会继续轮询到只剩一个窗口。请查看等待回执的 `windowBindingSatisfied` 和 `result.evidence.searchComplete`。仅完整搜索会返回 `result.evidence.windowMatchCount`。
+
+### 列出所发现窗口的控件
+
+在 `target.list` 步骤上使用 `windowFromStep`，一次 `workflow.run` 即可发现窗口并列出控件。预览不搜索窗口；替换进程名后，将 `dryRun` 设为 `false` 执行。
+
+```json
+{
+  "dryRun":true,
+  "evidenceLevel":"standard",
+  "steps":[
+    {"tool":"window.list","arguments":{"processName":"Editor"}},
+    {"tool":"target.list","windowFromStep":0,"arguments":{"controlType":"Button","limit":10}}
+  ]
+}
+```
+
+来源必须在完整搜索中确认唯一窗口，也可使用带筛选条件的 `window_present` 等待。列表步骤省略显式窗口哈希、`targetId` 和会话绑定。首次成功的 standard/debug 响应在 `data.controlLists["1"]` 返回 `windowHandleHash`、`controls`、`count`、分页及完整性字段。将行中的 `runtimeIdHash` 和该窗口哈希传给 `target.resolve(kind="uia")`。行是实时采样，不是已缓存目标；逐页检查 `searchComplete` 和 `truncated`，下一页须使用新的发现请求。
+
+摘要响应和步骤回执不含控件行；回执的 `controlList` 保留分页元数据。审计及幂等缓存不保留控件行。重放不重新枚举，只返回历史 `controlListSummaries` 和 `controlsOmitted=true`，不含 `controlLists`；其中的偏移量仅是历史记录。首次响应丢失时，发起新的只读请求获取当前控件。失败工作流不返回前序列表。此绑定不增加输入、聚焦、选择、值读取或回退。
 
 ### 不创建会话，直接定位控件
 
