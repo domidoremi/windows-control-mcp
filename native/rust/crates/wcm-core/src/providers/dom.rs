@@ -1835,7 +1835,7 @@ fn dom_read_evidence(include_value: bool, include_text: bool, timeout_ms: u64) -
 
 fn dom_read_error(code: &str, reason: &str, evidence: &JsonObject) -> ProviderError {
     let mut payload = evidence.clone();
-    for key in ["values", "valueLength", "valueTruncated", "texts", "textReturnedChars", "textTruncated",
+    for key in ["values", "valueLength", "valueTruncated", "scrollValues", "texts", "textReturnedChars", "textTruncated",
         "textScanComplete", "textExaminedNodes", "isEnabled", "isReadOnly",
         "isSelected", "toggleState", "isOffscreen", "expansionState"] {
         payload.remove(key);
@@ -1845,6 +1845,9 @@ fn dom_read_error(code: &str, reason: &str, evidence: &JsonObject) -> ProviderEr
     }
     if payload.get("textObservation").and_then(Value::as_str) == Some("observed") {
         payload.insert("textObservation".into(), json!("unavailable"));
+    }
+    if payload.get("scrollObservation").and_then(Value::as_str) == Some("observed") {
+        payload.insert("scrollObservation".into(), json!("unavailable"));
     }
     payload.insert("degradedReason".into(), json!(reason));
     // Never propagate CDP exceptions, transport text, or the evaluated object: each
@@ -1856,9 +1859,13 @@ fn dom_read_error(code: &str, reason: &str, evidence: &JsonObject) -> ProviderEr
 /// The timeout bounds the CDP transport budget (capped at CDP_TIMEOUT), not DNS
 /// resolution or execution continuing in the browser after the client disconnects.
 pub fn dom_read(
-    target: &JsonObject, include_value: bool, include_text: bool, max_chars: usize, timeout_ms: u64,
+    target: &JsonObject, include_value: bool, include_text: bool, include_scroll: bool, max_chars: usize, timeout_ms: u64,
 ) -> Result<JsonObject, ProviderError> {
     let mut out = dom_read_evidence(include_value, include_text, timeout_ms);
+    out.insert("includeScroll".into(), json!(include_scroll));
+    out.insert("scrollReadAttempted".into(), json!(false));
+    out.insert("scrollReadMethod".into(), json!("element_scroll_metrics"));
+    out.insert("scrollObservation".into(), json!(if include_scroll { "unavailable" } else { "not_requested" }));
     if !(1..=16384).contains(&max_chars) || !(50..=5000).contains(&timeout_ms) {
         return Err(dom_read_error("validation_failed", "dom_read_limits_invalid", &out));
     }
@@ -1902,8 +1909,31 @@ pub fn dom_read(
       ? (el.type === 'checkbox' && el.indeterminate ? 'indeterminate' : el.checked ? 'on' : 'off') : null,
     valueObservation: 'not_requested', valueReadAttempted: false, value: null,
     textObservation: 'not_requested', textReadAttempted: false, text: null,
-    textReturnedChars: null, textTruncated: null, textScanComplete: null, textExaminedNodes: 0
+    textReturnedChars: null, textTruncated: null, textScanComplete: null, textExaminedNodes: 0,
+    scrollObservation: 'not_requested', scrollReadAttempted: false, scroll: null
   }};
+  if ({include_scroll}) {{
+    if (!(el instanceof HTMLElement) || el === document.documentElement || el === document.body ||
+        ['INPUT','TEXTAREA','SELECT','OPTION','IFRAME'].includes(el.tagName) || el.isContentEditable) {{
+      sample.scrollObservation = 'unsupported_control';
+    }} else {{
+      sample.scrollReadAttempted = true;
+      sample.scrollObservation = 'read_failed';
+      try {{
+        if (el.getClientRects().length === 0) {{
+          sample.scrollObservation = 'no_layout_box';
+        }} else {{
+          const scroll = {{scrollLeft:el.scrollLeft, scrollTop:el.scrollTop,
+            scrollWidth:el.scrollWidth, scrollHeight:el.scrollHeight,
+            clientWidth:el.clientWidth, clientHeight:el.clientHeight}};
+          if (Object.values(scroll).every(value => typeof value === 'number' && Number.isFinite(value)) &&
+              [scroll.scrollWidth,scroll.scrollHeight,scroll.clientWidth,scroll.clientHeight].every(value => value >= 0)) {{
+            sample.scroll = scroll; sample.scrollObservation = 'observed';
+          }}
+        }}
+      }} catch {{ /* No partial metrics, page exception or fallback. */ }}
+    }}
+  }}
   if ({include_value}) {{
     if (!textarea && !(input && el.type === 'text')) {{
       sample.valueObservation = 'unsupported_control';
@@ -1999,6 +2029,9 @@ pub fn dom_read(
     if include_text && request_write_attempted {
         out.insert("textReadAttempted".into(), Value::Null);
     }
+    if include_scroll && request_write_attempted {
+        out.insert("scrollReadAttempted".into(), Value::Null);
+    }
     out.insert("cdpCallElapsedMs".into(), json!(deadline.started.elapsed().as_millis()));
     out.insert("cdpCallDeadlineExceeded".into(), json!(deadline.started.elapsed() >= deadline.budget));
     let response = response.map_err(|_|
@@ -2040,6 +2073,7 @@ pub fn dom_read(
         return Err(dom_read_error("provider_unavailable", "dom_read_response_invalid", &out));
     }
     attach_dom_read_text(&mut out, sample, include_text, max_chars)?;
+    attach_dom_read_scroll(&mut out, sample, include_scroll)?;
     for key in ["isEnabled", "isReadOnly", "isSelected", "toggleState", "valueObservation", "valueReadAttempted"] {
         out.insert(key.into(), sample[key].clone());
     }
@@ -2055,6 +2089,39 @@ pub fn dom_read(
         out.insert("valueTruncated".into(), json!(length > max_chars));
     }
     dom_read_complete(out, deadline)
+}
+
+fn attach_dom_read_scroll(out: &mut JsonObject, sample: &JsonObject, include: bool) -> Result<(), ProviderError> {
+    let observation = sample.get("scrollObservation").and_then(Value::as_str);
+    let attempted = sample.get("scrollReadAttempted").and_then(Value::as_bool);
+    let scroll = sample.get("scroll");
+    if !include {
+        let absent = ["scrollObservation", "scrollReadAttempted", "scroll"].iter().all(|key| !sample.contains_key(*key));
+        if absent || (observation == Some("not_requested") && attempted == Some(false) && scroll == Some(&Value::Null)) {
+            return Ok(());
+        }
+    } else {
+        if scroll == Some(&Value::Null) && matches!((observation, attempted),
+            (Some("unsupported_control"), Some(false)) | (Some("no_layout_box" | "read_failed"), Some(true))) {
+            out.insert("scrollObservation".into(), json!(observation));
+            out.insert("scrollReadAttempted".into(), json!(attempted));
+            return Ok(());
+        }
+        if observation == Some("observed") && attempted == Some(true) && let Some(scroll) = scroll.and_then(Value::as_object) {
+            let fields = ["scrollLeft", "scrollTop", "scrollWidth", "scrollHeight", "clientWidth", "clientHeight"];
+            if fields.iter().enumerate().all(|(index, key)| scroll.get(*key).and_then(Value::as_f64)
+                .is_some_and(|value| value.is_finite() && (index < 2 || value >= 0.0))) {
+                let mut metrics = JsonObject::from_iter(fields.into_iter().map(|key| (key.into(), scroll[key].clone())));
+                metrics.insert("unit".into(), json!("css_px"));
+                metrics.insert("scope".into(), json!("resolved_element"));
+                out.insert("scrollValues".into(), json!([metrics]));
+                out.insert("scrollObservation".into(), json!("observed"));
+                out.insert("scrollReadAttempted".into(), json!(true));
+                return Ok(());
+            }
+        }
+    }
+    Err(dom_read_error("provider_unavailable", "dom_read_scroll_response_invalid", out))
 }
 
 fn attach_dom_read_text(out: &mut JsonObject, sample: &JsonObject, include_text: bool, max_chars: usize) -> Result<(), ProviderError> {
@@ -2189,8 +2256,9 @@ fn dom_scroll_into_view_dispatch(
         let response = ws_cdp_call_inner(ws_url, "Runtime.evaluate",
             json!({"expression":expression, "returnByValue":true, "silent":true}), deadline, &mut written);
         out.insert("cdpRequestWriteAttempted".into(), json!(written));
-        out.insert("cdpCallElapsedMs".into(), json!(deadline.started.elapsed().as_millis()));
-        out.insert("cdpCallDeadlineExceeded".into(), json!(deadline.started.elapsed() >= deadline.budget));
+        let elapsed = deadline.started.elapsed();
+        out.insert("cdpCallElapsedMs".into(), json!(elapsed.as_millis()));
+        out.insert("cdpCallDeadlineExceeded".into(), json!(elapsed >= deadline.budget));
         let response = response.map_err(|_| dom_scroll_error("provider_unavailable", "dom_scroll_transport_failed", &out))?;
         if response.get("exceptionDetails").is_some() {
             return Err(dom_scroll_error("provider_action_failed", "dom_scroll_script_exception", &out));
@@ -3816,7 +3884,12 @@ mod tests {
         assert_eq!(mock.finish().len(),1);
         assert_eq!(error.payload.get("dispatched"),Some(&Value::Null));
         assert_eq!(error.payload["cdpCallTimeoutMs"],50);
-        assert_eq!(error.payload["cdpCallDeadlineExceeded"],true);
+        assert_eq!(error.payload["cdpRequestWriteAttempted"],true);
+        assert_eq!(error.payload["degradedReason"],"dom_scroll_transport_failed");
+        // Native socket timeouts may return before the monotonic deadline.
+        // The flag describes elapsed time, not the reason for an I/O failure.
+        assert_eq!(error.payload["cdpCallDeadlineExceeded"],
+            error.payload["cdpCallElapsedMs"].as_u64().unwrap() >= 50);
     }
 
     #[test]
@@ -4709,7 +4782,7 @@ mod tests {
         let query = listed["candidates"][1]["resolve"]["query"].as_object().unwrap();
         let resolved = dom_find(&env, query).unwrap();
         let target = resolved["target"].as_object().unwrap();
-        let read = dom_read(target, true, false, 4096, 1000).unwrap();
+        let read = dom_read(target, true, false, false, 4096, 1000).unwrap();
         assert_eq!(read["values"], json!([{"text":"second field"}]));
         let action = dom_action(target, "click", None, None, 1).unwrap();
         assert_eq!(action["dispatched"], true);
@@ -4856,6 +4929,106 @@ mod tests {
         json!({"result": {"type": "object", "value": sample}})
     }
 
+    fn dom_scroll_sample(observation: &str, attempted: bool, scroll: Value) -> Value {
+        let mut sample = dom_read_sample("not_requested", false, Value::Null);
+        sample.as_object_mut().unwrap().extend(json!({
+            "scrollObservation":observation, "scrollReadAttempted":attempted, "scroll":scroll
+        }).as_object().unwrap().clone());
+        sample
+    }
+
+    fn dom_scroll_metrics() -> Value {
+        json!({"scrollLeft":-17.375,"scrollTop":63.125,"scrollWidth":8192,"scrollHeight":4096,
+            "clientWidth":300,"clientHeight":150})
+    }
+
+    #[test]
+    fn dom_read_scroll_preserves_raw_css_metrics_without_input_or_derived_endpoints() {
+        for metrics in [dom_scroll_metrics(), json!({"scrollLeft":0,"scrollTop":0,"scrollWidth":0,
+            "scrollHeight":0,"clientWidth":0,"clientHeight":0})] {
+            let mut page_metrics = metrics.clone();
+            page_metrics["privatePageField"] = json!("synthetic-private-scroll");
+            let mock = MockCdp::start(vec![Some(dom_read_response(dom_scroll_sample("observed",true,page_metrics)))]);
+            let out = dom_read(&mock.target,false,false,true,4096,1000).unwrap();
+            let mut expected = metrics;
+            expected["unit"] = json!("css_px");
+            expected["scope"] = json!("resolved_element");
+            assert_eq!(out["scrollValues"],json!([expected]));
+            assert_eq!(out["scrollObservation"],"observed");
+            assert_eq!(out["scrollReadAttempted"],true);
+            assert!(!serde_json::to_string(&out).unwrap().contains("synthetic-private-scroll"));
+            let requests = mock.finish();
+            assert_eq!(requests.len(),1);
+            assert_eq!(requests[0]["method"],"Runtime.evaluate");
+            let script = requests[0]["params"]["expression"].as_str().unwrap();
+            for forbidden in [".scrollBy(",".scrollTo(",".scrollIntoView(",".focus(","dispatchEvent","Input."] {
+                assert!(!script.contains(forbidden),"{forbidden}");
+            }
+            for expected in ["el.scrollLeft","el.scrollTop","el.clientHeight","document.documentElement","el.isContentEditable"] {
+                assert!(script.contains(expected),"{expected}");
+            }
+        }
+        for (status,attempted,include) in [("unsupported_control",false,true),("no_layout_box",true,true),
+            ("read_failed",true,true),("not_requested",false,false)] {
+            let mock = MockCdp::start(vec![Some(dom_read_response(dom_scroll_sample(status,attempted,Value::Null)))]);
+            let out = dom_read(&mock.target,false,false,include,4096,1000).unwrap();
+            assert_eq!(out["scrollObservation"],status);
+            assert_eq!(out["scrollReadAttempted"],attempted);
+            assert!(!out.contains_key("scrollValues"));
+            assert_eq!(mock.finish().len(),1);
+        }
+    }
+
+    #[test]
+    fn dom_read_scroll_rejects_invalid_or_failed_samples_without_partial_metrics() {
+        let valid = dom_scroll_sample("observed",true,dom_scroll_metrics());
+        let mut cases = vec![(false,Some(dom_read_response(valid.clone())))];
+        for patch in [json!({"scrollReadAttempted":false}),json!({"scrollObservation":"read_failed"}),
+            json!({"scroll":null}),json!({"scrollObservation":"not_requested"})] {
+            let mut invalid = valid.clone();
+            invalid.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+            cases.push((true,Some(dom_read_response(invalid))));
+        }
+        for field in ["scrollLeft","scrollTop","scrollWidth","scrollHeight","clientWidth","clientHeight"] {
+            for value in [Value::Null,json!("63.125"),json!(true)] {
+                let mut invalid = valid.clone();
+                invalid["scroll"][field] = value;
+                cases.push((true,Some(dom_read_response(invalid))));
+            }
+            let mut missing = valid.clone();
+            missing["scroll"].as_object_mut().unwrap().remove(field);
+            cases.push((true,Some(dom_read_response(missing))));
+        }
+        for field in ["scrollWidth","scrollHeight","clientWidth","clientHeight"] {
+            let mut invalid = valid.clone();
+            invalid["scroll"][field] = json!(-1);
+            cases.push((true,Some(dom_read_response(invalid))));
+        }
+        for (status,attempted) in [("unsupported_control",true),("no_layout_box",false),
+            ("read_failed",false),("not_requested",false)] {
+            cases.push((true,Some(dom_read_response(dom_scroll_sample(status,attempted,Value::Null)))));
+        }
+        cases.extend([(true,None),(true,Some(json!({"exceptionDetails":{"text":"synthetic-private-scroll"}}))),
+            (true,Some(dom_read_response(json!({"found":false,"scroll":dom_scroll_metrics()})))),
+            (true,Some(dom_read_response(dom_read_sample("not_requested",false,Value::Null))))]);
+        for (include,response) in cases {
+            let mock = MockCdp::start(vec![response]);
+            let error = dom_read(&mock.target,false,false,include,4096,1000).unwrap_err();
+            assert_eq!(error.payload["observationCompleted"],false);
+            assert!(!error.payload.contains_key("scrollValues"));
+            let encoded = serde_json::to_string(&error.payload).unwrap();
+            assert!(!encoded.contains("63.125") && !encoded.contains("synthetic-private-scroll"));
+            assert!(!error.message.contains("synthetic-private-scroll"));
+            assert_eq!(mock.finish().len(),1);
+        }
+        let mut out = dom_read_evidence(false,false,1000);
+        attach_dom_read_scroll(&mut out,valid.as_object().unwrap(),true).unwrap();
+        let error = dom_read_complete(out,CdpDeadline::new(Duration::ZERO)).unwrap_err();
+        assert_eq!(error.payload["scrollObservation"],"unavailable");
+        assert!(!error.payload.contains_key("scrollValues"));
+        assert!(!serde_json::to_string(&error.payload).unwrap().contains("63.125"));
+    }
+
     fn dom_text_sample(text: &str, truncated: bool) -> Value {
         let mut sample = dom_read_sample("not_requested", false, Value::Null);
         sample.as_object_mut().unwrap().extend(json!({
@@ -4871,7 +5044,7 @@ mod tests {
         for (text, limit, truncated) in [("", 1, false), ("a\n中🙂", 4, false),
             ("a🙂", 2, true), ("  ", 2, false)] {
             let mock = MockCdp::start(vec![Some(dom_read_response(dom_text_sample(text, truncated)))]);
-            let out = dom_read(&mock.target, false, true, limit, 1000).unwrap();
+            let out = dom_read(&mock.target, false, true, false, limit, 1000).unwrap();
             assert_eq!(out["texts"], json!([{"text":text}]));
             assert_eq!(out["textReturnedChars"], text.chars().count());
             assert_eq!(out["textTruncated"], truncated);
@@ -4903,7 +5076,7 @@ mod tests {
             sample["textScanComplete"] = complete;
             for key in ["text", "textReturnedChars", "textTruncated"] { sample[key] = Value::Null; }
             let mock = MockCdp::start(vec![Some(dom_read_response(sample))]);
-            let out = dom_read(&mock.target, false, true, 20, 1000).unwrap();
+            let out = dom_read(&mock.target, false, true, false, 20, 1000).unwrap();
             assert_eq!(out["textObservation"], status);
             assert!(!out.contains_key("texts"));
             assert_eq!(mock.finish().len(), 1);
@@ -4931,7 +5104,7 @@ mod tests {
         ]);
         for (include_text, response) in cases {
             let mock = MockCdp::start(vec![response]);
-            let error = dom_read(&mock.target, false, include_text, 100, 1000).unwrap_err();
+            let error = dom_read(&mock.target, false, include_text, false, 100, 1000).unwrap_err();
             assert_eq!(error.payload["observationCompleted"], false);
             assert_eq!(error.payload["dispatched"], false);
             assert!(!serde_json::to_string(&error.payload).unwrap().contains(private));
@@ -4940,7 +5113,7 @@ mod tests {
             assert_eq!(mock.finish().len(), 1);
         }
         let mock = MockCdp::start(vec![Some(dom_read_response(dom_text_sample(private, false)))]);
-        let error = dom_read(&mock.target, false, true, 1, 1000).unwrap_err();
+        let error = dom_read(&mock.target, false, true, false, 1, 1000).unwrap_err();
         assert_eq!(error.payload["degradedReason"], "dom_read_response_invalid");
         assert!(!serde_json::to_string(&error.payload).unwrap().contains(private));
         assert_eq!(mock.finish().len(), 1);
@@ -5005,8 +5178,8 @@ mod tests {
         target.insert("role".into(), json!("textbox"));
         target.insert("isEnabled".into(), json!("cached state must not be used"));
         let before = target.clone();
-        let first = dom_read(&target, false, false, 4096, 5000).unwrap();
-        let second = dom_read(&target, false, false, 4096, 5000).unwrap();
+        let first = dom_read(&target, false, false, false, 4096, 5000).unwrap();
+        let second = dom_read(&target, false, false, false, 4096, 5000).unwrap();
         assert_eq!(target, before);
         assert_eq!(first["isEnabled"], true);
         assert_eq!(second["isEnabled"], false);
@@ -5064,7 +5237,7 @@ mod tests {
             sample["unexpectedLabel"] = json!("synthetic-private-label");
             sample["target"] = json!({"text":"synthetic-private-label"});
             let mock = MockCdp::start(vec![Some(dom_read_response(sample))]);
-            let out = dom_read(&mock.target, true, false, limit, 1000).unwrap();
+            let out = dom_read(&mock.target, true, false, false, limit, 1000).unwrap();
             assert_eq!(out["values"], json!([{"text": expected}]));
             assert_eq!(out["valueObservation"], "observed");
             assert_eq!(out["valueReadAttempted"], true);
@@ -5076,7 +5249,7 @@ mod tests {
         }
         for reason in ["unsupported_control", "protected_control"] {
             let mock = MockCdp::start(vec![Some(dom_read_response(dom_read_sample(reason, false, Value::Null)))]);
-            let out = dom_read(&mock.target, true, false, 4096, 1000).unwrap();
+            let out = dom_read(&mock.target, true, false, false, 4096, 1000).unwrap();
             assert_eq!(out["valueObservation"], reason);
             assert_eq!(out["valueReadAttempted"], false);
             assert_eq!(out["valueLength"], Value::Null);
@@ -5086,7 +5259,7 @@ mod tests {
         }
         let maximum = "🙂".repeat(16385);
         let mock = MockCdp::start(vec![Some(dom_read_response(dom_read_sample("observed", true, json!(maximum))))]);
-        let out = dom_read(&mock.target, true, false, 16384, 5000).unwrap();
+        let out = dom_read(&mock.target, true, false, false, 16384, 5000).unwrap();
         assert_eq!(out["values"][0]["text"].as_str().unwrap().chars().count(), 16384);
         assert_eq!(out["valueLength"], 16385);
         assert_eq!(out["valueTruncated"], true);
@@ -5121,7 +5294,7 @@ mod tests {
         ];
         for (response, code, reason) in cases {
             let mock = MockCdp::start(vec![response]);
-            let error = dom_read(&mock.target, true, false, 4096, 1000).unwrap_err();
+            let error = dom_read(&mock.target, true, false, false, 4096, 1000).unwrap_err();
             assert_eq!(error.code, code);
             assert_eq!(error.payload["degradedReason"], reason);
             assert_eq!(error.payload["observationCompleted"], false);
@@ -5134,7 +5307,7 @@ mod tests {
         let mock = MockCdp::start_raw(vec![Some(json!({
             "id":1, "error": {"message":"synthetic-private-value"}
         }))]);
-        let error = dom_read(&mock.target, true, false, 4096, 1000).unwrap_err();
+        let error = dom_read(&mock.target, true, false, false, 4096, 1000).unwrap_err();
         assert_eq!(error.payload["degradedReason"], "dom_read_transport_failed");
         assert!(!serde_json::to_string(&error.payload).unwrap().contains("synthetic-private-value"));
         assert!(!error.message.contains("synthetic-private-value"));
@@ -5150,7 +5323,7 @@ mod tests {
             (true, dom_read_sample("observed", false, json!("synthetic-private-value"))),
         ] {
             let mock = MockCdp::start(vec![Some(dom_read_response(sample))]);
-            let error = dom_read(&mock.target, include_value, false, 4096, 1000).unwrap_err();
+            let error = dom_read(&mock.target, include_value, false, false, 4096, 1000).unwrap_err();
             assert_eq!(error.payload["degradedReason"], "dom_read_response_invalid");
             assert!(!serde_json::to_string(&error.payload).unwrap().contains("synthetic-private-value"));
             assert_eq!(mock.finish().len(), 1);
@@ -5161,7 +5334,7 @@ mod tests {
     fn dom_read_validates_limits_and_stored_locator_before_transport() {
         let mock = MockCdp::start(vec![None]);
         for (limit, timeout) in [(0, 1000), (16385, 1000), (1, 49), (1, 5001)] {
-            let error = dom_read(&mock.target, false, false, limit, timeout).unwrap_err();
+            let error = dom_read(&mock.target, false, false, false, limit, timeout).unwrap_err();
             assert_eq!(error.code, "validation_failed");
             assert_eq!(error.payload["degradedReason"], "dom_read_limits_invalid");
             assert_eq!(error.payload["liveReadAttempted"], false);
@@ -5173,7 +5346,7 @@ mod tests {
             json!({"wsUrl":mock.target["wsUrl"],"selector":"#fixture","role":false}),
             json!({"wsUrl":"http://127.0.0.1:9222","selector":"#fixture"}),
         ] {
-            let error = dom_read(target.as_object().unwrap(), false, false, 4096, 1000).unwrap_err();
+            let error = dom_read(target.as_object().unwrap(), false, false, false, 4096, 1000).unwrap_err();
             assert_eq!(error.code, "validation_failed");
             for key in ["liveReadAttempted", "targetRequeryAttempted", "cdpRequestWriteAttempted", "observationCompleted", "valueReadAttempted"] {
                 assert_eq!(error.payload[key], false, "{key}");
@@ -8100,8 +8273,14 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let private_value = "synthetic-private-dom-value🙂";
         let hit = json!({"result":{"value":{"tagName":if include_text { "DIV" } else { "INPUT" }}}});
-        let read_response = dom_read_response(if include_text { dom_text_sample(private_value, false) }
-            else { dom_read_sample("observed", true, json!(private_value)) });
+        let mut sample = if include_text { dom_text_sample(private_value, false) }
+            else { dom_read_sample("observed", true, json!(private_value)) };
+        if include_text {
+            sample.as_object_mut().unwrap().extend(json!({
+                "scrollObservation":"observed","scrollReadAttempted":true,"scroll":dom_scroll_metrics()
+            }).as_object().unwrap().clone());
+        }
+        let read_response = dom_read_response(sample);
         let content_key = if include_text { "texts" } else { "values" };
         let mock = MockCdp::start(vec![
             Some(hit.clone()), Some(read_response.clone()), Some(hit), Some(read_response),
@@ -8115,12 +8294,12 @@ mod tests {
         let target_id = resolved["data"]["targetId"].as_str().unwrap();
         let cached = runtime.get_target(target_id).unwrap();
         let read = runtime.run_tool("target.read", &json!({
-            "targetId":target_id, "includeValue":!include_text, "includeText":include_text, "timeoutMs":2500
+            "targetId":target_id, "includeValue":!include_text, "includeText":include_text, "includeScroll":include_text, "timeoutMs":2500
         }));
         let after_read = runtime.get_target(target_id).unwrap();
         let mut args = json!({"idempotencyKey":"private-dom-read-workflow", "steps":[
             {"tool":"target.resolve","arguments":resolve_args},
-            {"tool":"target.read","targetFromStep":0,"arguments":{"includeValue":!include_text,"includeText":include_text,"timeoutMs":2500}}
+            {"tool":"target.read","targetFromStep":0,"arguments":{"includeValue":!include_text,"includeText":include_text,"includeScroll":include_text,"timeoutMs":2500}}
         ]});
         let workflow = runtime.run_tool("workflow.run", &args);
         args["replayOnly"] = json!(true);
@@ -8131,16 +8310,25 @@ mod tests {
 
         assert_eq!(read["ok"], true, "{read:?}");
         assert_eq!(read["data"][content_key], json!([{"text":private_value}]));
+        if include_text {
+            assert_eq!(read["data"]["scrollValues"][0]["scrollTop"],63.125);
+        }
         assert!(!serde_json::to_string(&read["evidence"]).unwrap().contains(private_value));
         assert_eq!(after_read, cached);
         for level in ["standard", "debug"] {
             let view = crate::result::apply_evidence_level(read.clone(), Some(level), None);
             assert_eq!(view["data"][content_key], json!([{"text":private_value}]));
+            if include_text {
+                assert_eq!(view["data"]["scrollValues"][0]["scrollLeft"],-17.375);
+                assert!(!serde_json::to_string(&view["evidence"]).unwrap().contains("63.125"));
+            }
             assert!(!serde_json::to_string(&view["evidence"]).unwrap().contains(private_value));
         }
         let summary = crate::result::apply_evidence_level(read, Some("summary"), None);
         assert_eq!(summary["summary"][if include_text { "textsCount" } else { "valuesCount" }], 1);
         assert!(!serde_json::to_string(&summary).unwrap().contains(private_value));
+        assert!(!serde_json::to_string(&summary).unwrap().contains("63.125"));
+        if include_text { assert_eq!(summary["summary"]["scrollValuesCount"],1); }
         assert_eq!(workflow["ok"], true, "{workflow:?}");
         assert_eq!(workflow["data"]["stepsRun"], 2);
         let receipts = &workflow["evidence"]["stepReceipts"];
@@ -8155,13 +8343,17 @@ mod tests {
         assert_eq!(replay["evidence"]["stepsRun"], 0);
         for result in [workflow, replay] {
             assert!(!serde_json::to_string(&result).unwrap().contains(private_value));
+            assert!(!serde_json::to_string(&result).unwrap().contains("63.125"));
             for level in ["summary", "standard", "debug"] {
                 let view = crate::result::apply_evidence_level(result.clone(), Some(level), None);
                 assert!(!serde_json::to_string(&view).unwrap().contains(private_value));
+                assert!(!serde_json::to_string(&view).unwrap().contains("63.125"));
             }
         }
         assert!(!serde_json::to_string(&cached).unwrap().contains(private_value));
         assert!(!audit.contains(private_value));
+        assert!(!audit.contains("63.125"));
+        assert!(!serde_json::to_string(&cached).unwrap().contains("63.125"));
         assert_eq!(requests.len(), 4, "workflow replay must not read the page again");
         for request in &requests {
             assert_eq!(request["method"], "Runtime.evaluate");

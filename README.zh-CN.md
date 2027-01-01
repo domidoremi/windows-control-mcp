@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.84.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.85.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -258,11 +258,13 @@ UIA 文档可传入 `{"targetId":"<targetId>","includeText":true,"textOffset":16
 
 ### 无需滚动即可读取滚动位置
 
-对窗口范围内的 UIA 目标，调用 `target.read` 并设置 `{"targetId":"<targetId>","includeScroll":true,"evidenceLevel":"standard"}`。默认 false。DOM 目标在访问页面前拒绝 true。控件必须提供 ScrollPattern 并明确为非保护状态；读取不调用滚动、聚焦、输入或截图 API。
+对窗口范围内的 UIA 目标或已解析的 DOM 元素，调用 `target.read` 并设置 `{"targetId":"<targetId>","includeScroll":true,"evidenceLevel":"standard"}`。默认 false。读取不调用滚动、聚焦、输入或截图 API。UIA 控件必须提供 ScrollPattern 并明确为非保护状态。
 
-读取 `data.scrollValues[0]`：`horizontalScrollable`/`verticalScrollable` 表示可滚动轴，`horizontalPercent`/`verticalPercent` 表示位置百分比，`horizontalViewSize`/`verticalViewSize` 表示可视比例。百分比和比例仅接受 0–100 的有限数值；未知、非法值和 NoScroll=-1 返回 null。`horizontalAtStart`/`horizontalAtEnd` 及纵轴对应字段仅在该轴明确可滚动且百分比已知时返回布尔值；不可滚动轴不会被报告为已到端点。
+UIA 的 `data.scrollValues[0]` 包含：`horizontalScrollable`/`verticalScrollable` 表示可滚动轴，`horizontalPercent`/`verticalPercent` 表示位置百分比，`horizontalViewSize`/`verticalViewSize` 表示可视比例。百分比和比例仅接受 0–100 的有限数值；未知、非法值和 NoScroll=-1 返回 null。`horizontalAtStart`/`horizontalAtEnd` 及纵轴对应字段仅在该轴明确可滚动且百分比已知时返回布尔值；不可滚动轴不会被报告为已到端点。
 
-`scrollObservation` 区分 `not_requested`、`unsupported_pattern`、`protected_control`、`protection_unknown`、`read_failed` 和 `observed`。部分属性失败保留其他已知字段，全部未知时为 read_failed。`scrollReadAttempted` 表示已开始读取滚动属性。这是顺序采样，不是原子快照，也不能证明应用不会继续增加内容。样本不进入摘要、证据或工作流/重放回执；身份失效时丢弃样本。
+UIA 的 `scrollObservation` 区分 `not_requested`、`unsupported_pattern`、`protected_control`、`protection_unknown`、`read_failed` 和 `observed`。部分属性失败保留其他已知字段，全部未知时为 read_failed。`scrollReadAttempted` 表示已开始读取滚动属性。这是顺序采样，不是原子快照，也不能证明应用不会继续增加内容。样本不进入摘要、证据或工作流/重放回执；身份失效时丢弃样本。
+
+DOM 的 `data.scrollValues[0]` 则返回原始 `scrollLeft`、`scrollTop`、`scrollWidth`、`scrollHeight`、`clientWidth`、`clientHeight`，并标记 `unit="css_px"`、`scope="resolved_element"`。只采样已解析元素本身，不自动选择可滚动祖先或视口。保留负数和小数偏移，不推导百分比、可滚动性或起止端点，RTL／反向布局同样如此。`documentElement`、`body`、input/textarea/select/option/iframe、可编辑区域及非 HTMLElement 返回 `scrollObservation=unsupported_control`；没有布局框时返回 `no_layout_box`；指标非法时返回 `read_failed`，不保留部分数值或补零。六个有限指标与所请求的表单／正文状态在同一次页面求值中采样，仅进入直接 standard/debug `data.scrollValues`，不进入 evidence、摘要、审计、目标缓存或工作流／重放回执。目标失效、读取失败或超时时丢弃指标；不滚动、写入、聚焦或回退。
 
 ### 发现 DOM 候选元素
 
@@ -292,7 +294,7 @@ UIA 文档可传入 `{"targetId":"<targetId>","includeText":true,"textOffset":16
 
 读取文章区域或状态提示时，对已定位的 DOM target ID 调用 `target.read`，设置 `includeText=true` 与 `evidenceLevel="standard"`。`textScope` 只能省略或为 `document`，表示已定位 HTMLElement 的子树，不是整页。`data.texts[0].text` 按 DOM 顺序返回过滤后的文本节点，非空节点间加入换行，保留原有空白。这不等同于浏览器排版，也不证明位于视口内或未被遮挡；不进入 iframe／shadow tree，不返回 HTML、属性或 CSS 生成文字。
 
-正文路径跳过 input/textarea/select/option、可编辑区域、script/style/template/noscript/iframe，以及带 `hidden`、`display:none` 或 `visibility:hidden/collapse` 的子树；根的祖先也接受检查。根不可读取时返回 `unsupported_control` 或 `hidden_control`，不返回正文样本。正文路径不读取表单值，`includeValue` 仍独立控制。`maxChars` 按 Unicode 标量值计数，包含新增换行。`textTruncated=true` 表示已找到额外字符，`textScanComplete=false` 表示未遍历完整子树。正文采样最多检查 2048 个节点（含祖先），祖先与子树深度各限 64；这些预算不限制既有定位器匹配或整个浏览器执行。遍历预算耗尽时返回 `textObservation=incomplete` 并丢弃局部正文。完整空样本返回空串。检查 `textObservation`、`textReturnedChars`、`textTruncated` 与 `textScanComplete`。正文不进入 evidence、摘要、审计、目标缓存或工作流／重放回执。DOM 在访问页面前拒绝 `textScope=selection`、`includeRangeValue=true` 与 `includeScroll=true`。
+正文路径跳过 input/textarea/select/option、可编辑区域、script/style/template/noscript/iframe，以及带 `hidden`、`display:none` 或 `visibility:hidden/collapse` 的子树；根的祖先也接受检查。根不可读取时返回 `unsupported_control` 或 `hidden_control`，不返回正文样本。正文路径不读取表单值，`includeValue` 仍独立控制。`maxChars` 按 Unicode 标量值计数，包含新增换行。`textTruncated=true` 表示已找到额外字符，`textScanComplete=false` 表示未遍历完整子树。正文采样最多检查 2048 个节点（含祖先），祖先与子树深度各限 64；这些预算不限制既有定位器匹配或整个浏览器执行。遍历预算耗尽时返回 `textObservation=incomplete` 并丢弃局部正文。完整空样本返回空串。检查 `textObservation`、`textReturnedChars`、`textTruncated` 与 `textScanComplete`。正文不进入 evidence、摘要、审计、目标缓存或工作流／重放回执。DOM 在访问页面前拒绝 `textScope=selection` 与 `includeRangeValue=true`；`includeScroll` 独立请求上文的元素滚动指标。
 
 `timeoutMs` 接受 50–5000，默认 1000；DOM 客户端 CDP I/O 预算为 `min(timeoutMs,2500)` 毫秒，不取消远端 JavaScript，也不保证浏览器执行的硬期限。超时样本丢弃。工作流 `targetFromStep` 支持 DOM resolve 来源并沿用相同限制；重放返回历史回执，不重新查询，不保留值正文。
 
@@ -404,7 +406,7 @@ Toggle 已确认但读到明确相反状态时，按 10 ms 间隔进行只读复
 }
 ```
 
-预览返回 `targetBindings: {"1":0,"2":0,"3":0}`，不定位控件或读取缓存。索引从 0 开始，只能引用更早的 `target.resolve`，不能引用等待或动作步骤。读取来源必须是 DOM 目标或窗口范围的 UIA 目标，UIA 窗口可直接指定，也可来自已有的窗口或会话步骤绑定。DOM 读取支持过滤后的 document 正文，在执行前拒绝 `textScope=selection`、`includeRangeValue=true` 与 `includeScroll=true`。动作仍执行原有路由、身份及权限检查，绑定不增加授权或回退；后读是独立观察，不自动证明动作成功。
+预览返回 `targetBindings: {"1":0,"2":0,"3":0}`，不定位控件或读取缓存。索引从 0 开始，只能引用更早的 `target.resolve`，不能引用等待或动作步骤。读取来源必须是 DOM 目标或窗口范围的 UIA 目标，UIA 窗口可直接指定，也可来自已有的窗口或会话步骤绑定。DOM 读取支持过滤后的 document 正文及原始元素滚动指标，在执行前拒绝 `textScope=selection` 与 `includeRangeValue=true`。动作仍执行原有路由、身份及权限检查，绑定不增加授权或回退；后读是独立观察，不自动证明动作成功。
 
 表单工作流必须通过 `WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS=1` 或包含这些动作的配置档启用可选语义动作。`action.setValue`、`action.select` 接受 DOM 或 UIA 来源的 `targetFromStep` 以及字符串 `value`；setValue 的空字符串用于清空可编辑控件。DOM 按唯一精确选项值选择，UIA 容器按唯一精确条目名称选择。现有禁用／只读、身份及读回检查保持不变。动作未启用或补丁后参数非法时，整份计划在执行任何步骤前被拒绝。
 

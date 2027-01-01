@@ -361,3 +361,120 @@ fn dom_scroll_into_view_real_browser() {
         "owned-browser-scroll={{\"casesPassed\":3,\"focusPreserved\":true,\"noClickOrKeyEvents\":true,\"jobEmpty\":true,\"profileRemoved\":true}}"
     );
 }
+
+#[test]
+#[ignore = "requires explicit WCM_TEST_BROWSER executable and an owned headless browser"]
+fn dom_read_scroll_real_browser() {
+    let executable = PathBuf::from(
+        std::env::var_os("WCM_TEST_BROWSER")
+            .expect("set WCM_TEST_BROWSER to an absolute Chrome executable"),
+    );
+    let mut browser = Browser::launch(
+        &executable,
+        r#"<!doctype html><meta charset="utf-8">
+<style>html,body{margin:0;scroll-behavior:auto}#keep{position:fixed;top:0}#outer{margin-top:120px;width:360px;height:180px;overflow:auto}#nested{width:220px;height:100px;overflow:auto}#rtl{width:200px;height:80px;overflow:auto;direction:rtl}#plain{width:200px;height:60px}#hidden{display:none}</style>
+<input id="keep"><div id="selected">synthetic-private-selection</div>
+<div id="outer" data-scroll><div style="width:650px;height:700px"><div id="nested" data-scroll><div style="width:800px;height:1000px">synthetic-private-nested</div></div></div></div>
+<div id="rtl" data-scroll><div style="width:900px;height:40px">synthetic-private-rtl</div></div>
+<div id="plain" data-scroll>synthetic-private-plain</div><div id="hidden" data-scroll>synthetic-private-hidden</div>
+<div id="editable" contenteditable="true">synthetic-private-editable</div><div id="removed">synthetic-private-removed</div><div style="height:2000px"></div>
+<script>window.counts={click:0,key:0,focus:0};for(const [event,key] of [['click','click'],['keydown','key'],['focusin','focus']])document.addEventListener(event,()=>counts[key]++);</script>"#,
+    );
+    let endpoint = browser.endpoint();
+    let ws = browser.page_ws(&endpoint);
+    let ready = Instant::now() + Duration::from_secs(10);
+    while evaluate(&ws, "document.readyState") != "complete" {
+        assert!(Instant::now() < ready);
+        thread::sleep(Duration::from_millis(25));
+    }
+    evaluate(
+        &ws,
+        "const input=document.querySelector('#keep');input.value='synthetic-private-input';input.focus({preventScroll:true});input.setSelectionRange(2,5);const outer=document.querySelector('#outer');outer.scrollLeft=23;outer.scrollTop=35;window.scrollTo(0,60);true",
+    );
+    let state = || evaluate(&ws, r#"(() => {const input=document.querySelector('#keep'),s=getSelection();return {active:document.activeElement.id,counts:{...counts},inputSelection:[input.selectionStart,input.selectionEnd,input.selectionDirection],documentSelection:[s.anchorNode?.parentElement?.id,s.anchorOffset,s.focusNode?.parentElement?.id,s.focusOffset,s.toString()],windowScroll:[scrollX,scrollY],elementScroll:[...document.querySelectorAll('[data-scroll]')].map(el=>[el.id,el.scrollLeft,el.scrollTop])}})()"#);
+    let runtime = crate::runtime::Runtime::new(RuntimeEnv::from([(
+        "WINDOWS_CONTROL_MCP_DOM_CDP_URL".into(),
+        ws.clone(),
+    )]));
+    let resolve = |selector: &str| {
+        let result = runtime.run_tool(
+            "target.resolve",
+            &json!({"kind":"dom","query":{"selector":selector}}),
+        );
+        assert_eq!(result["ok"], true, "{result:?}");
+        result["data"]["targetId"].clone()
+    };
+    for (selector, left, top) in [
+        ("#nested", 0.0, 0.0),
+        ("#nested", 71.5, 83.25),
+        ("#nested", 1_000_000.0, 1_000_000.0),
+        ("#rtl", -63.5, 0.0),
+        ("#plain", 0.0, 0.0),
+    ] {
+        evaluate(&ws, &format!(
+            "(() => {{const el=document.querySelector({});el.scrollLeft={left};el.scrollTop={top};return true}})()",
+            json!(selector),
+        ));
+        let before = state();
+        let expected = evaluate(&ws, &format!(
+            "(() => {{const el=document.querySelector({});return {{scrollLeft:el.scrollLeft,scrollTop:el.scrollTop,scrollWidth:el.scrollWidth,scrollHeight:el.scrollHeight,clientWidth:el.clientWidth,clientHeight:el.clientHeight}}}})()",
+            json!(selector),
+        ));
+        let target_id = resolve(selector);
+        let result = runtime.run_tool(
+            "target.read",
+            &json!({"targetId":target_id,"includeScroll":true,"timeoutMs":2500,"evidenceLevel":"standard"}),
+        );
+        assert_eq!(result["ok"], true, "{result:?}");
+        assert_eq!(result["data"]["scrollObservation"], "observed");
+        assert_eq!(result["data"]["scrollReadAttempted"], true);
+        let metrics = &result["data"]["scrollValues"][0];
+        assert_eq!(result["data"]["scrollValues"].as_array().unwrap().len(), 1);
+        assert_eq!(metrics["unit"], "css_px");
+        assert_eq!(metrics["scope"], "resolved_element");
+        for field in ["scrollLeft", "scrollTop", "scrollWidth", "scrollHeight", "clientWidth", "clientHeight"] {
+            assert_eq!(metrics[field], expected[field], "{selector}: {field}");
+        }
+        if selector == "#rtl" {
+            assert!(metrics["scrollLeft"].as_f64().unwrap() < 0.0);
+        }
+        if selector == "#plain" {
+            assert_eq!(metrics["scrollWidth"], metrics["clientWidth"]);
+            assert_eq!(metrics["scrollHeight"], metrics["clientHeight"]);
+        }
+        assert!(result["evidence"].get("scrollValues").is_none());
+        assert_eq!(state(), before);
+    }
+    for (selector, observation, attempted) in [
+        ("html", "unsupported_control", false),
+        ("body", "unsupported_control", false),
+        ("#keep", "unsupported_control", false),
+        ("#editable", "unsupported_control", false),
+        ("#hidden", "no_layout_box", true),
+    ] {
+        let before = state();
+        let result = runtime.run_tool(
+            "target.read",
+            &json!({"targetId":resolve(selector),"includeScroll":true,"timeoutMs":2500,"evidenceLevel":"standard"}),
+        );
+        assert_eq!(result["ok"], true, "{result:?}");
+        assert_eq!(result["data"]["scrollObservation"], observation);
+        assert_eq!(result["data"]["scrollReadAttempted"], attempted);
+        assert!(result["data"].get("scrollValues").is_none());
+        assert_eq!(state(), before);
+    }
+    let removed = resolve("#removed");
+    evaluate(&ws, "document.querySelector('#removed').remove();true");
+    let before = state();
+    let result = runtime.run_tool(
+        "target.read",
+        &json!({"targetId":removed,"includeScroll":true,"timeoutMs":2500,"evidenceLevel":"standard"}),
+    );
+    assert_eq!(result["error"]["code"], "stale_target");
+    assert!(result["evidence"].get("scrollValues").is_none());
+    assert_eq!(state(), before);
+    browser.cleanup().unwrap();
+    println!(
+        "owned-browser-scroll-read={{\"observedCasesPassed\":5,\"unavailableCasesPassed\":5,\"staleCasePassed\":true,\"focusSelectionScrollPreserved\":true,\"jobEmpty\":true,\"profileRemoved\":true}}"
+    );
+}

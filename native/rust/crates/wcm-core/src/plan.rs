@@ -1362,11 +1362,11 @@ pub fn build_workflow_plan_checked(
                             "DOM target.read supports document text only, not selection.",
                         ));
                     }
-                    for field in ["includeRangeValue", "includeScroll"] {
+                    for field in ["includeRangeValue"] {
                         if step.arguments.get(field) == Some(&Value::Bool(true)) {
                             return Err(WorkflowPlanError::new(
                                 format!("$.steps[{index}].arguments.{field}"),
-                                "DOM target.read supports form state and optional value or document text only.",
+                                "DOM target.read supports form state, optional value, document text and element scroll metrics.",
                             ));
                         }
                     }
@@ -1858,7 +1858,7 @@ mod tests {
         let read = json!({"tool":"target.read","targetFromStep":0,"arguments":{"includeValue":true}});
         let base = json!({"steps":[resolve,read]});
         assert!(plan(base.clone()).is_ok());
-        for field in ["includeRangeValue", "includeScroll"] {
+        for field in ["includeRangeValue"] {
             for patched in [false, true] {
                 let mut args = base.clone();
                 if patched {
@@ -1871,6 +1871,17 @@ mod tests {
             let mut allowed = base.clone();
             allowed["steps"][1]["arguments"][field] = json!(false);
             assert!(plan(allowed).is_ok());
+        }
+        for include_scroll in [false, true] {
+            for patched in [false, true] {
+                let mut args = base.clone();
+                if patched {
+                    args["recoveryPatches"] = json!([{"stepIndex":1,"arguments":{"includeScroll":include_scroll}}]);
+                } else {
+                    args["steps"][1]["arguments"]["includeScroll"] = json!(include_scroll);
+                }
+                assert!(plan(args).is_ok());
+            }
         }
         for scope in [None, Some("document")] {
             let mut args = base.clone();
