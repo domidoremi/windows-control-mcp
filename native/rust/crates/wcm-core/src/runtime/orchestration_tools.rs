@@ -2285,21 +2285,54 @@ mod tests {
     }
 
     #[test]
+    fn workflow_interact_target_binding_previews_and_preflights_without_resolving() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-interact-target-binding");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let runtime = Runtime::new(env);
+        let args = json!({"dryRun":true,"steps":[
+            {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture"}},
+            {"tool":"target.read","targetFromStep":0},
+            {"tool":"action.interact","targetFromStep":0,"arguments":{"action":"click","executionMode":"semantic"}},
+            {"tool":"target.read","targetFromStep":0}
+        ]});
+        let preview = runtime.run_tool("workflow.run", &args);
+        assert_eq!(preview["ok"], true, "{preview:?}");
+        assert_eq!(preview["data"]["targetBindings"], json!({"1":0,"2":0,"3":0}));
+        for patch in [json!({"action":"not-an-action"}),json!({"timeoutMs":49}),json!({"targetId":"other"}),json!({"windowHandleHash":"other"})] {
+            for dry_run in [false, true] {
+                let mut invalid = args.clone();
+                invalid["dryRun"] = json!(dry_run);
+                invalid["recoveryPatches"] = json!([{"stepIndex":2,"arguments":patch}]);
+                let result = runtime.run_tool("workflow.run", &invalid);
+                assert_eq!(result["error"]["code"], "validation_failed", "{result:?}");
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert_eq!(result["evidence"]["dispatched"], false);
+            }
+        }
+        assert!(runtime.state.read().unwrap().targets.is_empty());
+        assert!(!dir.path().exists());
+    }
+
+    #[test]
     fn workflow_target_binding_requires_a_nonempty_source_id_and_updates_only_consumers() {
         let consumer = |source| WorkflowStep {
             tool:"target.preview".into(), arguments:JsonObject::new(), session_from_step:None,
             window_from_step:None, target_from_step:Some(source), always_run:false,
         };
         let mut pending = [consumer(0),consumer(1),consumer(0)];
+        pending[2].tool = "action.interact".into();
+        pending[2].arguments.insert("action".into(), json!("click"));
         assert_eq!(bind_workflow_targets(2, &json!({}), &mut pending), None);
         for data in [json!({}),json!({"targetId":null}),json!({"targetId":" "}),json!({"targetId":42})] {
             assert_eq!(bind_workflow_targets(0, &data, &mut pending), Some(false));
-            assert!(pending.iter().all(|step| step.arguments.is_empty()));
+            assert!(pending.iter().all(|step| !step.arguments.contains_key("targetId")));
         }
         assert_eq!(bind_workflow_targets(0, &json!({"targetId":"current","values":[{"text":"not-shared"}]}), &mut pending), Some(true));
         assert_eq!(pending[0].arguments, json!({"targetId":"current"}).as_object().unwrap().clone());
         assert!(pending[1].arguments.is_empty());
-        assert_eq!(pending[2].arguments, pending[0].arguments);
+        assert_eq!(pending[2].arguments, json!({"targetId":"current","action":"click"}).as_object().unwrap().clone());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.57.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.58.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -185,23 +185,25 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 `textReturnedChars` 为返回的 Unicode 标量数；`textTruncated` 标记样本超出 `maxChars`。未获得样本时两者均为 `null`。向 provider 传递有限 UTF-16 预算并预留一个额外标量作为截断探针，不报告全文长度。成功读取空文档返回 `""`。正文不进入摘要、evidence 或工作流及重放回执。DocumentRange 可能不包含页眉、脚注、批注等辅助内容。
 
-### 在同一工作流中定位并读取
+### 在同一工作流中定位、操作并读取
 
-启用 `workflow.run` 后，用 `targetFromStep` 将前序 `target.resolve` 生成的 ID 传给 `target.read`、`target.preview` 或 `screenshot.capture`，无需拆成两次调用。下例先预览，确认后将 `dryRun` 设为 `false` 执行。用真实窗口哈希和控件 AutomationId 替换占位符。
+启用 `workflow.run` 后，用 `targetFromStep` 将前序 `target.resolve` 生成的 ID 传给 `target.read`、`target.preview`、`screenshot.capture` 或 `action.interact`，无需拆成两次调用。下例先预览，确认后将 `dryRun` 设为 `false` 执行。用真实窗口哈希和控件 AutomationId 替换占位符。
 
 ```json
 {
   "dryRun": true,
   "steps": [
     {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"<windowHandleHash>","query":{"automationId":"SaveCommand"}}},
+    {"tool":"target.read","targetFromStep":0},
+    {"tool":"action.interact","targetFromStep":0,"arguments":{"action":"click","executionMode":"semantic"}},
     {"tool":"target.read","targetFromStep":0}
   ]
 }
 ```
 
-预览返回 `targetBindings: {"1":0}`，不定位控件或读取缓存。索引从 0 开始，只能引用更早的 `target.resolve`，不能引用等待或动作步骤。读取来源必须是窗口范围的 UIA 目标，窗口可直接指定，也可来自已有的窗口或会话步骤绑定。
+预览返回 `targetBindings: {"1":0,"2":0,"3":0}`，不定位控件或读取缓存。索引从 0 开始，只能引用更早的 `target.resolve`，不能引用等待或动作步骤。读取来源必须是窗口范围的 UIA 目标，窗口可直接指定，也可来自已有的窗口或会话步骤绑定。动作仍执行原有路由、身份及权限检查，绑定不增加授权或回退；后读是独立观察，不自动证明动作成功。
 
-引用步骤不得同时设置 `arguments.targetId`、`arguments.windowHandleHash`、`windowFromStep` 或 `sessionFromStep`；补丁后的冲突在第一步前被拒绝。来源成功但未提供 ID 时在来源处停止，`targetBindingSatisfied=false`，不运行中间或后续步骤。回执中的 `targetFromStep` 记录引用关系；即使启用值读取也不含正文。幂等重放只返回历史回执，不重新定位或读取，状态仍可能在步骤之间变化。
+引用步骤不得同时设置 `arguments.targetId`、`arguments.windowHandleHash`、`windowFromStep` 或 `sessionFromStep`；补丁后的冲突在第一步前被拒绝。来源成功但未提供 ID 时在来源处停止，`targetBindingSatisfied=false`，不运行中间或后续步骤。回执中的 `targetFromStep` 记录引用关系；即使启用值读取也不含正文。幂等重放只返回历史回执，不重新定位、读取或分发动作，状态仍可能在步骤之间变化。
 
 ## 找回观察会话 ID
 
