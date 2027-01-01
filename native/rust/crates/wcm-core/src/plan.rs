@@ -65,6 +65,7 @@ pub fn is_workflow_allowlisted(tool_name: &str) -> bool {
             | "action.setValue"
             | "action.select"
             | "dom.find"
+            | "dom.list"
             | "input.type"
             | "input.key"
             | "pointer.move"

@@ -825,6 +825,7 @@ impl Runtime {
             "action.setValue" => self.action_set_value(tool, started_at, &args),
             "action.select" => self.action_select(tool, started_at, &args),
             "dom.find" => self.dom_find(tool, started_at, &args),
+            "dom.list" => self.dom_list(tool, started_at, &args, crate::providers::dom::dom_list),
             "maa.run" => self.maa_run(tool, started_at, &args),
             "exec.run" => self.exec_run(tool, started_at, &args),
             "admin.request" => self.admin_request(tool, started_at, &args),
@@ -1391,10 +1392,18 @@ pub fn populate_pre_dispatch_validation_evidence(
     if tool.name == "maa.run" {
         evidence.insert("pipelineExecuted".to_string(), json!(false));
     }
-    if tool.name == "dom.find" {
+    if matches!(tool.name, "dom.find" | "dom.list") {
         evidence.insert("domPageMatched".to_string(), json!(false));
         evidence.insert("domEvaluateAttempted".to_string(), json!(false));
         evidence.insert("domEvaluateResultReceived".to_string(), json!(false));
+    }
+    if tool.name == "dom.list" {
+        evidence.insert("route".into(), json!("none"));
+        for key in ["targetStored", "observationCompleted", "dispatched", "verified", "captureAttempted", "captureProduced"] {
+            evidence.insert(key.into(), json!(false));
+        }
+        evidence.insert("observationStatus".into(), json!("unavailable"));
+        evidence.insert("visualChangeObserved".into(), Value::Null);
     }
     if tool.name == "audit.query" {
         evidence.insert("auditScanAttempted".to_string(), json!(false));

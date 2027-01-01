@@ -257,9 +257,9 @@ mod tests {
             json!(wcm_core::SERVER_VERSION)
         );
 
-        // tools/list uses injected RuntimeEnv (desktop-auto => 29 tools)
+        // tools/list uses injected RuntimeEnv (desktop-auto => 30 tools)
         let tools = lines[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 29);
+        assert_eq!(tools.len(), 30);
         assert!(tools[0].get("outputSchema").is_some());
         assert!(tools[0].get("annotations").is_some());
         let isolation = tools.iter().find(|tool| tool["name"] == "window.isolation").unwrap();
@@ -4654,6 +4654,9 @@ mod tests {
             ("admin.request", json!({ "action": 1 }), "$.action", "requestCreated"),
             ("maa.run", json!({ "pipeline": "bad" }), "$.pipeline", "pipelineExecuted"),
             ("dom.find", json!({ "selector": 123 }), "$.selector", "domEvaluateAttempted"),
+            ("dom.list", json!({ "selector": 123 }), "$.selector", "domEvaluateAttempted"),
+            ("dom.list", json!({ "selector": "input", "offset": 2000 }), "$.offset", "domEvaluateAttempted"),
+            ("dom.list", json!({ "selector": "input", "limit": 0 }), "$.limit", "domEvaluateAttempted"),
             ("observe.snapshot", json!({ "sessionId": 1 }), "$.sessionId", "windowRefreshApplied"),
             ("observe.snapshot", json!({ "sessionId": "missing", "cachedOnly": "true" }), "$.cachedOnly", "nativeEventBufferDrained"),
             ("observe.snapshot", json!({ "sessionId": "missing", "cachedOnly": true, "refresh": true }), "$.cachedOnly", "windowRefreshApplied"),

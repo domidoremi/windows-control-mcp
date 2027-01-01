@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.68.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.69.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -206,6 +206,22 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 读取文档正文时，显式传入 `{"targetId":"<targetId>","includeText":true,"maxChars":4096,"evidenceLevel":"standard"}`。`includeText` 默认 `false`，与 `includeValue` 独立；确认控件未受保护后，仅读取 TextPattern 的 `DocumentRange`，在 `data.texts[0].text` 返回样本。`textObservation` 返回 `not_requested`、`observed`、`unsupported_pattern`、`protected_control`、`protection_unknown` 或 `read_failed`。`textReadAttempted` 标记已进入 DocumentRange 读取；不支持时不回退到其他正文来源。
 
 `textReturnedChars` 为返回的 Unicode 标量数；`textTruncated` 标记样本超出 `maxChars`。未获得样本时两者均为 `null`。向 provider 传递有限 UTF-16 预算并预留一个额外标量作为截断探针，不报告全文长度。成功读取空文档返回 `""`。正文不进入摘要、evidence 或工作流及重放回执。DocumentRange 可能不包含页眉、脚注、批注等辅助内容。
+
+### 发现 DOM 候选元素
+
+通过 `WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER=1` 或包含 DOM 的自动化配置启用 provider，并配置本机回环 CDP 端点。多个相似元素先用 `dom.list` 发现候选，再明确选择：
+
+```json
+{"selector":"form input","pageId":"<pageId>","offset":0,"limit":20,"evidenceLevel":"standard"}
+```
+
+从 `data.candidates` 选择一项，将其 `resolve` 对象原样传给 `target.resolve`，再用返回的 `targetId` 调用 `target.read` 或 `action.interact`。候选包含从零开始的过滤后 `index`、标签/类型、显式 role、启用/只读状态，不含字段值或元素文字。列表不创建缓存目标、不聚焦、点击、输入或截图。候选定位器仅在直接 standard/debug 的 data 中返回，不进入摘要、审计元数据或工作流回执。
+
+`selector`、`text`、`role` 至少一项非空白。匹配沿用 `dom.find`：显式 role 相等、文字不区分大小写的子串匹配，与 selector 同时生效。仅搜索顶层文档。先过滤后分页；`offset` 为 0–1999，`limit` 为 1–50。最多检查 2000 个 selector 候选。只有观察到额外匹配才返回 `truncationReason="result_limit"` 和 `nextOffset`；`scan_limit` 表示尚未检查全部元素，不提供续页偏移。`searchComplete=false` 不能当作完整的空结果。
+
+可复用定位器是精确结构 CSS 路径，最多 128 层、4096 字节；无法生成时返回 `resolve=null` 和 `locatorUnavailableReason`。路径表示文档位置，不保证节点身份，插入、重排或导航后必须重新列举。HTTP 发现的定位器固定真实 `pageId`；不带页面筛选的直连 WebSocket 固定配置端点，不将占位符 `direct` 作为页面筛选。页面查找失败不回退到其他页面。
+
+`timeoutMs` 为 50–5000，默认 1000。页面选择和脚本求值共享 `min(timeoutMs,2500)` 毫秒的客户端 CDP I/O 预算，晚到结果丢弃；这不会取消浏览器 JavaScript，也不是 CSS 求值的硬截止时间。
 
 ### 读取 DOM 表单状态
 

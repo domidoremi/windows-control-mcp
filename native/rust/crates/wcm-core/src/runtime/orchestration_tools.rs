@@ -9,10 +9,10 @@ use crate::exec::{ProcessError, run_validated_command, validate_exec_run_args};
 use crate::plan::{
     AutomationPlan, WorkflowStep, build_automation_plan_checked, build_workflow_plan_checked, plan_diff,
 };
-use crate::providers::{dom, maa, screenshot};
+use crate::providers::{ProviderError, dom, maa, screenshot};
 use crate::result::{failure, success};
 use crate::schema_validation::validate_against_schema;
-use crate::types::{JsonObject, ToolDefinition};
+use crate::types::{JsonObject, RuntimeEnv, ToolDefinition};
 
 use super::{CachedPlan, CompletedIdempotencyRecord, Runtime};
 
@@ -255,6 +255,48 @@ impl Runtime {
             self.remember_plan(reservation.key.clone(), CachedPlan::Completed { record, target });
         }
         result
+    }
+
+    pub(super) fn dom_list(
+        &self, tool: &ToolDefinition, started_at: i64, args: &JsonObject,
+        list: impl FnOnce(&RuntimeEnv, &JsonObject) -> Result<JsonObject, ProviderError>,
+    ) -> JsonObject {
+        let raw_args = Value::Object(args.clone());
+        if let Some(issue) = validate_against_schema(&raw_args, &tool.input_schema, "$") {
+            let mut evidence = JsonObject::new();
+            super::populate_pre_dispatch_validation_evidence(tool, &raw_args, &issue.path, &mut evidence);
+            evidence.insert("inputPath".into(), json!(issue.path));
+            evidence.insert("validationReason".into(), json!(issue.reason));
+            evidence.insert("expected".into(), issue.expected);
+            return failure(tool, started_at, "validation_failed",
+                format!("Invalid dom.list argument at {}.", issue.path),
+                "Supply a DOM locator and check the indicated field.", evidence, false);
+        }
+        let mut payload = match list(&self.env, args) {
+            Ok(payload) => payload,
+            Err(mut err) => {
+                err.payload.remove("candidates");
+                err.payload.insert("targetStored".into(), json!(false));
+                err.payload.insert("dispatched".into(), json!(false));
+                err.payload.insert("verified".into(), json!(false));
+                return self.windows_provider_failure(tool, started_at, &err,
+                    "Check the configured CDP page and locator before listing again.");
+            }
+        };
+        let mut data = JsonObject::new();
+        // Candidate locators belong only in direct data, not evidence or receipts.
+        if let Some(candidates) = payload.remove("candidates") {
+            data.insert("candidates".into(), candidates);
+        }
+        for key in ["count", "offset", "limitedTo", "nextOffset", "searchComplete", "truncated", "truncationReason"] {
+            if let Some(value) = payload.get(key) {
+                data.insert(key.into(), value.clone());
+            }
+        }
+        payload.insert("targetStored".into(), json!(false));
+        payload.insert("dispatched".into(), json!(false));
+        payload.insert("verified".into(), json!(false));
+        success(tool, started_at, data, payload)
     }
 
     pub(super) fn dom_find(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
@@ -2066,6 +2108,92 @@ mod tests {
     use crate::result::summarize_evidence;
 
     use super::*;
+
+    #[test]
+    fn dom_list_projects_candidates_only_into_direct_data_without_caching() {
+        let runtime = Runtime::new(RuntimeEnv::from([("DOM_LIST_FIXTURE".into(), "present".into())]));
+        let tool = crate::catalog::tool_by_name("dom.list").unwrap();
+        let original = json!({"kind":"point","marker":"preserved"}).as_object().unwrap().clone();
+        runtime.set_target("existing", original.clone());
+        let stored_at = runtime.cached_target("existing").unwrap().stored_at;
+        let args = json!({"selector":"input","offset":1,"limit":1});
+        let candidate = json!({"index":1,"tagName":"INPUT","inputType":"text","role":"",
+            "isEnabled":true,"isReadOnly":false,"locatorKind":"structural",
+            "resolve":{"kind":"dom","query":{"selector":":root > :nth-child(2) > :nth-child(3)","pageId":"fixture-page"}}});
+        let result = runtime.dom_list(&tool, 0, args.as_object().unwrap(), |env, query| {
+            assert_eq!(env.get("DOM_LIST_FIXTURE").map(String::as_str), Some("present"));
+            assert_eq!(query, args.as_object().unwrap());
+            Ok(json!({"provider":"dom","route":"dom-script","candidates":[candidate],
+                "count":1,"offset":1,"limitedTo":1,"nextOffset":2,
+                "searchComplete":false,"truncated":true,"truncationReason":"result_limit",
+                "domPageMatched":true,"domEvaluateAttempted":true,"observationCompleted":true})
+                .as_object().unwrap().clone())
+        });
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["data"]["candidates"], json!([candidate]));
+        for key in ["count","offset","limitedTo","nextOffset","searchComplete","truncated","truncationReason"] {
+            assert_eq!(result["data"][key], result["evidence"][key], "{key}");
+        }
+        for key in ["targetStored","dispatched","verified"] {
+            assert_eq!(result["evidence"][key], false);
+        }
+        assert!(result["evidence"].get("candidates").is_none());
+        assert!(!serde_json::to_string(&result["evidence"]).unwrap().contains("fixture-page"));
+        for level in ["standard", "debug"] {
+            let view = crate::result::apply_evidence_level(result.clone(), Some(level), None);
+            assert_eq!(view["data"]["candidates"][0], candidate);
+        }
+        let receipt = workflow_step_receipt(0, "dom.list", &result);
+        assert!(receipt["result"].get("data").is_none());
+        assert_eq!(receipt["result"]["evidence"]["nextOffset"], 2);
+        let encoded_receipt = serde_json::to_string(&receipt).unwrap();
+        assert!(!encoded_receipt.contains("fixture-page") && !encoded_receipt.contains("nth-child"));
+        let summary = crate::result::apply_evidence_level(result, Some("summary"), None);
+        assert_eq!(summary["summary"]["candidatesCount"], 1);
+        assert_eq!(summary["summary"]["nextOffset"], 2);
+        let encoded = serde_json::to_string(&summary).unwrap();
+        assert!(!encoded.contains("fixture-page") && !encoded.contains("nth-child"));
+        assert_eq!(runtime.state.read().unwrap().targets.len(), 1);
+        assert_eq!(runtime.get_target("existing"), Some(original));
+        assert_eq!(runtime.cached_target("existing").unwrap().stored_at, stored_at);
+    }
+
+    #[test]
+    fn dom_list_validates_before_provider_and_keeps_failure_candidates_out_of_evidence() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("dom.list").unwrap();
+        for (field, value) in [("selector",json!(1)), ("pageId",Value::Null),
+            ("offset",json!(2000)), ("offset",json!(-1)), ("limit",json!(0)),
+            ("limit",json!(51)), ("timeoutMs",json!(49)), ("timeoutMs",json!(5001))] {
+            let mut args = json!({"selector":"input"});
+            args[field] = value;
+            let invalid = runtime.dom_list(&tool, 0, args.as_object().unwrap(), |_,_| panic!("invalid request reached DOM provider"));
+            assert_eq!(invalid["error"]["code"], "validation_failed");
+            assert_eq!(invalid["evidence"]["inputPath"], format!("$.{field}"));
+            for key in ["domPageMatched","domEvaluateAttempted","domEvaluateResultReceived","targetStored",
+                "observationCompleted","dispatched","verified"] {
+                assert_eq!(invalid["evidence"][key], false, "{key}");
+            }
+        }
+        let failed = runtime.dom_list(&tool, 0, json!({"selector":"input"}).as_object().unwrap(), |_,_| {
+            Err(ProviderError::new("provider_unavailable", "DOM listing failed.", json!({
+                "degradedReason":"dom_list_transport_failed","domEvaluateAttempted":true,
+                "candidates":[{"resolve":{"query":{"selector":"synthetic-private-locator"}}}]
+            }).as_object().unwrap().clone()))
+        });
+        assert_eq!(failed["error"]["code"], "provider_unavailable");
+        assert_eq!(failed["evidence"]["degradedReason"], "dom_list_transport_failed");
+        assert_eq!(failed["evidence"]["domEvaluateAttempted"], true);
+        assert!(!serde_json::to_string(&failed).unwrap().contains("synthetic-private-locator"));
+        assert!(!failed.contains_key("data"));
+        assert!(runtime.state.read().unwrap().targets.is_empty());
+        let enabled = Runtime::new(RuntimeEnv::from([("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER".into(), "1".into())]));
+        let invalid = enabled.run_tool("dom.list", &json!({"selector":"input","unknown":true}));
+        assert_eq!(invalid["error"]["code"], "validation_failed");
+        assert_eq!(invalid["evidence"]["inputPath"], "$.unknown");
+        assert_eq!(invalid["evidence"]["domEvaluateAttempted"], false);
+        assert_eq!(invalid["evidence"]["targetStored"], false);
+    }
 
     struct TestWorkflowRuntimeDirectory(std::path::PathBuf);
 
