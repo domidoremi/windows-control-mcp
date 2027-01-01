@@ -1200,6 +1200,101 @@ mod tests {
     }
 
     #[test]
+    fn target_read_document_text_offset_stdio_schema_and_workflow_preflight() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let tools = server.handle(json!(0), "tools/list", &json!({}));
+        let read = tools["result"]["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["name"] == "target.read").unwrap();
+        let offset = &read["inputSchema"]["properties"]["textOffset"];
+        assert_eq!(offset["type"], "integer");
+        assert_eq!(offset["minimum"], 0);
+        assert_eq!(offset["maximum"], 65536);
+        let call = |name: &str, arguments: Value| {
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":name,"arguments":arguments}});
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            response["result"]["structuredContent"].clone()
+        };
+        let mut invalid = Vec::new();
+        for offset in [json!(-1),json!(65537),json!(0.5),json!("0"),Value::Null,json!(false),json!([])] {
+            invalid.push((json!({"includeText":true,"textOffset":offset}), "textOffset"));
+        }
+        for offset in [0,65536] {
+            invalid.push((json!({"textOffset":offset}), "includeText"));
+            invalid.push((json!({"textOffset":offset,"includeText":false}), "includeText"));
+            invalid.push((json!({"textOffset":offset,"includeText":null}), "includeText"));
+            invalid.push((json!({"textOffset":offset,"includeText":true,"textScope":"selection"}), "textOffset"));
+        }
+        for (arguments, field) in invalid {
+            let mut direct = arguments.clone();
+            direct["targetId"] = json!("missing");
+            let rejected = call("target.read", direct);
+            assert_eq!(rejected["error"]["code"], "validation_failed", "{rejected}");
+            assert_eq!(rejected["evidence"]["inputPath"], format!("$.{field}"));
+            assert_eq!(rejected["evidence"]["liveReadAttempted"], false);
+            assert_eq!(rejected["evidence"]["textReadAttempted"], false);
+            assert_eq!(rejected["evidence"]["dispatched"], false);
+            for dry_run in [false,true] {
+                let result = call("workflow.run", json!({"dryRun":dry_run,"steps":[
+                    {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture"}},
+                    {"tool":"target.read","targetFromStep":0,"arguments":arguments}
+                ]}));
+                assert_eq!(result["error"]["code"], "validation_failed", "{result}");
+                assert_eq!(result["evidence"]["inputPath"], format!("$.steps[1].arguments.{field}"));
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert_eq!(result["evidence"]["dispatched"], false);
+            }
+        }
+        for offset in [json!(0),json!(3.0),json!(65536)] {
+            for scope in [None,Some("document")] {
+                let mut arguments = json!({"includeText":true,"textOffset":offset});
+                if let Some(scope) = scope { arguments["textScope"] = json!(scope); }
+                let preview = call("workflow.run", json!({"dryRun":true,"evidenceLevel":"standard","steps":[
+                    {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture"}},
+                    {"tool":"target.read","targetFromStep":0,"arguments":arguments}
+                ]}));
+                assert_eq!(preview["ok"], true, "{preview}");
+                assert_eq!(preview["evidence"]["stepsRun"], 0);
+                assert_eq!(preview["data"]["targetBindings"], json!({"1":0}));
+            }
+        }
+        for offset in [0,65536] {
+            for source_patch in [false,true] {
+                for read_patch in [false,true] {
+                    for dry_run in [false,true] {
+                        let mut args = json!({"dryRun":dry_run,"steps":[
+                            {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture"}},
+                            {"tool":"target.read","targetFromStep":0,"arguments":{"includeText":true}}
+                        ]});
+                        let mut patches = Vec::new();
+                        if source_patch {
+                            patches.push(json!({"stepIndex":0,"arguments":{"kind":"dom","query":{"selector":"#article"}}}));
+                        } else {
+                            args["steps"][0]["arguments"] = json!({"kind":"dom","query":{"selector":"#article"}});
+                        }
+                        if read_patch {
+                            patches.push(json!({"stepIndex":1,"arguments":{"textOffset":offset}}));
+                        } else {
+                            args["steps"][1]["arguments"]["textOffset"] = json!(offset);
+                        }
+                        args["recoveryPatches"] = json!(patches);
+                        let rejected = call("workflow.run", args);
+                        assert_eq!(rejected["error"]["code"], "validation_failed", "{rejected}");
+                        assert_eq!(rejected["evidence"]["inputPath"], "$.steps[1].arguments.textOffset");
+                        assert_eq!(rejected["evidence"]["stepsRun"], 0);
+                        assert_eq!(rejected["evidence"]["dispatched"], false);
+                    }
+                }
+            }
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
     fn target_read_dom_document_binding_preflights_patched_scope_over_stdio() {
         let audit_dir = WorkflowAuditDir::new();
         let runtime = Runtime::new(audit_dir.runtime_env());

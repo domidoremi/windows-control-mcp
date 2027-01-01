@@ -1253,6 +1253,14 @@ impl Runtime {
                     && let Err(message) = crate::providers::uia::parse_index(value)
                 {
                     Err(("query.index".into(), message.into()))
+                } else if step.tool == "target.read"
+                    && step.target_from_step.is_none()
+                    && step.arguments.contains_key("textOffset")
+                    && step.arguments.get("targetId").and_then(Value::as_str)
+                        .and_then(|id| self.get_target(id.trim()))
+                        .is_some_and(|target| target.get("kind").and_then(Value::as_str) == Some("dom"))
+                {
+                    Err(("textOffset".into(), "DOM target.read does not accept textOffset.".into()))
                 } else if step.tool == "target.resolve" {
                     check_workflow_resolution(&step.arguments, source)
                 } else if step.tool == "screenshot.capture" {
@@ -4174,6 +4182,33 @@ mod tests {
             assert_eq!(resolve_summary["evidence"]["wgcCleanup"]["errorsCount"], json!(1));
             assert_eq!(resolve_summary["evidence"]["ocrCleanup"]["resourceReleaseVerified"], Value::Null);
             assert_eq!(summary["dispatched"], json!(false));
+        }
+    }
+
+    #[test]
+    fn workflow_document_offset_preflights_cached_dom_before_any_step() {
+        let mut env = crate::types::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT".into(), "0".into());
+        let runtime = Runtime::new(env);
+        runtime.set_target("dom", json!({"kind":"dom"}).as_object().unwrap().clone());
+        for preview in [false,true] {
+            for patched in [false,true] {
+                let mut plan = json!({"dryRun":preview,"steps":[
+                    {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"never_resolved"}},
+                    {"tool":"target.read","arguments":{"targetId":"dom","includeText":true}}
+                ]});
+                if patched {
+                    plan["recoveryPatches"] = json!([{"stepIndex":1,"arguments":{"textOffset":0}}]);
+                } else {
+                    plan["steps"][1]["arguments"]["textOffset"] = json!(0);
+                }
+                let result = runtime.run_tool("workflow.run", &plan);
+                assert_eq!(result["error"]["code"], "validation_failed", "{result:?}");
+                assert_eq!(result["evidence"]["inputPath"], "$.steps[1].arguments.textOffset");
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert_eq!(result["evidence"]["dispatched"], false);
+            }
         }
     }
 

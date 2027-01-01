@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.77.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.78.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -224,6 +224,12 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 文書本文を読む場合は `{"targetId":"<targetId>","includeText":true,"maxChars":4096,"evidenceLevel":"standard"}` を明示します。`includeText` は既定で `false`、`includeValue` とは独立です。保護されていないと確認した後、TextPattern の `DocumentRange` のみを読み、`data.texts[0].text` に返します。`textObservation` は `not_requested`、`observed`、`unsupported_pattern`、`protected_control`、`protection_unknown`、`read_failed` を返します。`textReadAttempted` は DocumentRange 読み取りの開始を示します。未対応の場合、別の本文ソースにはフォールバックしません。
 
 `textReturnedChars` は返された Unicode スカラー数、`textTruncated` は `maxChars` を超えるサンプルの検出を示します。取得できない場合は両方とも `null` です。有限 UTF-16 予算と追加スカラーのプローブを使用し、全文長は報告しません。空文書の取得成功は `""` を返します。本文は要約、evidence、ワークフロー・リプレイのレシートには入りません。DocumentRange はヘッダー、脚注、注釈などを含まない場合があります。
+
+### 文書をページ単位で読み取る
+
+UIA 文書では `{"targetId":"<targetId>","includeText":true,"textOffset":16384,"maxChars":16384,"evidenceLevel":"standard"}` を指定します。`textOffset` は既定 0、範囲 0–65536 の Unicode スカラー数で、UTF-16 単位や書記素クラスタ数ではありません。明示指定は 0 も含め `includeText=true` と document scope が必須です。DOM、selection、本文を要求しない読み取りでは拒否します。既存の DOM・選択範囲呼び出しでは省略します。
+
+`data.textNextOffset` が非 null の場合だけ次ページに使用します。有界の接頭部を読み、範囲端点、選択、フォーカス、スクロールを変更しません。`textOffsetUnit=unicode_scalar`、`textConsistency=live_sequential_not_snapshot` は逐次ライブ読み取りを示し、ページ間の変更で重複・欠落が生じます。追加文字を検出し、次の開始点が 65536 以下の場合のみカーソルを返します。後続本文があっても上限を超える場合は `textTruncated=true`、`textContinuationLimitReached=true`、`textNextOffset=null` で、EOF ではありません。取得成功した空の末尾・EOF では両フラグが false です。読み取り前後の保護状態・同一性確認に失敗した場合は本文とカーソルを破棄します。カーソルは直接の standard/debug data のみに含め、要約、evidence、監査、ワークフロー・リプレイのレシートには含めません。他のレシートメタデータは過去の読み取りを表し、新しい観測ではありません。
 
 ### 文書の選択テキストを読み取る
 

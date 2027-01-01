@@ -252,6 +252,8 @@ pub fn summarize_data(value: Option<&Value>) -> JsonObject {
     };
     let mut summary = JsonObject::new();
     for (key, field) in source {
+        // A live document continuation cursor is usable only in direct read data.
+        if key == "textNextOffset" { continue; }
         match field {
             Value::String(text) if key == "pngBase64" => {
                 summary.insert("pngBase64Length".to_string(), json!(text.len()));

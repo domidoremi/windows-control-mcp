@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.77.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.78.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -224,6 +224,12 @@ The read re-finds the control and checks its window and runtime identity before 
 To read a document, explicitly pass `{"targetId":"<targetId>","includeText":true,"maxChars":4096,"evidenceLevel":"standard"}`. `includeText` defaults to `false` and is independent of `includeValue`. It reads only TextPattern `DocumentRange`, after confirming the control is unprotected, and returns the sample in `data.texts[0].text`. `textObservation` reports `not_requested`, `observed`, `unsupported_pattern`, `protected_control`, `protection_unknown` or `read_failed`. `textReadAttempted` marks entry into DocumentRange reading. Unsupported patterns do not fall back to another text source.
 
 `textReturnedChars` counts returned Unicode scalars; `textTruncated` marks a sample longer than `maxChars`. Both are `null` when no sample was obtained. The provider receives a finite UTF-16 budget with an extra-scalar probe; no full document length is reported. An observed empty document returns `""`. Text remains absent from summaries, evidence and workflow/replay receipts. DocumentRange may omit auxiliary content such as headers, footnotes and annotations.
+
+### Read document pages
+
+For UIA document text, pass `{"targetId":"<targetId>","includeText":true,"textOffset":16384,"maxChars":16384,"evidenceLevel":"standard"}`. `textOffset` defaults to 0 and accepts 0–65536 Unicode scalars, not UTF-16 units or grapheme clusters. Explicit presence, including 0, requires `includeText=true` and document scope; DOM, selection and non-text reads reject it. Omit the field for existing DOM or selection calls.
+
+Use `data.textNextOffset` for the next page only when it is non-null. Each request reads a bounded prefix without moving range endpoints, selection, focus or scroll. `textOffsetUnit=unicode_scalar` and `textConsistency=live_sequential_not_snapshot` describe the contract: changes between requests can duplicate or omit content. A next offset is returned only after an extra-character probe and only up to 65536. If more text exists beyond the continuation limit, `textTruncated=true`, `textContinuationLimitReached=true` and `textNextOffset=null`; this is not EOF. An observed empty tail or EOF has both flags false. Failed or protected reads discard text and cursor; protection and identity are checked around sampling. The cursor appears only in direct standard/debug data, never summaries, evidence, audit or workflow/replay receipts. Other receipt metadata describes a historical read, not a fresh observation.
 
 ### Read selected document text
 

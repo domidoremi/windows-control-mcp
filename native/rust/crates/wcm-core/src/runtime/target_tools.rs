@@ -710,7 +710,7 @@ impl Runtime {
 
     pub(super) fn target_read(
         &self, tool: &ToolDefinition, started_at: i64, args: &Value,
-        read: impl FnOnce(&JsonObject, bool, bool, bool, bool, bool, usize, u64) -> Result<JsonObject, ProviderError>,
+        read: impl FnOnce(&JsonObject, bool, bool, bool, bool, bool, usize, u64, usize) -> Result<JsonObject, ProviderError>,
     ) -> JsonObject {
         let mut evidence = JsonObject::new();
         mark_target_read_not_attempted(&mut evidence);
@@ -731,12 +731,12 @@ impl Runtime {
         let include_scroll = args["includeScroll"].as_bool().unwrap_or(false);
         let dom = target.get("kind").and_then(Value::as_str) == Some("dom");
         if dom {
-            for (field, requested) in [("textScope", selection), ("includeRangeValue", include_range_value), ("includeScroll", include_scroll)] {
+            for (field, requested) in [("textScope", selection), ("includeRangeValue", include_range_value), ("includeScroll", include_scroll), ("textOffset", args.get("textOffset").is_some())] {
                 if requested {
                     evidence.insert("inputPath".into(), json!(format!("$.{field}")));
                     return failure(tool, started_at, "validation_failed",
                         "DOM target.read supports form state and optional value or document text only.",
-                        "Use textScope=document and omit includeRangeValue/includeScroll or set them to false.", evidence, false);
+                        "Omit textOffset; use textScope=document and omit includeRangeValue/includeScroll or set them to false.", evidence, false);
                 }
             }
         } else if target.get("kind").and_then(Value::as_str) != Some("uia")
@@ -749,7 +749,8 @@ impl Runtime {
         let max_chars = args["maxChars"].as_f64().unwrap_or(4096.0) as usize;
         let timeout = args["timeoutMs"].as_f64().unwrap_or(1000.0) as u64;
         evidence.insert("liveReadAttempted".into(), json!(true));
-        let mut data = match read(&target, include_value, include_text, selection, include_range_value, include_scroll, max_chars, timeout) {
+        let text_offset = args["textOffset"].as_f64().unwrap_or(0.0) as usize;
+        let mut data = match read(&target, include_value, include_text, selection, include_range_value, include_scroll, max_chars, timeout, text_offset) {
             Ok(data) => data,
             Err(mut err) => {
                 evidence.extend(err.payload);
@@ -767,7 +768,8 @@ impl Runtime {
         data.insert("maxChars".into(), json!(max_chars));
         // Object arrays keep sampled content out of recursive summaries and workflow receipts.
         for (key, value) in &data {
-            if !matches!(key.as_str(), "values" | "texts" | "rangeValues" | "scrollValues") { evidence.insert(key.clone(), value.clone()); }
+            // Continuation cursors are direct-read data, never workflow/replay receipts.
+            if !matches!(key.as_str(), "values" | "texts" | "rangeValues" | "scrollValues" | "textNextOffset") { evidence.insert(key.clone(), value.clone()); }
         }
         evidence.insert("observationCompleted".into(), json!(true));
         success(tool, started_at, data, evidence)
@@ -6118,7 +6120,7 @@ mod tests {
             json!({"targetId":"id","includeScroll":null}),
             json!({"targetId":"id","maxChars":0}), json!({"targetId":"id","maxChars":16385}),
             json!({"targetId":"id","timeoutMs":49}), json!({"targetId":"id","unknown":true})] {
-            let result = runtime.target_read(&tool, 0, &args, |_,_,_,_,_,_,_,_| panic!("invalid read called provider"));
+            let result = runtime.target_read(&tool, 0, &args, |_,_,_,_,_,_,_,_,_| panic!("invalid read called provider"));
             assert_eq!(result["error"]["code"], "validation_failed", "{args}");
             assert_eq!(result["evidence"]["liveReadAttempted"], false);
             assert_eq!(result["evidence"]["valueReadAttempted"], false);
@@ -6126,12 +6128,12 @@ mod tests {
             assert_eq!(result["evidence"]["rangeValueReadAttempted"], false);
             assert_eq!(result["evidence"]["scrollReadAttempted"], false);
         }
-        let missing = runtime.target_read(&tool, 0, &json!({"targetId":"id"}), |_,_,_,_,_,_,_,_| panic!("missing target"));
+        let missing = runtime.target_read(&tool, 0, &json!({"targetId":"id"}), |_,_,_,_,_,_,_,_,_| panic!("missing target"));
         assert_eq!(missing["error"]["code"], "target_not_found");
         for target in [json!({"kind":"point"}), json!({"kind":"uia","runtimeIdHash":"rid"}),
             json!({"kind":"uia","windowHandleHash":"window"})] {
             runtime.set_target("id", target.as_object().unwrap().clone());
-            let result = runtime.target_read(&tool, 0, &json!({"targetId":"id"}), |_,_,_,_,_,_,_,_| panic!("unsupported scope"));
+            let result = runtime.target_read(&tool, 0, &json!({"targetId":"id"}), |_,_,_,_,_,_,_,_,_| panic!("unsupported scope"));
             assert_eq!(result["error"]["code"], "validation_failed");
             assert_eq!(result["evidence"]["liveReadAttempted"], false);
         }
@@ -6147,15 +6149,15 @@ mod tests {
         let stored_at = runtime.cached_target("dom").unwrap().stored_at;
         for field in ["includeRangeValue", "includeScroll"] {
             let result = runtime.target_read(&tool, 0, &json!({"targetId":"dom",(field):true}),
-                |_,_,_,_,_,_,_,_| panic!("unsupported DOM content reached provider"));
+                |_,_,_,_,_,_,_,_,_| panic!("unsupported DOM content reached provider"));
             assert_eq!(result["error"]["code"], "validation_failed");
             assert_eq!(result["evidence"]["inputPath"], format!("$.{field}"));
             assert_eq!(result["evidence"]["liveReadAttempted"], false);
         }
         let result = runtime.target_read(&tool, 0, &json!({"targetId":"dom","includeValue":true,
             "includeText":true,"includeRangeValue":false,"maxChars":3,"timeoutMs":100}),
-            |actual, value, text, selection, range, scroll, limit, timeout| {
-                assert_eq!(actual, target.as_object().unwrap());
+            |actual, value, text, selection, range, scroll, limit, timeout, offset| {
+                assert_eq!(actual, target.as_object().unwrap()); assert_eq!(offset, 0);
                 assert_eq!((value,text,selection,range,scroll,limit,timeout), (true,true,false,false,false,3,100));
                 Ok(json!({"provider":"dom","identitySemantics":"locator_requery",
                     "isEnabled":true,"valueObservation":"observed","values":[{"text":"私密🪟"}],
@@ -6187,8 +6189,8 @@ mod tests {
         for flags in 0..16 {
             let (include, include_text, include_range, include_scroll) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, flags & 8 != 0);
             let result = runtime.target_read(&tool, 0, &json!({"targetId":" id ","includeValue":include,"includeText":include_text,"includeRangeValue":include_range,"includeScroll":include_scroll,"maxChars":4.0,"timeoutMs":50.0}),
-                |actual, requested, requested_text, selection, requested_range, scroll, limit, timeout| {
-                    assert_eq!(actual, target.as_object().unwrap());
+                |actual, requested, requested_text, selection, requested_range, scroll, limit, timeout, offset| {
+                    assert_eq!(actual, target.as_object().unwrap()); assert_eq!(offset, 0);
                     assert_eq!((requested,limit,timeout), (include,4,50));
                     assert_eq!(requested_text, include_text);
                     assert!(!selection);
@@ -6230,11 +6232,41 @@ mod tests {
         }
         assert_eq!(runtime.cached_target("id").unwrap().stored_at, stored_at);
         assert_eq!(runtime.get_target("id").unwrap(), target.as_object().unwrap().clone());
-        let failed = runtime.target_read(&tool, 0, &json!({"targetId":"id"}), |_,_,_,_,_,_,_,_|
+        let failed = runtime.target_read(&tool, 0, &json!({"targetId":"id"}), |_,_,_,_,_,_,_,_,_|
             Err(ProviderError::new("stale_target","Synthetic identity mismatch",JsonObject::new())));
         assert_eq!(failed["error"]["code"], "stale_target");
         assert_eq!(failed["evidence"]["liveReadAttempted"], true);
         assert_eq!(failed["evidence"]["dispatched"], false);
+    }
+
+    #[test]
+    fn target_read_pagination_routes_offsets_and_keeps_cursor_in_direct_data() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("target.read").unwrap();
+        runtime.set_target("id", json!({"kind":"uia","windowHandleHash":"window","runtimeIdHash":"rid"}).as_object().unwrap().clone());
+        for offset in [0, 1, 65536] {
+            let result = runtime.target_read(&tool, 0, &json!({"targetId":"id","includeText":true,"textOffset":offset}),
+                |_,_,text,selection,_,_,limit,timeout,actual_offset| {
+                    assert!(text && !selection);
+                    assert_eq!((actual_offset,limit,timeout), (offset,4096,1000));
+                    Ok(json!({"texts":[{"text":"synthetic-page"}],"textOffset":offset,"textNextOffset":offset+1,
+                        "textConsistency":"live_sequential_not_snapshot"}).as_object().unwrap().clone())
+                });
+            assert_eq!(result["ok"], true);
+            assert_eq!(result["data"]["textNextOffset"], offset+1);
+            assert!(result["evidence"].get("textNextOffset").is_none());
+            let summary = crate::result::apply_evidence_level(result, None, None);
+            assert!(!serde_json::to_string(&summary).unwrap().contains("textNextOffset"));
+            assert!(!serde_json::to_string(&summary).unwrap().contains("synthetic-page"));
+        }
+        runtime.set_target("dom", json!({"kind":"dom"}).as_object().unwrap().clone());
+        for offset in [0,1,65536] {
+            let rejected = runtime.target_read(&tool, 0, &json!({"targetId":"dom","includeText":true,"textOffset":offset}),
+                |_,_,_,_,_,_,_,_,_| panic!("DOM offset reached provider"));
+            assert_eq!(rejected["error"]["code"], "validation_failed");
+            assert_eq!(rejected["evidence"]["inputPath"], "$.textOffset");
+            assert_eq!(rejected["evidence"]["liveReadAttempted"], false);
+        }
     }
 
     #[test]
@@ -6246,15 +6278,15 @@ mod tests {
             json!({"targetId":"id","textScope":"selection","includeText":false}),
             json!({"targetId":"id","textScope":"invalid","includeText":true}),
         ] {
-            let result = runtime.target_read(&tool, 0, &args, |_,_,_,_,_,_,_,_| panic!("invalid scope reached provider"));
+            let result = runtime.target_read(&tool, 0, &args, |_,_,_,_,_,_,_,_,_| panic!("invalid scope reached provider"));
             assert_eq!(result["error"]["code"], "validation_failed");
             assert_eq!(result["evidence"]["liveReadAttempted"], false);
         }
         runtime.set_target("id", json!({"kind":"uia","windowHandleHash":"window","runtimeIdHash":"rid"}).as_object().unwrap().clone());
         let result = runtime.target_read(&tool, 0, &json!({
             "targetId":"id","textScope":"selection","includeText":true,"maxChars":4
-        }), |_, value, text, selection, range, scroll, limit, timeout| {
-            assert_eq!((value,text,selection,range,scroll,limit,timeout), (false,true,true,false,false,4,1000));
+        }), |_, value, text, selection, range, scroll, limit, timeout, offset| {
+            assert_eq!((value,text,selection,range,scroll,limit,timeout), (false,true,true,false,false,4,1000)); assert_eq!(offset, 0);
             Ok(json!({"textObservation":"observed","textReturnedChars":4,"textTruncated":false,
                 "selectionRangeCount":2,"selectionRangesInspected":2,"selectionCollapsedRanges":0,
                 "texts":[{"rangeIndex":0,"text":"甲😀"},{"rangeIndex":1,"text":"乙丙"}]}).as_object().unwrap().clone())
@@ -6271,7 +6303,7 @@ mod tests {
         runtime.set_target("id", json!({"kind":"dom"}).as_object().unwrap().clone());
         let rejected = runtime.target_read(&tool, 0, &json!({
             "targetId":"id","textScope":"selection","includeText":true
-        }), |_,_,_,_,_,_,_,_| panic!("DOM selection reached provider"));
+        }), |_,_,_,_,_,_,_,_,_| panic!("DOM selection reached provider"));
         assert_eq!(rejected["error"]["code"], "validation_failed");
         assert_eq!(rejected["evidence"]["liveReadAttempted"], false);
     }
