@@ -62,10 +62,18 @@ fn fixture(mode: &str) {
     let mut input = stdin.lock();
     let stdout = io::stdout();
     let mut output = stdout.lock();
+    if mode == "stderr-startup" || mode == "stderr-success" {
+        let mut stderr = io::stderr().lock();
+        stderr.write_all(&vec![b'x'; 64 * 1024]).unwrap();
+        stderr.write_all(b"startup diagnostic marker \xff\n").unwrap();
+        stderr.flush().unwrap();
+        if mode == "stderr-startup" { std::process::exit(7); }
+    }
     if mode.starts_with("handshake-") {
+        writeln!(io::stderr(), "handshake diagnostic marker").unwrap();
         assert_eq!(env::var("WINDOWS_CONTROL_MCP_PROFILE").unwrap(), "manual");
         assert_eq!(env::var("WINDOWS_CONTROL_MCP_ENABLE_AUDIT").unwrap(), "0");
-        for (method, result) in [
+        for (method, mut result) in [
             ("initialize", json!({"protocolVersion":"2025-03-26", "capabilities":{},
                 "serverInfo":{"name":"windows-control-mcp-native-rust", "version":"fixture-version"}})),
             ("notifications/initialized", Value::Null),
@@ -77,13 +85,16 @@ fn fixture(mode: &str) {
                 assert!(request.get("id").is_none());
                 continue;
             }
+            if mode == "handshake-invalid" && method == "tools/list" {
+                result = json!({"tools":[]});
+            }
             writeln!(output, "{}", json!({"jsonrpc":"2.0", "id":request["id"], "result":result})).unwrap();
             output.flush().unwrap();
         }
         let mut trailing = String::new();
         assert_eq!(input.read_line(&mut trailing).unwrap(), 0, "handshake must close stdin without tools/call");
         match mode {
-            "handshake-success" => {},
+            "handshake-success" | "handshake-invalid" => {},
             "handshake-nonzero" => std::process::exit(7),
             "handshake-lingering" => thread::sleep(FIXTURE_LIFETIME),
             _ => panic!("unknown handshake fixture: {mode}"),
@@ -119,13 +130,18 @@ fn fixture(mode: &str) {
     let first = read_ping(&mut input, 1);
 
     match mode {
-        "success" => {
+        "success" | "stderr-success" => {
             output.write_all(b" \t").expect("write valid JSON padding");
             write_response(&mut output, first["id"].clone());
             let second = read_ping(&mut input, 2);
             write_response(&mut output, second["id"].clone());
+            if mode == "stderr-success" { return; }
         }
         "silent" => {}
+        "stderr-flood" => {
+            let mut stderr = io::stderr().lock();
+            loop { stderr.write_all(&[b'x'; 4096]).unwrap(); }
+        }
         "partial-json" => {
             output
                 .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":")
@@ -205,8 +221,8 @@ fn cleanup_from_timeout(error: &str) -> Value {
         .expect("timeout cleanup JSON must be valid")
 }
 
-fn successful_case() {
-    let mut client = spawn_fixture("success");
+fn successful_case(mode: &str) {
+    let mut client = spawn_fixture(mode);
     let start = Instant::now();
     let first = client.ping();
     let second = client.ping();
@@ -217,6 +233,13 @@ fn successful_case() {
     // Reclaim the child before asserting response details, including on failure.
     let cleanup = cleanup.expect("finish successful fixture");
     assert_cleanup(&cleanup);
+    if mode == "stderr-success" {
+        assert_eq!(cleanup["serverExitCode"], 0);
+        assert_eq!(cleanup["serverTerminationAttempted"], false);
+        assert!(cleanup.get("serverStderr").is_none(), "normal success must not expose logs: {cleanup}");
+    } else {
+        assert_eq!(cleanup["serverTerminationAttempted"], true);
+    }
     assert_elapsed("success", elapsed, 2);
     for (id, response) in [(1_u64, first), (2_u64, second)] {
         let response = response.expect("successful fixture must reply to each ping");
@@ -229,6 +252,31 @@ fn successful_case() {
         );
     }
     assert_not_queued(stopped);
+}
+
+fn stderr_failure_case(mode: &str) {
+    let mut client = spawn_fixture(mode);
+    let start = Instant::now();
+    let error = client.ping().unwrap_err();
+    let cleanup = client.finish().unwrap();
+    assert_elapsed(mode, start.elapsed(), 1);
+    assert_cleanup(&cleanup);
+    assert_eq!(cleanup_from_timeout(&error), cleanup);
+    let stderr = &cleanup["serverStderr"];
+    assert_eq!(stderr["maxBytes"], 8192);
+    assert_eq!(stderr["bytesRetained"], 8192);
+    assert_eq!(stderr["truncated"], true);
+    assert_eq!(stderr["readComplete"], true);
+    assert_eq!(stderr["readError"], Value::Null);
+    assert!(stderr["bytesObserved"].as_u64().unwrap() > 8192);
+    if mode == "stderr-startup" {
+        assert_eq!(cleanup["serverExitCode"], 7);
+        assert!(stderr["tail"].as_str().unwrap().contains("startup diagnostic marker \u{fffd}"));
+    } else {
+        assert!(error.contains("timed out waiting"), "{error}");
+        assert!(start.elapsed() >= RESPONSE_TIMEOUT);
+    }
+    assert_not_queued(client.ping());
 }
 
 fn initialize_case(mode: &str) {
@@ -353,13 +401,24 @@ fn handshake_case(mode: &str) {
         assert_cleanup(cleanup);
         assert_eq!(cleanup["serverExitCode"], 0);
         assert_eq!(cleanup["serverTerminationAttempted"], false);
+        assert!(cleanup.get("serverStderr").is_none());
     } else {
         assert_eq!(output.status.code(), Some(1));
         let error = String::from_utf8_lossy(&output.stderr);
-        assert!(error.contains("did not exit normally"), "{error}");
+        let expected = if mode == "handshake-invalid" {
+            "tools/list did not return a nonempty tools array"
+        } else {
+            "did not exit normally"
+        };
+        assert!(error.contains(expected), "{error}");
         let cleanup: Value = serde_json::from_str(error.split("cleanup=").nth(1).unwrap().trim()).unwrap();
         assert_cleanup(&cleanup);
-        if mode == "handshake-nonzero" {
+        assert!(cleanup["serverStderr"]["tail"].as_str().unwrap().contains("handshake diagnostic marker"));
+        if mode == "handshake-invalid" {
+            assert_eq!(cleanup["serverExitCode"], 0);
+            assert_eq!(cleanup["serverTerminationAttempted"], false);
+            assert_eq!(cleanup["serverStderr"]["readComplete"], true);
+        } else if mode == "handshake-nonzero" {
             assert_eq!(cleanup["serverExitCode"], 7);
         } else {
             assert_eq!(cleanup["serverTerminationAttempted"], true);
@@ -368,10 +427,12 @@ fn handshake_case(mode: &str) {
 }
 
 fn acceptance() {
-    for mode in ["handshake-success", "handshake-nonzero", "handshake-lingering"] {
+    for mode in ["handshake-success", "handshake-nonzero", "handshake-lingering", "handshake-invalid"] {
         handshake_case(mode);
     }
-    successful_case();
+    successful_case("success");
+    successful_case("stderr-success");
+    for mode in ["stderr-startup", "stderr-flood"] { stderr_failure_case(mode); }
     let handshakes = [
         "initialize-2025-03-26", "initialize-2025-06-18", "initialize-error", "initialize-unknown",
     ];
@@ -385,6 +446,6 @@ fn acceptance() {
     for mode in failures {
         failed_case(mode);
     }
-    let cases = failures.len() + handshakes.len() + 4;
+    let cases = failures.len() + handshakes.len() + 8;
     eprintln!("MCP stdio lifecycle acceptance passed ({cases} cases).");
 }

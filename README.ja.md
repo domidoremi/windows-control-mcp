@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.65.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.65.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -93,6 +93,8 @@ Cargo 経由で起動する場合、`client-config-check` と `install-client` �
 ハンドシェイクにはビルド済みの `--server-bin` の明示指定が必要です。Cargo ビルドは実行しません。子プロセスを `manual` プロファイル、監査無効で起動し、`initialize`、`notifications/initialized`、`ping`、`tools/list` を確認してから stdin を閉じます。成功にはレポートの四ステップ成功、終了コード 0、強制終了なしが必要です。サーバーバージョン、ネゴシエートしたプロトコル、ツール数、クリーンアップ状態を報告します。各プロトコル要求の期限は五秒で、総実行時間が五秒という意味ではありません。
 
 ツール呼び出し、ウィンドウ検査、観測セッション作成、クライアント設定変更は行いません。外部クライアントからの起動やアプリ操作の成功は検証しません。`windows-control-smoke.exe handshake --server-bin <path-to-exe>` でも直接実行できます。
+
+stdio 要求の失敗や異常終了では、smoke 診断の serverStderr に今回の子プロセスの stderr の末尾 8 KiB、総受信・保持バイト数、切り詰めと読み取り完了状態を含めます。非 UTF-8 バイトは置換文字で表示します。専用スレッドで stderr を継続的に読み取り、stdout に混在させず、要求・終了処理の期限も延長しません。正常成功時はログを出力しません。core モードの Cargo フォールバックにも適用します。アプリの出力を含む場合があるため、失敗レポートを共有する前に機密情報を確認して除去してください。
 
 ## 画像取得と観測
 

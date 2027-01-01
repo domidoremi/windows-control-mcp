@@ -27,7 +27,7 @@ pub fn run_handshake_smoke(options: CoreSmokeOptions) -> Result<SmokeReport, Str
     let server = client.server_desc.clone();
     let result = check_handshake(&mut client);
     let cleanup_started = Instant::now();
-    let cleanup = client.finish();
+    let cleanup = client.finish_checked(result.is_err());
     let steps = match (result, cleanup) {
         (Ok(steps), Ok(cleanup)) => {
             validate_clean_shutdown(&cleanup)?;

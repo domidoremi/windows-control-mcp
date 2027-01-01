@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.65.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.65.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -93,6 +93,8 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 握手必须显式指定已构建的 `--server-bin`，不会通过 Cargo 构建。检查以 `manual` 配置及禁用审计启动子进程，依次执行 `initialize`、`notifications/initialized`、`ping`、`tools/list`，然后关闭 stdin。成功要求报告中的四个步骤通过，且服务以退出码 0 正常结束、未被强制终止。报告包含服务版本、协商协议、工具数量及清理状态。每次协议请求期限为五秒，不代表总运行时间限制为五秒。
 
 此检查不调用工具、不检查窗口、不创建观察会话、不修改客户端配置，也不验证第三方客户端能否启动该程序或应用操作是否成功。也可直接运行 `windows-control-smoke.exe handshake --server-bin <path-to-exe>`。
+
+stdio 请求失败或异常关闭时，smoke 诊断中的 serverStderr 保留本次子进程 stderr 最后 8 KiB 原始字节、累计及保留字节数、截断标记和读取完成状态；非 UTF-8 字节用替换字符显示。独立读取线程持续排空 stderr，不混入 stdout，也不延长请求及清理期限。正常成功报告不输出日志。core 模式的 Cargo 回退错误也适用。子进程 stderr 可能包含应用输出，分享失败报告前必须检查并脱敏。
 
 ## 捕获与观察
 
