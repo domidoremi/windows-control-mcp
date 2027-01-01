@@ -956,11 +956,14 @@ mod tests {
         for (name, path) in [
             ("target.resolve", "/then/properties/query"),
             ("automation.step", "/properties/resolve/then/properties/query"),
-            ("observe.waitFor", "/then/then/properties/query"),
-            ("observe.waitFor", "/then/else/properties/query"),
-            ("observe.waitFor", "/else/then/properties/query"),
+            // Value equality wraps the existing range, toggle and other state branches.
+            ("observe.waitFor", "/then/properties/query"),
+            ("observe.waitFor", "/else/then/then/properties/query"),
+            ("observe.waitFor", "/else/then/else/properties/query"),
             ("observe.waitFor", "/else/else/then/properties/query"),
-            ("observe.waitFor", "/else/else/else/else/then/properties/query"),
+            ("observe.waitFor", "/else/else/else/then/properties/query"),
+            ("observe.waitFor", "/else/else/else/else/else/then/properties/query"),
+            ("observe.waitFor", "/else/else/else/else/else/else/then/properties/query"),
         ] {
             let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
             let query = tool["inputSchema"].pointer(path).unwrap();
@@ -3772,6 +3775,112 @@ mod tests {
         let record = &result["data"]["records"][0];
         assert_eq!(record["auditId"], audit_id);
         assert_eq!(record["summary"]["actionDispatched"], false);
+    }
+
+    #[test]
+    fn value_equals_wait_schema_requires_exact_bounded_string_and_scoped_control() {
+        let tool = wcm_core::tool_by_name("observe.waitFor").unwrap();
+        let validate = |args: &Value| schema_validation::validate_mcp_tool_arguments(&tool, args);
+        for expected in [String::new(), " \t\n".into(), "中文🪟".into(), "🪟".repeat(16384)] {
+            for scope in [
+                json!({"windowHandleHash":"w", "query":{"automationId":"Entry"}}),
+                json!({"query":{"windowHandleHash":"w", "nameExact":"Entry"}}),
+                json!({"sessionId":"native-session", "query":{"controlType":"Edit"}}),
+            ] {
+                let mut args = scope;
+                args["condition"] = json!("uia_value_equals");
+                args["expectedValue"] = json!(expected);
+                assert!(validate(&args).is_none());
+            }
+        }
+        let query = json!({"windowHandleHash":"w", "automationId":"Entry"});
+        for (args, path) in [
+            (json!({"condition":"uia_value_equals", "query":query}), "$.expectedValue"),
+            (json!({"condition":"uia_value_equals", "query":query, "expectedValue":null}), "$.expectedValue"),
+            (json!({"condition":"uia_value_equals", "query":query, "expectedValue":1}), "$.expectedValue"),
+            (json!({"condition":"uia_value_equals", "query":query, "expectedValue":"🪟".repeat(16385)}), "$.expectedValue"),
+            (json!({"condition":"uia_value_equals", "expectedValue":"", "query":{"automationId":"Entry"}}), "$.windowHandleHash"),
+            (json!({"condition":"uia_value_equals", "expectedValue":"", "windowHandleHash":"w"}), "$.query"),
+            (json!({"condition":"uia_value_equals", "expectedValue":"", "query":{"windowHandleHash":"w"}}), "$.query"),
+            (json!({"condition":"uia_value_equals", "expectedValue":"", "sessionId":"s", "query":{"index":0}}), "$.query"),
+            (json!({"condition":"uia_value_equals", "query":query, "expectedValue":"", "expectedToggleState":"on"}), "$.expectedToggleState"),
+            (json!({"condition":"uia_value_equals", "query":query, "expectedValue":"", "expectedExpansionState":"expanded"}), "$.expectedExpansionState"),
+            (json!({"condition":"uia_value_equals", "query":query, "expectedValue":"", "minimumRangeValue":0}), "$.minimumRangeValue"),
+            (json!({"condition":"uia_present", "query":query, "expectedValue":""}), "$.expectedValue"),
+            (json!({"condition":"uia_range_value", "query":query, "minimumRangeValue":0, "expectedValue":""}), "$.expectedValue"),
+        ] {
+            assert_eq!(validate(&args).unwrap().path, path);
+        }
+    }
+
+    #[test]
+    fn stdio_value_equals_wait_plans_bind_private_expectation_without_echoing_it() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let marker = "fixture-private-expected-中文🪟";
+        let expected = json!({"condition":"uia_value_equals", "expectedValue":marker,
+            "query":{"windowHandleHash":"fixture-window", "automationId":"Entry"}});
+        let first = stdio_point_preview(&server, json!({"dryRun":true, "evidenceLevel":"standard",
+            "verify":{"expected":expected}}));
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(first["data"]["plannedTools"], json!(["target.resolve", "target.preview", "observe.waitFor"]));
+        assert!(!first.to_string().contains(marker));
+        let mut changed = expected.clone();
+        changed["expectedValue"] = json!("fixture-other-private-expected");
+        let mismatch = stdio_point_preview(&server, json!({"dryRun":true, "evidenceLevel":"standard",
+            "expectedPlanId":first["data"]["planId"], "verify":{"expected":changed}}));
+        assert_eq!(mismatch["error"]["code"], "validation_failed");
+        assert_eq!(mismatch["evidence"]["planDiff"]["changed"], true);
+        assert!(!mismatch.to_string().contains(marker));
+        assert!(!mismatch.to_string().contains("fixture-other-private-expected"));
+        let replay_missing = stdio_point_preview(&server, json!({"replayOnly":true,
+            "idempotencyKey":"value-wait-not-cached", "evidenceLevel":"standard",
+            "verify":{"expected":expected}}));
+        assert_eq!(replay_missing["error"]["code"], "observation_cancelled");
+        assert_eq!(replay_missing["evidence"]["degradedReason"], "idempotency_receipt_unavailable");
+        assert_eq!(replay_missing["evidence"]["stepsRun"], 0);
+        assert_eq!(replay_missing["evidence"]["dispatched"], false);
+        assert!(!replay_missing.to_string().contains(marker));
+        for invalid in [Value::Null, json!(false), json!("🪟".repeat(16385))] {
+            let mut invalid_expected = expected.clone();
+            invalid_expected["expectedValue"] = invalid;
+            let rejected = stdio_point_preview(&server, json!({
+                "verify":{"expected":invalid_expected}, "evidenceLevel":"standard"
+            }));
+            assert_eq!(rejected["error"]["code"], "validation_failed");
+            assert_eq!(rejected["evidence"]["inputPath"], "$.verify.expected.expectedValue");
+            assert_eq!(rejected["evidence"]["stepsRun"], 0);
+        }
+        let workflow = json!({"dryRun":true, "evidenceLevel":"standard", "steps":[
+            {"tool":"observe.start", "arguments":{"includeUiaEvents":true, "windowHandleHash":"fixture-window"}},
+            {"tool":"observe.waitFor", "sessionFromStep":0, "arguments":expected},
+            {"tool":"observe.stop", "sessionFromStep":0}
+        ]});
+        let call = |args: &Value| {
+            let mut reply = server.handle(json!(1), "tools/call", &json!({"name":"workflow.run", "arguments":args}));
+            let result = reply["result"]["structuredContent"].take();
+            assert_eq!(result["evidence"]["stepsRun"], 0);
+            assert_eq!(result["evidence"]["dispatched"], false);
+            assert!(!result.to_string().contains(marker));
+            result
+        };
+        let plan = call(&workflow);
+        assert_eq!(plan["ok"], true, "{plan}");
+        assert_eq!(plan["data"]["sessionBindings"], json!({"1":0, "2":0}));
+        for (patch, field) in [
+            (json!({"expectedValue":null}), "expectedValue"),
+            (json!({"expectedValue":"🪟".repeat(16385)}), "expectedValue"),
+            (json!({"query":{"windowHandleHash":"fixture-window"}}), "query"),
+            (json!({"condition":"uia_present"}), "expectedValue"),
+        ] {
+            let mut patched = workflow.clone();
+            patched["recoveryPatches"] = json!([{"stepIndex":1, "arguments":patch}]);
+            let result = call(&patched);
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["evidence"]["inputPath"], format!("$.steps[1].arguments.{field}"));
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
     }
 
     #[test]

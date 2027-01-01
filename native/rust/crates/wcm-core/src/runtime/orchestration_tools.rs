@@ -1185,6 +1185,10 @@ impl Runtime {
                     _ => false,
                 };
                 let validation = if step.tool == "observe.waitFor"
+                    && let Err(error) = crate::plan::validate_value_wait(&step.arguments)
+                {
+                    Err((error.input_path.trim_start_matches("$.").into(), error.message))
+                } else if step.tool == "observe.waitFor"
                     && let Err(error) = crate::plan::validate_range_wait(&step.arguments)
                 {
                     Err((error.input_path.trim_start_matches("$.").into(), error.message))
@@ -1693,7 +1697,7 @@ fn check_bound_observation(
         return Ok(());
     }
     if !native_wait_condition(args["condition"].as_str().unwrap_or_default()) {
-        return invalid("condition", "A bound wait requires uia_present, uia_absent, uia_toggle_state, uia_expansion_state, uia_range_value, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected or uia_unselected.");
+        return invalid("condition", "A bound wait requires uia_present, uia_absent, uia_toggle_state, uia_expansion_state, uia_range_value, uia_value_equals, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected or uia_unselected.");
     }
     if !scoped || start.get("includeUiaEvents") != Some(&Value::Bool(true)) {
         return invalid("sessionFromStep", "Reference an observe.start with includeUiaEvents=true and a target window.");
@@ -2486,6 +2490,7 @@ mod tests {
             json!({"condition":"uia_toggle_state", "expectedToggleState":"off", "query":{"automationId":"box"}}),
             json!({"condition":"uia_expansion_state", "expectedExpansionState":"expanded", "query":{"automationId":"tree"}}),
             json!({"condition":"uia_range_value", "minimumRangeValue":80, "maximumRangeValue":100, "query":{"automationId":"progress"}}),
+            json!({"condition":"uia_value_equals", "expectedValue":"", "query":{"automationId":"entry"}}),
             json!({"condition":"uia_enabled", "query":{"automationId":"save"}}),
             json!({"condition":"uia_disabled", "query":{"nameExact":"Save"}}),
             json!({"condition":"uia_onscreen", "query":{"nameExact":"Save"}}),
@@ -2506,6 +2511,9 @@ mod tests {
             (1, json!({"condition":"uia_expansion_state","query":{"automationId":"tree"}}), "arguments.expectedExpansionState"),
             (1, json!({"condition":"uia_expansion_state","expectedExpansionState":"expanded","query":{"index":0}}), "arguments.query"),
             (1, json!({"condition":"uia_range_value","minimumRangeValue":80,"maximumRangeValue":79,"query":{"automationId":"progress"}}), "arguments.maximumRangeValue"),
+            (1, json!({"condition":"uia_value_equals","query":{"automationId":"entry"}}), "arguments.expectedValue"),
+            (1, json!({"condition":"uia_value_equals","expectedValue":42,"query":{"automationId":"entry"}}), "arguments.expectedValue"),
+            (1, json!({"condition":"uia_present","expectedValue":""}), "arguments.expectedValue"),
             (1, json!({"condition":"uia_enabled", "query":{"index":1}}), "arguments.query"),
             (1, json!({"condition":"uia_disabled", "query":{"nameExact":"Save", "windowHandleHash":"other"}}), "arguments.query.windowHandleHash"),
             (1, json!({"windowHandleHash":" "}), "arguments.windowHandleHash"),

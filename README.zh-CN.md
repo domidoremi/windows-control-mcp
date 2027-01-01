@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.66.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.67.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -255,6 +255,20 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 结果返回 `rangeValue` 和 `rangeValueObservation`。匹配仅设置 `conditionVerified=true`，不派发输入、不唤醒、不截图，也不验证动作或因果关系。支持原生会话等待和工作流窗口／会话绑定，也可用于 `automation.step.verify.expected`（须提供 `query.windowHandleHash`）；重放返回历史观察结果。
 
+### 等待控件值精确匹配
+
+表单异步更新后，用 `observe.waitFor` 等待控件的 ValuePattern 文本，无需截图或 OCR：
+
+```json
+{"condition":"uia_value_equals","expectedValue":"Ready","windowHandleHash":"<windowHandleHash>","query":{"automationId":"StatusEntry"},"timeoutMs":3000,"evidenceLevel":"standard"}
+```
+
+仅此条件接受且要求 `expectedValue`，最多 16384 个 Unicode 标量值，允许空串和纯空白。精确比较保留大小写、空白和 Unicode，不做归一化。每次读取要求确认 `IsPassword=false`、ValuePattern，以及 `GetCurrentPropertyValueEx(Value.Value, true)` 返回严格的 `VT_BSTR`；读取失败或不支持不是空串，必须停止等待。完整搜索未找到控件或读取到不同值时继续等待；窗口身份丢失时丢弃结果，超时后返回的匹配不能成功。
+
+客户端只校验从 UIA 收到的 VARIANT：`VT_EMPTY`、`VT_NULL`、null BSTR 指针、非字符串类型及读取失败均不当作正常文本。UIA 可能把 provider 的 null BSTR 规范化为已分配的空 BSTR；客户端无法将该结果与空串区分，因此可以匹配 `expectedValue=""`。条件只确认客户端收到的值，不确认 provider 的原始表示。
+
+结果仅返回 `valueMatches`（`true`、`false` 或 `null`）和 `valueObservation` 诊断，`rawState=null`；响应、回执和审计元数据均不含实际或预期文本，但 `expectedValue` 仍绑定 plan ID。匹配设置 `conditionVerified=true`，保持 `verified=false`、`dispatched=false`，不证明前序动作导致该状态。不派发输入、不设焦点、不截图、不回退。原生会话把值变化信号用作唤醒提示，并周期独立重读。支持工作流窗口／会话绑定和 `automation.step.verify.expected`（须提供 `query.windowHandleHash`，不接受会话）；重放返回历史观察结果，不重新读取。
+
 ### 在同一工作流中定位、操作并读取
 
 启用 `workflow.run` 后，用 `targetFromStep` 将前序 `target.resolve` 生成的 ID 传给 `target.read`、`target.preview`、`screenshot.capture` 或 `action.interact`，无需拆成两次调用。下例先预览，确认后将 `dryRun` 设为 `false` 执行。用真实窗口哈希和控件 AutomationId 替换占位符。
@@ -401,7 +415,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 }
 ```
 
-仅 `uia_present`、`uia_absent`、`uia_toggle_state`、`uia_expansion_state`、`uia_range_value`、`uia_enabled`、`uia_disabled`、`uia_onscreen`、`uia_offscreen`、`uia_selected` 和 `uia_unselected` 支持这种绑定。等待步骤可省略窗口哈希；如果指定，须与启动步骤一致。`eventFallbackMs` 不能小于 `intervalMs`。等待失败时，`alwaysRun: true` 仍会尝试停止会话。可在 `evidence.observationStops` 中查看结果。
+仅 `uia_present`、`uia_absent`、`uia_toggle_state`、`uia_expansion_state`、`uia_range_value`、`uia_value_equals`、`uia_enabled`、`uia_disabled`、`uia_onscreen`、`uia_offscreen`、`uia_selected` 和 `uia_unselected` 支持这种绑定。等待步骤可省略窗口哈希；如果指定，须与启动步骤一致。`eventFallbackMs` 不能小于 `intervalMs`。等待失败时，`alwaysRun: true` 仍会尝试停止会话。可在 `evidence.observationStops` 中查看结果。
 
 如果“保存”按钮已经出现但暂时不能点击，将示例中等待步骤的 `condition` 改为 `uia_enabled`。等待按钮被禁用时用 `uia_disabled`。这两个条件都需要指定窗口或原生会话，并提供 `automationId`、`nameExact` 等控件选择器。不使用会话时，`observe.waitFor` 轮询指定窗口。暂未找到控件会继续等待，属性读不到会返回错误。可在 `evidence.isEnabled` 和 `evidence.enabledObservation` 中查看读数。匹配只确认采样时的状态，不代表执行过点击或保存成功。
 
@@ -452,7 +466,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 使用 `uia_present` 等待匹配的控件出现，或用 `uia_absent` 等待完整搜索确认无匹配项。例如，可用进度条的 `automationId` 配合 `uia_absent` 等待进度条消失。窗口丢失或控件树读取失败不能证明控件已消失。
 
-要等待控件禁用，使用 `uia_disabled`；要等待开关状态，使用 `uia_toggle_state`，并指定 `expectedToggleState` 为 `on`、`off` 或 `indeterminate`。也支持 `uia_onscreen`、`uia_offscreen`、`uia_selected`、`uia_unselected` 和 `uia_expansion_state`；展开状态须指定 `expectedExpansionState`。`uia_range_value` 接受上述数值边界。`verify.expected` 中所有 UIA 条件都要求 `query.windowHandleHash` 和控件选择器。检查只做轮询，不使用会话、不派发输入、不截图、不唤醒窗口。找不到控件不算禁用。
+要等待控件禁用，使用 `uia_disabled`；要等待开关状态，使用 `uia_toggle_state`，并指定 `expectedToggleState` 为 `on`、`off` 或 `indeterminate`。也支持 `uia_onscreen`、`uia_offscreen`、`uia_selected`、`uia_unselected` 和 `uia_expansion_state`；展开状态须指定 `expectedExpansionState`。`uia_range_value` 接受上述数值边界；`uia_value_equals` 要求上述 `expectedValue`。`verify.expected` 中所有 UIA 条件都要求 `query.windowHandleHash` 和控件选择器。检查只做轮询，不使用会话、不派发输入、不截图、不唤醒窗口。找不到控件不算禁用。
 
 等待占用四步预算中的一步，在动作和可选预览之后、可选截图之前执行。超时会跳过截图。分别检查 `evidence.conditionResult` 和 `actionResult`。`conditionVerified: true` 只确认观察时的状态，不能证明该状态由本次动作引起。重放返回历史结果。如果动作可能已派发，仅使用相同的条件参数重试 `observe.waitFor`。
 

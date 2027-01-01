@@ -93,7 +93,7 @@ mod imp {
         UIA_ScrollPatternId, UIA_ScrollItemPatternId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
         UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
         UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
-        UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_RangeValuePatternId, UIA_RangeValueValuePropertyId,
+        UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_ValueValuePropertyId, UIA_RangeValuePatternId, UIA_RangeValueValuePropertyId,
         UIA_RangeValueMinimumPropertyId, UIA_RangeValueMaximumPropertyId,
         UIA_RangeValueSmallChangePropertyId, UIA_RangeValueLargeChangePropertyId,
         UIA_RangeValueIsReadOnlyPropertyId, UIA_WindowControlTypeId,
@@ -317,6 +317,20 @@ mod imp {
     fn range_number(el: &IUIAutomationElement, property: UIA_PROPERTY_ID) -> Option<f64> {
         // Typed RangeValue getters can substitute UIA defaults when the provider fails.
         unsafe { el.GetCurrentPropertyValueEx(property, true) }.ok().as_ref().and_then(strict_range_number)
+    }
+
+    fn strict_value_matches(value: &VARIANT, expected: &str) -> Option<bool> {
+        if value.vt() != windows::Win32::System::Variant::VT_BSTR {
+            return None;
+        }
+        // VT_BSTR identifies the active field. Borrow the original allocation: cloning
+        // BSTR would collapse an allocated empty string into a missing null pointer.
+        let text = unsafe { &*value.Anonymous.Anonymous.Anonymous.bstrVal };
+        // into_raw suppresses destruction of this temporary bitwise copy. The VARIANT
+        // remains the sole owner; neither the borrowed pointer nor the text escapes.
+        let raw = unsafe { std::ptr::read(text) }.into_raw();
+        if raw.is_null() { return None }
+        Some(expected.encode_utf16().eq(text.iter().copied()))
     }
 
     fn element_to_target(
@@ -1556,7 +1570,7 @@ mod imp {
                 Self::Enabled => Some((UIA_IsEnabledPropertyId, "IsEnabled")),
                 Self::Offscreen => Some((UIA_IsOffscreenPropertyId, "IsOffscreen")),
                 Self::Selected => Some((UIA_SelectionItemIsSelectedPropertyId, "SelectionItem.IsSelected")),
-                Self::Toggle | Self::Expansion | Self::RangeValue => None,
+                Self::Toggle | Self::Expansion | Self::RangeValue | Self::ValueEquals => None,
             }
         }
     }
@@ -1569,6 +1583,7 @@ mod imp {
         raw_state: Option<i32>,
         flag: Option<bool>,
         range_value: Option<f64>,
+        value_matches: Option<bool>,
         hresult: Option<i32>,
         error: Option<String>,
     }
@@ -1576,7 +1591,12 @@ mod imp {
     impl StateObservation {
         fn failed(&mut self, operation: &str, error: windows::core::Error) -> ProviderError {
             self.hresult = Some(error.code().0);
-            let message = format!("{operation} failed: {error}");
+            // Value providers may include control text in COM error descriptions.
+            let message = if matches!(self.property, StateProperty::ValueEquals) {
+                format!("{operation} failed (HRESULT 0x{:08X}).", error.code().0 as u32)
+            } else {
+                format!("{operation} failed: {error}")
+            };
             self.error = Some(message.clone());
             uia_error("provider_unavailable", message, self.property.action())
         }
@@ -1653,6 +1673,23 @@ mod imp {
             self.read_completed = true;
             Ok(())
         }
+
+        fn complete_value_equals(
+            &mut self, result: windows::core::Result<VARIANT>, expected: &str,
+        ) -> Result<(), ProviderError> {
+            self.read_attempted = true;
+            let value = result.map_err(|error| self.failed(
+                "GetCurrentPropertyValueEx(Value.Value, true)", error,
+            ))?;
+            self.value_matches = strict_value_matches(&value, expected);
+            if self.value_matches.is_none() {
+                let message = "UIA Value.Value is unsupported or did not return an allocated VT_BSTR.";
+                self.error = Some(message.into());
+                return Err(uia_error("provider_unavailable", message, self.property.action()));
+            }
+            self.read_completed = true;
+            Ok(())
+        }
     }
 
     impl WaitReader {
@@ -1694,7 +1731,7 @@ mod imp {
 
         fn read_sample(
             &mut self, query: &JsonObject, timeout_ms: u64, payload: &mut JsonObject,
-            observation: &mut StateObservation,
+            observation: &mut StateObservation, expected_value: &str,
         ) -> Result<(), ProviderError> {
             let query = UiaQuery::from_object(query)?;
             payload.insert("requestedIndex".into(), json!(query.index));
@@ -1751,6 +1788,23 @@ mod imp {
                         resolved.element.GetCurrentPropertyValueEx(UIA_RangeValueValuePropertyId, true)
                     });
                 }
+                if matches!(observation.property, StateProperty::ValueEquals) {
+                    let protection = unsafe {
+                        resolved.element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true)
+                    }.map_err(|error| observation.failed("GetCurrentPropertyValueEx(IsPassword, true)", error))?;
+                    require_unprotected(Some(protection)).map_err(|reason| {
+                        let message = format!("Value comparison requires a confirmed unprotected UIA control: {reason}.");
+                        observation.error = Some(message.clone());
+                        uia_error(if reason == "protected_control" { "unsupported_target" } else { "provider_unavailable" },
+                            message, observation.property.action())
+                    })?;
+                    let _pattern = unsafe {
+                        resolved.element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    }.map_err(|error| observation.failed("GetCurrentPatternAs(IUIAutomationValuePattern)", error))?;
+                    return observation.complete_value_equals(unsafe {
+                        resolved.element.GetCurrentPropertyValueEx(UIA_ValueValuePropertyId, true)
+                    }, expected_value);
+                }
                 let pattern = unsafe {
                     resolved
                         .element
@@ -1769,6 +1823,18 @@ mod imp {
         pub(crate) fn read(
             &mut self, property: StateProperty, query: &JsonObject, timeout_ms: u64,
         ) -> Result<JsonObject, ProviderError> {
+            self.read_state(property, query, timeout_ms, "")
+        }
+
+        pub(crate) fn value_equals(
+            &mut self, query: &JsonObject, expected: &str, timeout_ms: u64,
+        ) -> Result<JsonObject, ProviderError> {
+            self.read_state(StateProperty::ValueEquals, query, timeout_ms, expected)
+        }
+
+        fn read_state(
+            &mut self, property: StateProperty, query: &JsonObject, timeout_ms: u64, expected_value: &str,
+        ) -> Result<JsonObject, ProviderError> {
             let started = Instant::now();
             let before = crate::providers::window::SessionSnapshot::capture();
             let mut payload = JsonObject::new();
@@ -1780,7 +1846,7 @@ mod imp {
                 payload.insert(key.into(), json!(false));
             }
             let mut observation = StateObservation { property, ..Default::default() };
-            let result = self.read_sample(query, timeout_ms, &mut payload, &mut observation);
+            let result = self.read_sample(query, timeout_ms, &mut payload, &mut observation, expected_value);
             let result = match result {
                 Ok(()) => Ok(payload),
                 Err(mut error) => {
@@ -1836,6 +1902,10 @@ mod imp {
                 // Numeric samples are content: discard even diagnostic readback after identity loss.
                 let value = if identity_failed { Value::Null } else { json!(observation.range_value) };
                 (value.clone(), value)
+            }
+            StateProperty::ValueEquals => {
+                let matched = if identity_failed { Value::Null } else { json!(observation.value_matches) };
+                (matched, Value::Null)
             }
             StateProperty::Enabled | StateProperty::Offscreen | StateProperty::Selected => {
                 // Replace the best-effort target summary with this sample, including null on failure.
@@ -4084,6 +4154,71 @@ mod imp {
         }
 
         #[test]
+        fn value_equals_reader_compares_exact_utf16_without_retaining_text() {
+            for (text, expected, matched) in [
+                ("A😀中", "A😀中", true), ("", "", true), (" ", " ", true),
+                ("Value", "value", false), (" Value ", "Value", false),
+                ("e\u{301}", "é", false), ("A\0B", "A\0B", true),
+            ] {
+                let mut observation = StateObservation { property: StateProperty::ValueEquals, ..Default::default() };
+                observation.complete_value_equals(Ok(VARIANT::from(allocate_set_value_bstr(text).unwrap())), expected).unwrap();
+                let payload = finish_state_read(Ok(state_payload(true)), &observation, 11).unwrap();
+                assert_eq!(payload["valueMatches"], matched);
+                assert_eq!(payload["valueObservation"], json!({
+                    "method":"IUIAutomationElement.GetCurrentPropertyValueEx(Value.Value, true)",
+                    "readAttempted":true, "readCompleted":true, "rawState":null,
+                    "hresult":null, "error":null, "elapsedMs":11,
+                }));
+                assert_state_read_only(&payload);
+                for key in ["expectedValue", "value", "values", "text"] {
+                    assert!(!payload.contains_key(key));
+                }
+                assert!(!serde_json::to_string(&payload).unwrap().contains("A😀中"));
+            }
+            let invalid_utf16 = VARIANT::from(BSTR::from_wide(&[0xd800]));
+            assert_eq!(strict_value_matches(&invalid_utf16, "�"), Some(false));
+        }
+
+        #[test]
+        fn value_equals_reader_rejects_missing_strings_and_default_coercions() {
+            for value in [VARIANT::default(), VARIANT::from(false), VARIANT::from(0_i32),
+                VARIANT::from(0_f64), VARIANT::from(BSTR::new())] {
+                let mut observation = StateObservation { property: StateProperty::ValueEquals, ..Default::default() };
+                let mut error = observation.complete_value_equals(Ok(value), "").unwrap_err();
+                error.payload.extend(state_payload(true));
+                let error = finish_state_read(Err(error), &observation, 11).unwrap_err();
+                assert_eq!(error.code, "provider_unavailable");
+                assert_eq!(error.payload["valueMatches"], Value::Null);
+                assert_eq!(error.payload["valueObservation"]["readAttempted"], true);
+                assert_eq!(error.payload["valueObservation"]["readCompleted"], false);
+                assert_eq!(error.payload["valueObservation"]["rawState"], Value::Null);
+                assert_eq!(error.payload["observationCompleted"], false);
+                assert_state_read_only(&error.payload);
+            }
+        }
+
+        #[test]
+        fn value_equals_reader_preserves_failure_and_revokes_a_stale_match() {
+            let mut observation = StateObservation { property: StateProperty::ValueEquals, ..Default::default() };
+            let hresult = windows::Win32::Foundation::E_FAIL;
+            let mut error = observation.complete_value_equals(Err(windows::core::Error::new(hresult, "private-text")), "private-text").unwrap_err();
+            assert!(!error.message.contains("private-text"));
+            error.payload.extend(state_payload(true));
+            let error = finish_state_read(Err(error), &observation, 11).unwrap_err();
+            assert_eq!(error.payload["valueObservation"]["hresult"], hresult.0);
+            assert_eq!(error.payload["valueMatches"], Value::Null);
+            assert!(!serde_json::to_string(&error.payload).unwrap().contains("private-text"));
+
+            observation.complete_value_equals(Ok(VARIANT::from("private-text")), "private-text").unwrap();
+            let error = finish_state_read(Ok(state_payload(false)), &observation, 11).unwrap_err();
+            assert_eq!(error.code, "stale_target");
+            assert_eq!(error.payload["valueMatches"], Value::Null);
+            assert_eq!(error.payload["valueObservation"]["rawState"], Value::Null);
+            assert!(!serde_json::to_string(&error.payload).unwrap().contains("private-text"));
+            assert_state_read_only(&error.payload);
+        }
+
+        #[test]
         fn range_value_reader_preserves_finite_values_without_input_or_capture() {
             assert_eq!(StateProperty::RangeValue.control_flag(), None);
             for value in [0.0, -25.5, 100.0, f64::MIN, f64::MAX] {
@@ -5717,6 +5852,7 @@ pub(crate) enum StateProperty {
     Toggle,
     Expansion,
     RangeValue,
+    ValueEquals,
     Enabled,
     Offscreen,
     Selected,
@@ -5728,6 +5864,7 @@ impl StateProperty {
             Self::Toggle => "read_toggle_state",
             Self::Expansion => "read_expansion_state",
             Self::RangeValue => "read_range_value",
+            Self::ValueEquals => "compare_value",
             Self::Enabled => "read_enabled",
             Self::Offscreen => "read_offscreen",
             Self::Selected => "read_selected",
@@ -5739,6 +5876,7 @@ impl StateProperty {
             Self::Toggle => "IUIAutomationTogglePattern.CurrentToggleState",
             Self::Expansion => "IUIAutomationElement.GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true)",
             Self::RangeValue => "IUIAutomationElement.GetCurrentPropertyValueEx(RangeValue.Value, true)",
+            Self::ValueEquals => "IUIAutomationElement.GetCurrentPropertyValueEx(Value.Value, true)",
             Self::Enabled => "IUIAutomationElement.GetCurrentPropertyValueEx(IsEnabled, true)",
             Self::Offscreen => "IUIAutomationElement.GetCurrentPropertyValueEx(IsOffscreen, true)",
             Self::Selected => "IUIAutomationElement.GetCurrentPropertyValueEx(SelectionItem.IsSelected, true)",
@@ -5750,6 +5888,7 @@ impl StateProperty {
             Self::Toggle => "toggleState",
             Self::Expansion => "expansionState",
             Self::RangeValue => "rangeValue",
+            Self::ValueEquals => "valueMatches",
             Self::Enabled => "isEnabled",
             Self::Offscreen => "isOffscreen",
             Self::Selected => "isSelected",
@@ -5761,6 +5900,7 @@ impl StateProperty {
             Self::Toggle => "toggleStateObservation",
             Self::Expansion => "expansionStateObservation",
             Self::RangeValue => "rangeValueObservation",
+            Self::ValueEquals => "valueObservation",
             Self::Enabled => "enabledObservation",
             Self::Offscreen => "offscreenObservation",
             Self::Selected => "selectedObservation",
@@ -5787,6 +5927,12 @@ pub(crate) struct WaitReader {}
 
 #[cfg(not(windows))]
 impl WaitReader {
+    pub(crate) fn value_equals(
+        &mut self, query: &crate::types::JsonObject, _expected: &str, timeout_ms: u64,
+    ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+        self.read(StateProperty::ValueEquals, query, timeout_ms)
+    }
+
     pub(crate) fn find(
         &mut self, query: &crate::types::JsonObject, timeout_ms: u64,
     ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
