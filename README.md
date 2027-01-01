@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.64.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.64.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -219,7 +219,7 @@ Setting the same value again can still have side effects. Use workflow.run below
 
 ### Expand or collapse a control
 
-For a resolved window-scoped UIA target exposing ExpandCollapsePattern, call `action.interact` with `{"action":"expand","targetId":"<targetId>","executionMode":"semantic"}` or use `collapse`. Only auto/semantic are supported; there is no click, message or system-input fallback. Existing `click` behavior is unchanged. `target.read` returns `expansionState` as `collapsed`, `expanded`, `partiallyExpanded`, `leafNode`, or null when unavailable.
+For a resolved window-scoped UIA target exposing ExpandCollapsePattern, call `action.interact` with `{"action":"expand","targetId":"<targetId>","executionMode":"semantic"}` or use `collapse`. Only auto/semantic are supported; there is no click, message or system-input fallback. Existing `click` behavior is unchanged. `target.read` returns `expansionState` as `collapsed`, `expanded`, `partiallyExpanded`, `leafNode`, or null when unavailable. `target.read` expansion reads require a strict VT_I4 property with UIA default-value substitution disabled; an unreadable state must not be reported as leafNode.
 
 An already matching state skips mutation and reports `noOp=true`, `expansionAlreadySatisfied=true` and zero dispatch attempts. Otherwise exactly one Expand or Collapse call is attempted. Leaf nodes and unknown/unreadable states stop before dispatch. The before/after samples are not atomic: a no-op records the initial match, not a guarantee that the state cannot subsequently change.
 

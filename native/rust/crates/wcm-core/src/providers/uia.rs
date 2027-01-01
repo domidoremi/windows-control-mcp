@@ -1571,7 +1571,7 @@ mod imp {
         fn complete_expansion(&mut self, result: windows::core::Result<VARIANT>) -> Result<(), ProviderError> {
             self.read_attempted = true;
             let value = result.map_err(|error| self.failed("GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true)", error))?;
-            let state = (value.vt() == VT_I4).then(|| i32::try_from(&value).ok()).flatten();
+            let state = strict_i32(&value);
             let Some(state) = state.map(ExpandCollapseState) else {
                 let message = "UIA ExpandCollapse.ExpandCollapseState is unsupported or did not return a VT_I4.";
                 self.error = Some(message.into());
@@ -1817,6 +1817,10 @@ mod imp {
             s if s == ExpandCollapseState_LeafNode => Some("leafNode"),
             _ => None,
         }
+    }
+
+    fn strict_i32(value: &VARIANT) -> Option<i32> {
+        (value.vt() == VT_I4).then(|| i32::try_from(value).ok()).flatten()
     }
 
     fn invoke_expansion(
@@ -2676,7 +2680,9 @@ mod imp {
             }.ok().and_then(|pattern| unsafe { pattern.CurrentToggleState() }.ok()).and_then(toggle_state_name);
             let expansion = unsafe {
                 el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
-            }.ok().and_then(|pattern| unsafe { pattern.CurrentExpandCollapseState() }.ok()).and_then(expansion_name);
+            }.ok().and_then(|_| unsafe {
+                el.GetCurrentPropertyValueEx(UIA_ExpandCollapseExpandCollapseStatePropertyId, true)
+            }.ok()).as_ref().and_then(strict_i32).map(ExpandCollapseState).and_then(expansion_name);
             let read_only = value_pattern.as_ref()
                 .and_then(|pattern| unsafe { pattern.CurrentIsReadOnly() }.ok()).map(|flag| flag.as_bool());
             let mut out = JsonObject::new();

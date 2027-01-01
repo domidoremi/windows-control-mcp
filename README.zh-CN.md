@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.64.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.64.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -219,7 +219,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 ### 展开或折叠控件
 
-对已解析、窗口限定且提供 ExpandCollapsePattern 的 UIA 目标，调用 `action.interact` 并传入 `{"action":"expand","targetId":"<targetId>","executionMode":"semantic"}`，折叠使用 `collapse`。仅支持 auto/semantic，不回退到点击、消息或系统输入；现有 `click` 行为不变。`target.read` 返回 `expansionState`：`collapsed`、`expanded`、`partiallyExpanded`、`leafNode`，不可读时为 null。
+对已解析、窗口限定且提供 ExpandCollapsePattern 的 UIA 目标，调用 `action.interact` 并传入 `{"action":"expand","targetId":"<targetId>","executionMode":"semantic"}`，折叠使用 `collapse`。仅支持 auto/semantic，不回退到点击、消息或系统输入；现有 `click` 行为不变。`target.read` 返回 `expansionState`：`collapsed`、`expanded`、`partiallyExpanded`、`leafNode`，不可读时为 null。`target.read` 的展开状态属性读取禁用 UIA 默认值替代，且必须返回严格的 VT_I4；不可读状态不得报告为 leafNode。
 
 初始状态已匹配时跳过操作，返回 `noOp=true`、`expansionAlreadySatisfied=true` 和零次分发。否则最多尝试一次 Expand 或 Collapse。叶节点、未知或不可读状态在分发前停止。前后采样不具原子性：no-op 记录初始匹配，不保证状态随后不再变化。
 
