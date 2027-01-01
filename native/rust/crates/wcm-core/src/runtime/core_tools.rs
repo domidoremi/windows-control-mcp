@@ -1844,6 +1844,7 @@ impl Runtime {
                 | "window_absent"
                 | "dom_present"
                 | "dom_absent"
+                | "dom_value_equals"
         ) {
             return self.wait_validation_failure(
                 tool,
@@ -2350,6 +2351,7 @@ impl Runtime {
                         .and_then(uia_wait_observation),
                     "window_present" | "window_absent" => find_matching_window(&query),
                     "dom_present" | "dom_absent" => dom_reader.read(&self.env, &query, deadline.saturating_duration_since(Instant::now())),
+                    "dom_value_equals" => dom_reader.value_equals(&self.env, &query, expected_value, deadline.saturating_duration_since(Instant::now())),
                     "uia_value_equals" => uia_reader.value_equals(&query, expected_value, timeout_ms.min(800))
                         .and_then(uia_wait_observation),
                     _ => {
@@ -3489,7 +3491,7 @@ fn older_visual_frame(error: &crate::providers::ProviderError) -> bool {
 }
 
 pub(super) fn dom_wait_condition(condition: &str) -> bool {
-    matches!(condition, "dom_present" | "dom_absent")
+    matches!(condition, "dom_present" | "dom_absent" | "dom_value_equals")
 }
 
 fn evaluate_dom_wait_observation(
@@ -3500,10 +3502,23 @@ fn evaluate_dom_wait_observation(
         && payload.get("searchComplete").and_then(Value::as_bool) == Some(true)
         && let Some(found) = payload.get("found").and_then(Value::as_bool)
     {
-        return Ok((found == (condition == "dom_present"), payload));
+        if condition != "dom_value_equals" {
+            return Ok((found == (condition == "dom_present"), payload));
+        }
+        let observation = payload.get("valueObservation").and_then(Value::as_str);
+        if !found && observation == Some("not_found")
+            && payload.get("valueMatches") == Some(&Value::Null)
+        {
+            return Ok((false, payload));
+        }
+        if found && observation == Some("observed")
+            && let Some(matched) = payload.get("valueMatches").and_then(Value::as_bool)
+        {
+            return Ok((matched, payload));
+        }
     }
     Err(crate::providers::ProviderError::new("provider_unavailable",
-        "DOM existence query did not return a complete boolean sample.", payload))
+        "DOM query did not return a complete condition sample.", payload))
 }
 
 fn evaluate_presence_observation(
@@ -3944,6 +3959,46 @@ mod tests {
         let error = crate::providers::ProviderError::new("target_not_found", "page exited",
             json!({"found":false,"searchComplete":true,"observationCompleted":true}).as_object().unwrap().clone());
         assert!(evaluate_dom_wait_observation("dom_absent", Err(error)).is_err());
+    }
+
+    #[test]
+    fn dom_value_wait_requires_complete_readable_comparisons() {
+        let evaluate = |sample: Value| {
+            let mut payload = sample.as_object().unwrap().clone();
+            payload.insert("searchComplete".into(), json!(true));
+            payload.insert("observationCompleted".into(), json!(true));
+            evaluate_dom_wait_observation("dom_value_equals", Ok(payload))
+        };
+        for matched in [false, true] {
+            assert_eq!(evaluate(json!({"found":true,"valueObservation":"observed","valueMatches":matched})).unwrap().0, matched);
+        }
+        assert!(!evaluate(json!({"found":false,"valueObservation":"not_found","valueMatches":null})).unwrap().0);
+        for sample in [
+            json!({"found":false,"valueMatches":true,"valueObservation":"not_found"}),
+            json!({"found":true,"valueMatches":null,"valueObservation":"observed"}),
+            json!({"found":true,"valueMatches":true,"valueObservation":"protected_control"}),
+            json!({"found":true,"valueMatches":true}),
+        ] { assert!(evaluate(sample).is_err()); }
+    }
+
+    #[test]
+    fn dom_value_wait_validates_expected_value_before_provider_access() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for expected in [None, Some(Value::Null), Some(json!(false)), Some(json!("🦀".repeat(16385)))] {
+            let mut args = json!({"condition":"dom_value_equals","query":{"selector":"#saved"}});
+            if let Some(expected) = expected { args["expectedValue"] = expected; }
+            let invalid = runtime.run_tool("observe.waitFor", &args);
+            assert_eq!(invalid["evidence"]["inputPath"], "$.expectedValue");
+            assert_eq!(invalid["evidence"]["attempts"], 0);
+            assert!(!serde_json::to_string(&invalid).unwrap().contains("🦀"));
+        }
+        for expected in [String::new(), " \t".into(), "🦀".repeat(16384)] {
+            let result = runtime.run_tool("observe.waitFor", &json!({
+                "condition":"dom_value_equals","expectedValue":expected,"query":{"selector":"#saved"}
+            }));
+            assert_eq!(result["error"]["code"], "capability_disabled");
+            assert_eq!(result["evidence"]["dispatched"], false);
+        }
     }
 
     #[test]

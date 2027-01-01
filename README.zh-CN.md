@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.79.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.80.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -289,6 +289,8 @@ UIA 文档可传入 `{"targetId":"<targetId>","includeText":true,"textOffset":16
 `timeoutMs` 接受 50–5000，默认 1000；DOM 客户端 CDP I/O 预算为 `min(timeoutMs,2500)` 毫秒，不取消远端 JavaScript，也不保证浏览器执行的硬期限。超时样本丢弃。工作流 `targetFromStep` 支持 DOM resolve 来源并沿用相同限制；重放返回历史回执，不重新查询，不保留值正文。
 
 ### 等待网页元素出现或消失
+
+使用 `condition="dom_value_equals"` 与 `expectedValue` 等待当前 `.value` property，例如 `{"condition":"dom_value_equals","expectedValue":"Ready🦀","query":{"pageId":"<pageId>","selector":"#entry"}}`。仅支持 autocomplete 为空/on/off 的 textarea 和 text input；其他或受保护控件立即失败。精确比较保留大小写、空白和 Unicode，不做正规化，允许空串，上限 16384 个 Unicode scalar。元素缺失或有效的不匹配继续轮询。实际值和预期正文不进入结果、摘要、审计或 workflow/replay 回执。这只验证采样到的当前值，不读取 value attribute，也不证明保存完成。
 
 启用 DOM provider 并配置本机回环 CDP 后，调用 `observe.waitFor`：`{"condition":"dom_present","query":{"pageId":"<pageId>","selector":"#save-success"},"timeoutMs":5000}`。等待加载指示消失时改用 `dom_absent`。`query` 只接受 `selector`、`text`、`role`、`pageId`、`pageUrl` 和 `pageTitle`；提供的字段必须为非空白字符串，至少指定一种元素定位条件。不接受窗口哈希或原生观察 sessionId。
 

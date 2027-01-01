@@ -30,15 +30,15 @@ pub(crate) fn parse_window_bounds(args: &JsonObject) -> Result<[i32; 4], Automat
 }
 
 pub(crate) fn validate_value_wait(args: &JsonObject) -> Result<(), AutomationPlanError> {
-    let value_wait = args.get("condition").and_then(Value::as_str) == Some("uia_value_equals");
+    let value_wait = matches!(args.get("condition").and_then(Value::as_str), Some("uia_value_equals" | "dom_value_equals"));
     match args.get("expectedValue") {
         Some(_) if !value_wait => Err(AutomationPlanError::new("$.expectedValue",
-            "expectedValue is supported only for condition=uia_value_equals.")),
+            "expectedValue is supported only for condition=uia_value_equals or dom_value_equals.")),
         Some(Value::String(value)) if value.chars().count() <= 16384 => Ok(()),
         Some(_) => Err(AutomationPlanError::new("$.expectedValue",
             "expectedValue must be a string of at most 16384 Unicode scalar values.")),
         None if value_wait => Err(AutomationPlanError::new("$.expectedValue",
-            "uia_value_equals requires expectedValue.")),
+            "Value-equality waits require expectedValue.")),
         None => Ok(()),
     }
 }
@@ -2216,15 +2216,20 @@ mod tests {
     #[test]
     fn value_wait_validation_preserves_empty_unicode_and_excludes_other_conditions() {
         for expected in [String::new(), " \t\n".into(), "中文🪟".repeat(5461), "🪟".repeat(16384)] {
-            assert!(validate_value_wait(json!({
-                "condition":"uia_value_equals", "expectedValue":expected
-            }).as_object().unwrap()).is_ok());
+            for condition in ["uia_value_equals", "dom_value_equals"] {
+                assert!(validate_value_wait(json!({
+                    "condition":condition, "expectedValue":expected
+                }).as_object().unwrap()).is_ok());
+            }
         }
         for args in [
             json!({"condition":"uia_value_equals"}),
             json!({"condition":"uia_value_equals","expectedValue":null}),
             json!({"condition":"uia_value_equals","expectedValue":false}),
             json!({"condition":"uia_value_equals","expectedValue":"🪟".repeat(16385)}),
+            json!({"condition":"dom_value_equals"}),
+            json!({"condition":"dom_value_equals","expectedValue":false}),
+            json!({"condition":"dom_value_equals","expectedValue":"🪟".repeat(16385)}),
             json!({"condition":"uia_present","expectedValue":""}),
             json!({"expectedValue":"fixture-private-expected"}),
         ] {
@@ -2258,6 +2263,8 @@ mod tests {
             assert_eq!(build(&args).unwrap_err().input_path, "$.verify.expected.expectedValue");
         }
         args["verify"]["expected"]["expectedValue"] = json!("");
+        args["verify"]["expected"]["condition"] = json!("dom_value_equals");
+        assert!(build(&args).is_err());
         args["verify"]["expected"]["condition"] = json!("uia_enabled");
         assert_eq!(build(&args).unwrap_err().input_path, "$.verify.expected.expectedValue");
     }
