@@ -212,6 +212,8 @@ pub(crate) fn copy_dispatch_and_readback(source: &JsonObject, destination: &mut 
         "itemSelectedBefore", "itemSelectedAfter", "selectionChangeObserved", "selectionVerified",
         "scrollDirection", "scrollPercentBefore", "scrollPercentAfter", "scrollChangeObserved",
         "expectedScrollDirectionObserved", "scrollDirectionVerified",
+        "scrollIntoViewAcknowledged", "offscreenBefore", "offscreenAfter", "targetInViewObserved",
+        "visibilityChangeObserved", "scrollIntoViewVerified",
         "toggleStateBefore", "toggleStateAfter", "toggleChangeObserved", "toggleChangeVerified",
         "expansionStateBefore", "expansionStateAfter", "expectedExpansionState",
         "expansionChangeObserved", "expansionVerified",

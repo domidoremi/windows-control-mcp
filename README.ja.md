@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.56.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.57.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -166,6 +166,12 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 呼び出しごとに現在の UIA ツリーを再走査するため、画面が変わるとページ間で重複や抜けが生じることがあります。スキップしたコントロールにも時間と走査件数の制限が適用されます。`data.searchComplete` は今回の走査が完了したかを示し、スキップした項目まで返したことを意味しません。`false` の場合、`nextOffset` がなくても、一覧にないコントロールが存在しないとは判断できません。
 
 保護されたコントロールや保護状態が不明な場合は、`labelsOmitted` に `name` と `automationId` を省略した理由が入ります。128 文字を超えるラベルは `namePreview` または `automationIdPreview` として先頭部分だけを返すため、完全一致のセレクターには使えません。
+
+## 解決済みの UIA 項目を表示範囲へスクロールする
+
+ScrollItemPattern を公開する解決済み項目には、`action.interact` へ `{"action":"scrollIntoView","targetId":"<targetId>","executionMode":"semantic"}` を指定します。`auto` も対応します。項目自身の ScrollPattern は不要です。既存の `action.scroll` は引き続き方向と量でコンテナーをスクロールします。
+
+`timeoutMs` は対象検索を制限しますが、COM provider 呼び出しの実行時間の上限ではありません。この操作は項目の選択、クリック、フォーカスを明示的に行わず、ウィンドウメッセージ、システム入力、仮想項目の実体化へフォールバックしません。外部 provider がフォーカスを変える可能性はあるため、前面/カーソルの観測を確認してください。`scrollIntoViewAcknowledged` は API の応答、`offscreenBefore/After` は IsOffscreen のサンプル、`targetInViewObserved` は読み取れた非オフスクリーン状態を示します。`visibilityChangeObserved` は状態変化と元から表示範囲内の項目を区別します。`scrollIntoViewVerified` は応答と同一性を確認した非オフスクリーンサンプルを必要としますが、完全な可視性、遮蔽の不在、クリック可能性は証明しません。全体の `verified` は false のままです。不明な値は null とし、同一性が失われた場合は送信記録を残してサンプルを破棄します。部分送信や応答未確認時は無条件に再実行しないでください。
 
 ## 変更前にコントロールの状態を読む
 

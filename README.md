@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.56.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.57.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -166,6 +166,12 @@ Filter by `isEnabled`, `isOffscreen`, or both. For example, `{"windowHandleHash"
 Each call rescans the live UIA tree, so rows can repeat or be missed if the UI changes. Skipped controls still count toward time and traversal limits. `data.searchComplete` describes this scan, not the skipped rows. If it is false, a missing row does not establish absence, even when there is no `nextOffset`.
 
 For protected controls or unknown protection status, `labelsOmitted` explains why `name` and `automationId` are absent. Labels longer than 128 characters appear as `namePreview` or `automationIdPreview`; do not use these prefixes as exact selectors.
+
+## Bring a resolved UIA item into view
+
+Call `action.interact` with `{"action":"scrollIntoView","targetId":"<targetId>","executionMode":"semantic"}` for an already resolved item that exposes ScrollItemPattern. `auto` also supports this action. The item itself need not expose ScrollPattern; existing `action.scroll` still scrolls a container by direction and amount.
+
+`timeoutMs` limits target lookup, not the duration of a COM provider call. The action does not explicitly select, click or focus the item and has no message, system-input or virtualized-item realization fallback. Third-party providers may change focus; inspect foreground/cursor observations. `scrollIntoViewAcknowledged` records the API acknowledgement, `offscreenBefore/After` sample IsOffscreen, and `targetInViewObserved` reports a readable non-offscreen state. `visibilityChangeObserved` separates a changed state from an already visible item. `scrollIntoViewVerified` requires acknowledgement and a matching-identity non-offscreen sample; it does not prove full visibility, lack of occlusion or clickability. Overall `verified` remains false. Unknown samples remain null; identity loss discards samples without erasing dispatch progress. Do not blindly repeat a partial or unconfirmed dispatch.
 
 ## Read a control before changing it
 

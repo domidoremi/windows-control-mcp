@@ -894,6 +894,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "action": {
                         "type": "string",
+                        "description": "scrollIntoView only supports an already resolved UIA item in auto/semantic mode. Calls ScrollItemPattern.ScrollIntoView without explicit selection, click or focus. Reports scrollIntoViewAcknowledged, offscreenBefore/After and targetInViewObserved. A non-offscreen sample does not prove full visibility or lack of occlusion; verified remains false. No messages, system input or virtualized-item realization fallback.",
                         "enum": [
                             "click",
                             "doubleClick",
@@ -902,6 +903,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                             "drag",
                             "hover",
                             "scroll",
+                            "scrollIntoView",
                             "typeText",
                             "pressKey",
                             "hotkey"

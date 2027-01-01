@@ -17,9 +17,21 @@ pub(crate) struct ControlFilter<'a> {
     pub is_offscreen: Option<bool>,
 }
 
+fn attach_scroll_item_readback(
+    out: &mut crate::types::JsonObject, before: Option<bool>, after: Option<bool>, acknowledged: bool,
+) {
+    use serde_json::json;
+    out.insert("scrollIntoViewAcknowledged".into(), json!(acknowledged));
+    out.insert("offscreenBefore".into(), json!(before));
+    out.insert("offscreenAfter".into(), json!(after));
+    out.insert("visibilityChangeObserved".into(), json!(before.zip(after).map(|(a, b)| a != b)));
+    out.insert("targetInViewObserved".into(), json!(after.map(|offscreen| !offscreen)));
+    out.insert("scrollIntoViewVerified".into(), json!(acknowledged && after == Some(false)));
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::{ControlFilter, MAX_TRAVERSAL_NODES, StateProperty};
+    use super::{ControlFilter, MAX_TRAVERSAL_NODES, StateProperty, attach_scroll_item_readback};
     use std::collections::VecDeque;
     use std::time::{Duration, Instant};
 
@@ -39,7 +51,7 @@ mod imp {
         ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
         ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomationElement,
         IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
-        IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
+        IUIAutomationScrollPattern, IUIAutomationScrollItemPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
         IUIAutomationTreeWalker, IUIAutomationValuePattern, IUIAutomationTextPattern, UIA_TextPatternId, ScrollAmount_NoAmount,
         ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, ToggleState,
         ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, UIA_ButtonControlTypeId,
@@ -52,7 +64,7 @@ mod imp {
         UIA_ListControlTypeId, UIA_ListItemControlTypeId,
         UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
         UIA_PROPERTY_ID, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
-        UIA_ScrollPatternId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
+        UIA_ScrollPatternId, UIA_ScrollItemPatternId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
         UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
         UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
         UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
@@ -1990,6 +2002,98 @@ mod imp {
         Ok(out)
     }
 
+    pub fn uia_scroll_into_view(
+        target: &JsonObject, timeout_ms: u64,
+    ) -> Result<JsonObject, ProviderError> {
+        observe_action(target, "uia-semantic", "uia_scroll_item_readback", |dispatch| {
+            let mut result = uia_scroll_into_view_dispatch(target, timeout_ms, dispatch);
+            let out = match &mut result {
+                Ok(out) => out,
+                Err(error) => &mut error.payload,
+            };
+            if !out.contains_key("scrollIntoViewAcknowledged") {
+                attach_scroll_item_readback(out, None, None, false);
+            }
+            result
+        })
+    }
+
+    fn scroll_item_with_identity(
+        dispatch: &mut DispatchProgress, mut matches: impl FnMut() -> bool,
+        mut sample: impl FnMut() -> Option<bool>,
+        operation: impl FnOnce() -> Result<(), ProviderError>,
+    ) -> Result<JsonObject, ProviderError> {
+        let matched = matches();
+        let before = if matched { sample() } else { None };
+        // Sampling is a COM call too. Recheck identity before the only mutation.
+        if !matched || !matches() {
+            let mut error = stale_window_read(Ok(JsonObject::new()), "scrollIntoView");
+            attach_scroll_item_readback(&mut error.payload, None, None, false);
+            error.payload.insert("targetIdentityMatched".into(), json!(false));
+            error.payload.insert("targetIdentityCheckPhase".into(), json!("before_dispatch"));
+            return Err(error);
+        }
+        let mut result = dispatch.call("ScrollItemPattern.ScrollIntoView", true, operation)
+            .map(|()| JsonObject::new());
+        let acknowledged = result.is_ok();
+        let after = sample();
+        let matched = matches();
+        if !matched {
+            result = Err(stale_window_read(result, "scrollIntoView"));
+        }
+        let out = match &mut result {
+            Ok(out) => out,
+            Err(error) => &mut error.payload,
+        };
+        // A recycled element/window cannot establish either visibility sample.
+        attach_scroll_item_readback(out, before.filter(|_| matched), after.filter(|_| matched), acknowledged);
+        out.insert("targetIdentityMatched".into(), json!(matched));
+        out.insert("targetIdentityCheckPhase".into(), json!("after_dispatch"));
+        result
+    }
+
+    fn uia_scroll_into_view_dispatch(
+        target: &JsonObject, timeout_ms: u64, dispatch: &mut DispatchProgress,
+    ) -> Result<JsonObject, ProviderError> {
+        let required = |key: &str| target.get(key).and_then(Value::as_str).filter(|value| !value.trim().is_empty());
+        let hash = required("windowHandleHash").ok_or_else(|| uia_error(
+            "unsupported_target", "ScrollIntoView requires a window-scoped UIA target.", "scrollIntoView",
+        ))?;
+        let runtime_id = required("runtimeIdHash").ok_or_else(|| uia_error(
+            "unsupported_target", "ScrollIntoView requires an already resolved UIA runtime identity.", "scrollIntoView",
+        ))?;
+        let original = visual_target_by_hash(hash).ok_or_else(|| uia_error(
+            "stale_target", "The original UIA window is unavailable.", "scrollIntoView",
+        ))?;
+        let _com = ComGuard::init()?;
+        let automation = create_automation()?;
+        let ResolvedElement { element: el, target: fresh_target, .. } =
+            refind_or_stale(&automation, target, "scrollIntoView", timeout_ms)?;
+        let pattern = unsafe {
+            el.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
+        }.map_err(|_| uia_error(
+            "intrusive_fallback_required", "UIA target does not expose ScrollItemPattern.", "scrollIntoView",
+        ))?;
+        let mut out = scroll_item_with_identity(dispatch, || {
+            TargetIdentity::capture(original.0) == Some(original.1)
+                && visual_target_by_hash(hash) == Some(original)
+                && element_runtime_id_hash(&el).ok().is_some_and(|id| id.eq_ignore_ascii_case(runtime_id))
+        }, || control_flag(&el, UIA_IsOffscreenPropertyId), || {
+            unsafe { pattern.ScrollIntoView() }.map_err(|error| uia_error(
+                "intrusive_fallback_required",
+                format!("ScrollItemPattern.ScrollIntoView failed: {:?}", error.code()), "scrollIntoView",
+            ))
+        })?;
+        out.insert("ok".into(), json!(true));
+        out.insert("provider".into(), json!("windows-rust"));
+        out.insert("mode".into(), json!("rust-uia"));
+        out.insert("route".into(), json!("uia"));
+        out.insert("action".into(), json!("scrollIntoView"));
+        out.insert("pattern".into(), json!("ScrollItemPattern"));
+        out.insert("target".into(), Value::Object(fresh_target));
+        Ok(out)
+    }
+
     pub fn uia_set_value(
         target: &JsonObject,
         value: &str,
@@ -2895,6 +2999,92 @@ mod imp {
                 assert_eq!(out["scrollChangeObserved"], Value::Null);
                 assert_eq!(out["expectedScrollDirectionObserved"], Value::Null);
                 assert_eq!(out["scrollDirectionVerified"], json!(false));
+            }
+        }
+
+        #[test]
+        fn scroll_item_readback_distinguishes_visible_offscreen_unknown_and_unacknowledged() {
+            for (before, after, acknowledged, changed, in_view, verified) in [
+                (Some(true), Some(false), true, Some(true), Some(true), true),
+                (Some(false), Some(false), true, Some(false), Some(true), true),
+                (Some(false), Some(true), true, Some(true), Some(false), false),
+                (Some(true), Some(true), true, Some(false), Some(false), false),
+                (None, Some(false), true, None, Some(true), true),
+                (Some(true), None, true, None, None, false),
+                (None, None, true, None, None, false),
+                (Some(true), Some(false), false, Some(true), Some(true), false),
+            ] {
+                let mut out = JsonObject::new();
+                attach_scroll_item_readback(&mut out, before, after, acknowledged);
+                assert_eq!(out["scrollIntoViewAcknowledged"], json!(acknowledged));
+                assert_eq!(out["offscreenBefore"], json!(before));
+                assert_eq!(out["offscreenAfter"], json!(after));
+                assert_eq!(out["visibilityChangeObserved"], json!(changed));
+                assert_eq!(out["targetInViewObserved"], json!(in_view));
+                assert_eq!(out["scrollIntoViewVerified"], json!(verified));
+            }
+        }
+
+        #[test]
+        fn scroll_item_failed_dispatch_keeps_readback_without_claiming_verification() {
+            let mut samples = [Some(true), Some(false)].into_iter();
+            let error = observe_action(&JsonObject::new(), "uia-semantic", "uia_scroll_item_readback", |dispatch| {
+                scroll_item_with_identity(dispatch, || true, || samples.next().unwrap(), || {
+                    Err(uia_error("intrusive_fallback_required", "Synthetic unconfirmed dispatch.", "scrollIntoView"))
+                })
+            }).unwrap_err();
+            assert_eq!(error.code, "intrusive_fallback_required");
+            let out = error.payload;
+            assert_eq!(out["dispatched"], Value::Null);
+            assert_eq!(out["dispatchPrimitiveAttempts"], 1);
+            assert_eq!(out["dispatchPrimitiveAcknowledgements"], 0);
+            assert_eq!(out["lastDispatchPrimitive"], "ScrollItemPattern.ScrollIntoView");
+            assert_eq!(out["scrollIntoViewAcknowledged"], false);
+            assert_eq!(out["offscreenBefore"], true);
+            assert_eq!(out["offscreenAfter"], false);
+            assert_eq!(out["targetInViewObserved"], true);
+            assert_eq!(out["scrollIntoViewVerified"], false);
+            assert_eq!(out["verified"], false);
+            assert_eq!(out["verificationMethod"], "uia_scroll_item_readback");
+        }
+
+        #[test]
+        fn scroll_item_identity_loss_blocks_dispatch_or_revokes_visibility_readback() {
+            for states in [[false, false, false], [true, false, false], [true, true, false]] {
+                let mut checks = states.into_iter();
+                let dispatched = std::cell::Cell::new(false);
+                let error = observe_action(&JsonObject::new(), "uia-semantic", "uia_scroll_item_readback", |dispatch| {
+                    scroll_item_with_identity(dispatch, || checks.next().unwrap(), || Some(false), || {
+                        dispatched.set(true);
+                        Ok(())
+                    })
+                }).unwrap_err();
+                assert_eq!(error.code, "stale_target");
+                let out = error.payload;
+                assert_eq!(dispatched.get(), states[0] && states[1]);
+                assert_eq!(out["scrollIntoViewAcknowledged"], dispatched.get());
+                assert_eq!(out["dispatchPrimitiveAttempts"], usize::from(dispatched.get()));
+                assert_eq!(out["dispatchPrimitiveAcknowledgements"], usize::from(dispatched.get()));
+                for field in ["offscreenBefore", "offscreenAfter", "visibilityChangeObserved", "targetInViewObserved"] {
+                    assert_eq!(out[field], Value::Null, "{field}");
+                }
+                assert_eq!(out["targetIdentityMatched"], false);
+                assert_eq!(out["targetResolved"], false);
+                assert_eq!(out["scrollIntoViewVerified"], false);
+                assert_eq!(out["verified"], false);
+            }
+        }
+
+        #[test]
+        fn scroll_item_requires_an_already_resolved_window_and_runtime_identity() {
+            for target in [json!({}), json!({"windowHandleHash":"fixture"})] {
+                let error = uia_scroll_into_view(target.as_object().unwrap(), 50).unwrap_err();
+                assert_eq!(error.code, "unsupported_target");
+                assert_eq!(error.payload["dispatched"], false);
+                assert_eq!(error.payload["dispatchPrimitiveAttempts"], 0);
+                assert_eq!(error.payload["scrollIntoViewAcknowledged"], false);
+                assert_eq!(error.payload["offscreenAfter"], Value::Null);
+                assert_eq!(error.payload["verified"], false);
             }
         }
 
@@ -4242,7 +4432,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{uia_find, uia_invoke, uia_read, uia_scroll, uia_select, uia_set_value};
+pub use imp::{uia_find, uia_invoke, uia_read, uia_scroll, uia_scroll_into_view, uia_select, uia_set_value};
 
 #[cfg(windows)]
 pub(crate) use imp::{ComGuard, WaitReader, create_automation, uia_list};
@@ -4392,6 +4582,19 @@ pub fn uia_scroll(
     _timeout_ms: u64,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     unavailable_action(target)
+}
+
+#[cfg(not(windows))]
+pub fn uia_scroll_into_view(
+    target: &crate::types::JsonObject, _timeout_ms: u64,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    super::action_evidence::observe_action(target, "uia-semantic", "uia_scroll_item_readback", |_| {
+        let mut error = crate::providers::ProviderError::unavailable(
+            "COM IUIAutomation provider is only available on Windows.",
+        );
+        attach_scroll_item_readback(&mut error.payload, None, None, false);
+        Err(error)
+    })
 }
 
 #[cfg(not(windows))]
