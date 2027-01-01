@@ -544,10 +544,10 @@ fn dom_read_expansion_state_real_browser() {
     assert_eq!(fixture_state["inputSelection"][1], 5);
     assert_eq!(fixture_state["windowScroll"], json!([0, 60]));
     assert_eq!(fixture_state["elementScroll"], json!([29, 47]));
-    let runtime = crate::runtime::Runtime::new(RuntimeEnv::from([(
-        "WINDOWS_CONTROL_MCP_DOM_CDP_URL".into(),
-        ws.clone(),
-    )]));
+    let runtime = crate::runtime::Runtime::new(RuntimeEnv::from([
+        ("WINDOWS_CONTROL_MCP_DOM_CDP_URL".into(), ws.clone()),
+        ("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER".into(), "1".into()),
+    ]));
     let resolve = |selector: &str| {
         let result = runtime.run_tool(
             "target.resolve",
@@ -581,6 +581,62 @@ fn dom_read_expansion_state_real_browser() {
     ] {
         read(&resolve(selector), json!(expected));
     }
+    // Waits use the same normalized state without resolving or caching a target.
+    let wait = |selector: &str, expected: &str, timeout: u64| runtime.run_tool(
+        "observe.waitFor", &json!({"condition":"dom_expansion_state",
+            "expectedExpansionState":expected,"query":{"selector":selector},
+            "timeoutMs":timeout,"intervalMs":50}),
+    );
+    for (selector, expected, matches) in [
+        ("#native-closed", "collapsed", true), ("#native-open", "expanded", true),
+        ("#aria-true", "expanded", true), ("#aria-false", "collapsed", true),
+        ("#aria-missing", "collapsed", false), ("#aria-upper", "expanded", false),
+        ("#non-html", "expanded", false), ("#not-present", "collapsed", false),
+    ] {
+        settle();
+        let before = state();
+        let result = wait(selector, expected, if matches {2500} else {500});
+        assert_eq!(result["ok"], matches, "{result:?}");
+        assert_eq!(result["evidence"]["conditionVerified"], matches);
+        if matches { assert_eq!(result["evidence"]["expansionState"], expected); }
+        else {
+            assert_eq!(result["error"]["code"], "timeout");
+            assert_eq!(result["evidence"]["expansionState"], Value::Null);
+        }
+        for key in ["verified","dispatched","captureAttempted","minimizedWakeAttempted"] {
+            assert_eq!(result["evidence"][key], false, "{result:?}");
+        }
+        settle();
+        assert_eq!(state(), before);
+    }
+    for (selector, prepare, change, expected) in [
+        ("#native-closed", "document.querySelector('#native-closed').open=false",
+            "document.querySelector('#native-closed').open=true", "expanded"),
+        ("#native-open", "document.querySelector('#native-open').open=true",
+            "document.querySelector('#native-open').open=false", "collapsed"),
+        ("#aria-true", "document.querySelector('#aria-true').setAttribute('aria-expanded','invalid')",
+            "document.querySelector('#aria-true').setAttribute('aria-expanded','true')", "expanded"),
+        ("#aria-false", "document.querySelector('#aria-false').setAttribute('aria-expanded','true')",
+            "document.querySelector('#aria-false').outerHTML='<div id=aria-false aria-expanded=false></div>'", "collapsed"),
+    ] {
+        evaluate(&ws, &format!("{prepare};true"));
+        settle();
+        let mut before = state();
+        evaluate(&ws, &format!("setTimeout(()=>{{{change};}},300);true"));
+        let result = wait(selector, expected, 2500);
+        assert_eq!(result["ok"], true, "{result:?}");
+        assert!(result["evidence"]["attempts"].as_u64().unwrap() > 1, "{result:?}");
+        assert_eq!(result["evidence"]["expansionState"], expected);
+        settle();
+        let mut after = state();
+        // Only fixture-scheduled state mutations and native toggle events may change.
+        for sample in [&mut before, &mut after] {
+            sample.as_object_mut().unwrap().remove("details");
+            sample.as_object_mut().unwrap().remove("aria");
+            sample["counts"].as_object_mut().unwrap().remove("toggle");
+        }
+        assert_eq!(after, before);
+    }
     let details = resolve("#native-closed");
     for (open, expected) in [(true, "expanded"), (false, "collapsed")] {
         evaluate(&ws, &format!("document.querySelector('#native-closed').open={open};true"));
@@ -611,6 +667,6 @@ fn dom_read_expansion_state_real_browser() {
     assert_eq!(state(), before);
     browser.cleanup().unwrap();
     println!(
-        "owned-browser-expansion-read={{\"initialCasesPassed\":10,\"liveChangesPassed\":6,\"staleCasePassed\":true,\"focusSelectionScrollEventsPreserved\":true,\"jobEmpty\":true,\"profileRemoved\":true}}"
+        "owned-browser-expansion-read={{\"initialCasesPassed\":10,\"liveChangesPassed\":6,\"waitCasesPassed\":8,\"liveWaitTransitionsPassed\":4,\"staleCasePassed\":true,\"focusSelectionScrollEventsPreserved\":true,\"jobEmpty\":true,\"profileRemoved\":true}}"
     );
 }

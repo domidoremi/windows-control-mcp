@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.87.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.88.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -304,7 +304,13 @@ The text path skips input/textarea/select/option, editable regions, script/style
 
 `timeoutMs` accepts 50–5000 (default 1000); DOM uses a client CDP I/O budget of `min(timeoutMs,2500)` milliseconds. This does not cancel remote JavaScript or establish a hard browser execution deadline. Late samples are discarded. Workflow `targetFromStep` accepts a DOM resolve source with the same restrictions; replay returns historical receipts without re-querying or retaining value text.
 
-### Wait for a web element to appear or disappear
+### Wait for a web element or state
+
+Use `condition=dom_expansion_state` with `expectedExpansionState=expanded` or `collapsed` to wait for a disclosure or ARIA panel. Each poll reads native `details.open` first, otherwise exact `aria-expanded="true"/"false"` on an HTMLElement. Missing elements, absent/invalid ARIA and non-HTML elements keep waiting and never count as `collapsed`. Complete samples report `expansionState` and `expansionStateObservation` (`observed`, `not_found` or `not_exposed`); failed or late reads cannot match. No expand/collapse action, focus, capture or CSS inference occurs. The page is pinned but the locator is re-queried, so replacement nodes can match. Native session/window bindings and UIA-only states are rejected. Workflow replay returns history without checking the page again.
+
+```json
+{"condition":"dom_expansion_state","expectedExpansionState":"expanded","query":{"selector":"#panel"},"timeoutMs":3000}
+```
 
 Use `condition="dom_value_equals"` with `expectedValue` to wait for the current `.value` property, for example `{"condition":"dom_value_equals","expectedValue":"Ready🦀","query":{"pageId":"<pageId>","selector":"#entry"}}`. Only textarea and text inputs with autocomplete empty/on/off are supported; other or protected controls fail immediately. Comparison preserves case, whitespace and Unicode without normalization, including empty strings, up to 16384 Unicode scalars. Missing elements and readable mismatches continue polling. Actual and expected text are omitted from results, summaries, audit and workflow/replay receipts. This verifies a sampled value, not a value attribute or proof of a completed save.
 
@@ -312,7 +318,7 @@ With the DOM provider enabled and loopback CDP configured, call `observe.waitFor
 
 The first read must match exactly one page. pageId is exact; pageUrl/pageTitle are case-sensitive substrings. The wait pins that page's endpoint and target ID and checks identity before and after each read; losing the page never selects another page. The locator is re-queried, not a fixed node or document, and same-page navigation is not prevented. Only the top-level document is inspected, not iframe contents or shadow trees. Existence does not establish visibility, enabled state, clickability or a completed save.
 
-Only a complete boolean sample can satisfy the condition. Page closure, script/transport failure or identity loss never establishes absence. Each read shares the remaining wait budget, with CDP transport capped at 2500ms; late samples cannot succeed and the client deadline does not hard-cancel remote JavaScript. Results contain found/completeness/identity diagnostics, not page text, form values or target objects. No input, focus, capture or target cache write occurs. `conditionVerified=true` verifies that sample only; overall `verified=false`. Replaying a successful workflow with the same key returns historical receipts without querying the page again.
+For presence/absence, only a complete boolean sample can satisfy the condition. Page closure, script/transport failure or identity loss never establishes absence. Each read shares the remaining wait budget, with CDP transport capped at 2500ms; late samples cannot succeed and the client deadline does not hard-cancel remote JavaScript. Results contain found/completeness/identity diagnostics, not page text, form values or target objects. No input, focus, capture or target cache write occurs. `conditionVerified=true` verifies that sample only; overall `verified=false`. Replaying a successful workflow with the same key returns historical receipts without querying the page again.
 
 ### Read a slider or progress indicator
 

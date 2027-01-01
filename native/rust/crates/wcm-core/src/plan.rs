@@ -1308,6 +1308,20 @@ pub fn build_workflow_plan_checked(
     // Check the final arguments: patches must not redirect a bound step.
     let mut stopped = HashSet::new();
     for (index, step) in steps.iter().enumerate() {
+        if step.tool == "observe.waitFor"
+            && matches!(step.arguments.get("condition").and_then(Value::as_str),
+                Some("dom_present" | "dom_absent" | "dom_value_equals" | "dom_expansion_state"))
+        {
+            for (field, bound) in [("sessionFromStep", step.session_from_step.is_some()),
+                ("windowFromStep", step.window_from_step.is_some())] {
+                if bound {
+                    return Err(WorkflowPlanError::new(
+                        format!("$.steps[{index}].{field}"),
+                        "DOM waits use page selectors and do not accept native session or window bindings.",
+                    ));
+                }
+            }
+        }
         if let Some(source) = step.target_from_step {
             let resolve = &steps[source];
             if resolve.tool != "target.resolve" {
@@ -1573,6 +1587,30 @@ mod tests {
         );
         assert_eq!(matched["status"], json!("matched"));
         assert_eq!(matched["changed"], json!(false));
+    }
+
+    #[test]
+    fn workflow_dom_waits_reject_native_bindings_after_recovery_patches() {
+        let plan = |args: Value| build_workflow_plan_checked(args.as_object().unwrap());
+        let wait_args = json!({"condition":"dom_expansion_state","expectedExpansionState":"expanded",
+            "query":{"selector":"details"}});
+        let plain = json!({"steps":[{"tool":"observe.waitFor","arguments":wait_args}]});
+        assert!(plan(plain).is_ok());
+        for (binding, source) in [
+            ("sessionFromStep",json!({"tool":"observe.start","arguments":{"windowHandleHash":"w"}})),
+            ("windowFromStep",json!({"tool":"window.list","arguments":{"className":"Dialog"}})),
+        ] {
+            for condition in ["dom_present","dom_absent","dom_value_equals","dom_expansion_state"] {
+                let mut args = json!({"steps":[source,{"tool":"observe.waitFor","arguments":wait_args}]});
+                args["steps"][1][binding] = json!(0);
+                args["steps"][1]["arguments"]["condition"] = json!(condition);
+                assert_eq!(plan(args.clone()).unwrap_err().input_path, format!("$.steps[1].{binding}"));
+                args["steps"][1]["arguments"] = json!({"condition":"uia_expansion_state",
+                    "expectedExpansionState":"expanded","query":{"automationId":"tree"}});
+                args["recoveryPatches"] = json!([{"stepIndex":1,"arguments":{"condition":condition}}]);
+                assert_eq!(plan(args).unwrap_err().input_path, format!("$.steps[1].{binding}"));
+            }
+        }
     }
 
     #[test]

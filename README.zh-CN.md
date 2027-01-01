@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.87.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.88.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -304,7 +304,13 @@ DOM 的 `data.scrollValues[0]` 则返回原始 `scrollLeft`、`scrollTop`、`scr
 
 `timeoutMs` 接受 50–5000，默认 1000；DOM 客户端 CDP I/O 预算为 `min(timeoutMs,2500)` 毫秒，不取消远端 JavaScript，也不保证浏览器执行的硬期限。超时样本丢弃。工作流 `targetFromStep` 支持 DOM resolve 来源并沿用相同限制；重放返回历史回执，不重新查询，不保留值正文。
 
-### 等待网页元素出现或消失
+### 等待网页元素或状态
+
+使用 `condition=dom_expansion_state` 与 `expectedExpansionState=expanded` 或 `collapsed` 等待折叠面板。每次采样优先读取原生 `details.open`，其他 HTMLElement 只接受精确的 `aria-expanded="true"/"false"`。元素缺失、ARIA 缺失或无效、非 HTML 元素继续等待，均不视为 `collapsed`。完整采样返回 `expansionState` 和 `expansionStateObservation`（`observed`、`not_found` 或 `not_exposed`）；失败或迟到的读取不能匹配。不执行展开/折叠、不聚焦、不截图、不根据 CSS 推断。等待固定页面身份，但重新查询定位器，替换节点可以匹配。不接受原生会话/窗口绑定或 UIA 专属状态。工作流重放只返回历史，不重新检查页面。
+
+```json
+{"condition":"dom_expansion_state","expectedExpansionState":"expanded","query":{"selector":"#panel"},"timeoutMs":3000}
+```
 
 使用 `condition="dom_value_equals"` 与 `expectedValue` 等待当前 `.value` property，例如 `{"condition":"dom_value_equals","expectedValue":"Ready🦀","query":{"pageId":"<pageId>","selector":"#entry"}}`。仅支持 autocomplete 为空/on/off 的 textarea 和 text input；其他或受保护控件立即失败。精确比较保留大小写、空白和 Unicode，不做正规化，允许空串，上限 16384 个 Unicode scalar。元素缺失或有效的不匹配继续轮询。实际值和预期正文不进入结果、摘要、审计或 workflow/replay 回执。这只验证采样到的当前值，不读取 value attribute，也不证明保存完成。
 
@@ -312,7 +318,7 @@ DOM 的 `data.scrollValues[0]` 则返回原始 `scrollLeft`、`scrollTop`、`scr
 
 首次读取必须唯一匹配一个页面。pageId 精确匹配，pageUrl/pageTitle 按区分大小写的子串匹配。该等待固定原页面的 endpoint 和 target ID，每次在读取前后检查身份，不因页面丢失而切换到另一个页面。定位器在原页面重新查询；不固定节点或文档，也不阻止同页导航。仅检查顶层 document，不进入 iframe 或 shadow tree。元素存在不代表可见、启用、可点击或保存成功。
 
-只有完整的布尔样本才能满足条件；页面关闭、脚本异常、传输失败或身份失效不能当作元素消失。每次读取共用剩余等待预算且 CDP 传输最多 2500 毫秒；迟到样本不能成功，客户端期限不硬取消远端 JavaScript。返回 `found`、完整性及身份诊断，不返回页面正文、表单值或目标对象，不输入、不聚焦、不截图、不写目标缓存。`conditionVerified=true` 只确认该次条件样本，整体 `verified=false`。成功工作流的同键重放只返回历史回执，不重新查询页面。
+对出现/消失条件，只有完整的布尔样本才能满足条件；页面关闭、脚本异常、传输失败或身份失效不能当作元素消失。每次读取共用剩余等待预算且 CDP 传输最多 2500 毫秒；迟到样本不能成功，客户端期限不硬取消远端 JavaScript。返回 `found`、完整性及身份诊断，不返回页面正文、表单值或目标对象，不输入、不聚焦、不截图、不写目标缓存。`conditionVerified=true` 只确认该次条件样本，整体 `verified=false`。成功工作流的同键重放只返回历史回执，不重新查询页面。
 
 ### 读取滑块或进度指示器
 

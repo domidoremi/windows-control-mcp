@@ -333,7 +333,7 @@ pub(crate) static DOM_WAIT_QUERY_SCHEMA: LazyLock<JsonObject> = LazyLock::new(||
     schema.insert("anyOf".into(), json!([
         {"required":["selector"]}, {"required":["text"]}, {"required":["role"]}
     ]));
-    schema.insert("description".into(), json!("DOM waits require the enabled DOM provider, at least one non-blank selector/text/role, and one uniquely matching CDP page. pageId is exact; pageUrl/pageTitle are case-sensitive substrings. The first page endpoint and target ID are pinned for this wait, not a node or document. Queries inspect the top-level document only, not iframe contents or shadow trees. A completed boolean existence sample can satisfy dom_present/dom_absent. dom_value_equals requires expectedValue and compares the current value property of a text input or textarea with autocomplete empty/on/off. Other controls and protected values fail without fallback. Comparison is exact, preserving case, whitespace and Unicode; only valueMatches/valueObservation diagnostics leave the page, not actual or expected text. Missing elements and valid nonmatching values keep waiting. Page loss, transport/script failure and incomplete samples never establish a condition. No input, focus, capture or target cache write. Client transport uses the remaining wait budget capped at 2500ms per read; remote JavaScript is not hard-cancelled and late samples cannot succeed."));
+    schema.insert("description".into(), json!("DOM waits require the enabled DOM provider, at least one non-blank selector/text/role, and one uniquely matching CDP page. pageId is exact; pageUrl/pageTitle are case-sensitive substrings. The first page endpoint and target ID are pinned for this wait, not a node or document. Queries inspect the top-level document only, not iframe contents or shadow trees. A completed boolean existence sample can satisfy dom_present/dom_absent. dom_expansion_state requires expectedExpansionState=expanded/collapsed. It reads HTMLDetailsElement.open before exact aria-expanded=true/false on other HTMLElements, without changing attributes or inferring state from CSS. Missing elements keep waiting; unsupported, unavailable, invalid or incomplete states cannot match. No sessionId, window scope, native query selector or other state expectation is accepted. dom_value_equals requires expectedValue and compares the current value property of a text input or textarea with autocomplete empty/on/off. Other controls and protected values fail without fallback. Comparison is exact, preserving case, whitespace and Unicode; only valueMatches/valueObservation diagnostics leave the page, not actual or expected text. Missing elements and valid nonmatching values keep waiting. Page loss, transport/script failure and incomplete samples never establish a condition. No input, focus, capture or target cache write. Client transport uses the remaining wait budget capped at 2500ms per read; remote JavaScript is not hard-cancelled and late samples cannot succeed."));
     schema
 });
 
@@ -343,19 +343,27 @@ fn add_dom_wait_constraint(schema: &mut JsonObject) {
         if let Some(value) = schema.remove(key) { prior.insert(key.into(), value); }
     }
     schema.insert("if".into(), json!({
-        "required":["condition"], "properties":{"condition":{"enum":["dom_present","dom_absent","dom_value_equals"]}}
+        "required":["condition"], "properties":{"condition":{"enum":["dom_present","dom_absent","dom_value_equals","dom_expansion_state"]}}
     }));
     schema.insert("then".into(), json!({
         "required":["query"],
         "properties":{
             "query": &*DOM_WAIT_QUERY_SCHEMA, "windowHandleHash":{"not":{}},
             "sessionId":{"not":{}}, "expectedToggleState":{"not":{}},
-            "expectedExpansionState":{"not":{}},
             "minimumRangeValue":{"not":{}}, "maximumRangeValue":{"not":{}}
         },
-        "if":{"required":["condition"], "properties":{"condition":{"const":"dom_value_equals"}}},
-        "then":{"required":["expectedValue"]},
-        "else":{"properties":{"expectedValue":{"not":{}}}}
+        "if":{"required":["condition"], "properties":{"condition":{"const":"dom_expansion_state"}}},
+        "then":{
+            "required":["expectedExpansionState"],
+            "properties":{"expectedExpansionState":{"enum":["expanded","collapsed"]},
+                "expectedValue":{"not":{}}}
+        },
+        "else":{
+            "properties":{"expectedExpansionState":{"not":{}}},
+            "if":{"required":["condition"], "properties":{"condition":{"const":"dom_value_equals"}}},
+            "then":{"required":["expectedValue"]},
+            "else":{"properties":{"expectedValue":{"not":{}}}}
+        }
     }));
     schema.insert("else".into(), Value::Object(prior));
 }
@@ -739,7 +747,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.waitFor",
             title: "Wait For Condition",
-            description: "Observe a condition without activating a window. Frame waits retain sampled wake/state/session evidence across captures; beforeCapture and afterCapture retain the baseline and latest capture, including failures. A baseline alone does not complete a comparison. Frame, text and image waits check the original top-level handle, thread and process before and after each capture. Missing or changed identity ends the wait with target_not_found and visualTargetIdentityPhase. frame_changed keeps its baseline and skips route changes (routeMismatchCount) and WGC frames older than the latest usable composition time seen in this wait (olderCompositionCount). Fixed-window text and image waits also skip older WGC frames before recognition and count them in olderCompositionCount. Missing times and route changes do not reset this bound. If the latest fixed-window text or image sample is incomplete, lastCompletedVisualObservation summarizes the last completed read when available. It cannot satisfy the wait. Frame and fixed-window visual waits report wgcCursorSettingFailureCount and lastWgcCursorSettingError across samples. wgcErrorCount counts samples with a wgcError string, including successful PrintWindow fallbacks. lastWgcError retains the latest such error after recovery. Optional sessionId reuses a live native UIA target subscription for uia_present/uia_absent/uia_toggle_state/uia_expansion_state/uia_range_value/uia_value_equals/uia_enabled/uia_disabled/uia_onscreen/uia_offscreen/uia_selected/uia_unselected; signals trigger independent condition reads with bounded periodic rechecks and do not consume events. Default is interval polling. UIA state waits resolve the query afresh and read CurrentToggleState, GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true), IsEnabled, IsOffscreen or SelectionItem.IsSelected without wake, capture or input. uia_value_equals and dom_value_equals require and accept expectedValue, a string of at most 16384 Unicode scalar values including empty or whitespace-only values. UIA value comparison requires a window or native session and a control selector, confirmed IsPassword=false, ValuePattern and strict VT_BSTR from GetCurrentPropertyValueEx(Value.Value, true). Comparison is exact, preserving case, whitespace and Unicode without normalization. A failed read is not an empty string. Only valueMatches and valueObservation diagnostics are returned; rawState is null and actual/expected text is omitted. Matching verifies a sampled condition only, not an action or cause. No input, focus, capture or fallback is performed. Range-value waits require RangeValuePattern, read a finite RangeValue.Value within at least one inclusive minimumRangeValue/maximumRangeValue bound, and report rangeValue plus rangeValueObservation. Values are not normalized to percentages. Expansion-state waits require ExpandCollapsePattern, accept VT_I4 only, ignore UIA default values and never invoke Expand or Collapse. These waits and window-scoped uia_present/uia_absent pin the top-level handle, thread and process on the first read. A changed or lost identity before or after a search cannot confirm presence or absence. See uiaStateIdentityPhase and uiaStateIdentityMatched. Matching state sets conditionVerified=true with verified=false, dispatched=false and visualChangeObserved=null; it does not verify an action, establish cause or rewrite an earlier click receipt. Cancellation/errors do not fall back. Absence requires a completed negative read; conditionVerified does not verify an action or cause. Same-connection stdio stop is queued; TTL or concurrent same-Runtime stop can cancel.",
+            description: "Observe a condition without activating a window. Frame waits retain sampled wake/state/session evidence across captures; beforeCapture and afterCapture retain the baseline and latest capture, including failures. A baseline alone does not complete a comparison. Frame, text and image waits check the original top-level handle, thread and process before and after each capture. Missing or changed identity ends the wait with target_not_found and visualTargetIdentityPhase. frame_changed keeps its baseline and skips route changes (routeMismatchCount) and WGC frames older than the latest usable composition time seen in this wait (olderCompositionCount). Fixed-window text and image waits also skip older WGC frames before recognition and count them in olderCompositionCount. Missing times and route changes do not reset this bound. If the latest fixed-window text or image sample is incomplete, lastCompletedVisualObservation summarizes the last completed read when available. It cannot satisfy the wait. Frame and fixed-window visual waits report wgcCursorSettingFailureCount and lastWgcCursorSettingError across samples. wgcErrorCount counts samples with a wgcError string, including successful PrintWindow fallbacks. lastWgcError retains the latest such error after recovery. Optional sessionId reuses a live native UIA target subscription for uia_present/uia_absent/uia_toggle_state/uia_expansion_state/uia_range_value/uia_value_equals/uia_enabled/uia_disabled/uia_onscreen/uia_offscreen/uia_selected/uia_unselected; signals trigger independent condition reads with bounded periodic rechecks and do not consume events. Default is interval polling. UIA state waits resolve the query afresh and read CurrentToggleState, GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true), IsEnabled, IsOffscreen or SelectionItem.IsSelected without wake, capture or input. uia_value_equals and dom_value_equals require and accept expectedValue, a string of at most 16384 Unicode scalar values including empty or whitespace-only values. UIA value comparison requires a window or native session and a control selector, confirmed IsPassword=false, ValuePattern and strict VT_BSTR from GetCurrentPropertyValueEx(Value.Value, true). Comparison is exact, preserving case, whitespace and Unicode without normalization. A failed read is not an empty string. Only valueMatches and valueObservation diagnostics are returned; rawState is null and actual/expected text is omitted. Matching verifies a sampled condition only, not an action or cause. No input, focus, capture or fallback is performed. Range-value waits require RangeValuePattern, read a finite RangeValue.Value within at least one inclusive minimumRangeValue/maximumRangeValue bound, and report rangeValue plus rangeValueObservation. Values are not normalized to percentages. UIA expansion-state waits require ExpandCollapsePattern, accept VT_I4 only, ignore UIA default values and never invoke Expand or Collapse. dom_expansion_state instead accepts expectedExpansionState=expanded/collapsed and a DOM query only: native HTMLDetailsElement.open takes priority over exact aria-expanded=true/false on other HTMLElements. It does not infer CSS state, expand, collapse, focus, capture or fall back. Missing elements keep waiting; unsupported, invalid, incomplete or late samples cannot match. DOM waits pin the first page endpoint and target ID, not a node or document, and reject sessionId, window scopes and native selectors. These waits and window-scoped uia_present/uia_absent pin the top-level handle, thread and process on the first read. A changed or lost identity before or after a search cannot confirm presence or absence. See uiaStateIdentityPhase and uiaStateIdentityMatched. Matching state sets conditionVerified=true with verified=false, dispatched=false and visualChangeObserved=null; it does not verify an action, establish cause or rewrite an earlier click receipt. Cancellation/errors do not fall back. Absence requires a completed negative read; conditionVerified does not verify an action or cause. Same-connection stdio stop is queued; TTL or concurrent same-Runtime stop can cancel.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -754,7 +762,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     json!({
                         "condition": {
                             "type": "string",
-                            "description": "image_present and image_absent reuse the first decoded PNG for this wait. A new wait reads the template again. Template input and decoding failures return minimizedWakeAttempted=false, captureAttempted=false and conditionVerified=false. For window_present and window_absent, enumerationComplete does not guarantee searchComplete. A complete search reports windowMatchCount. Only a complete window_present match with windowMatchCount=1 can supply windowFromStep. If no definite match exists and a remaining candidate lacks a required field, return conditionVerified=false with window_title_unavailable, window_class_name_unavailable, window_process_name_unavailable or window_process_id_unavailable. uia_toggle_state, uia_expansion_state, uia_range_value, uia_value_equals, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected and uia_unselected require an explicit windowHandleHash, query.windowHandleHash or native session window. uia_value_equals and dom_value_equals require and accept expectedValue, a string of at most 16384 Unicode scalar values including empty or whitespace-only values. UIA value comparison requires a window or native session and a control selector, confirmed IsPassword=false, ValuePattern and strict VT_BSTR from GetCurrentPropertyValueEx(Value.Value, true). Comparison is exact, preserving case, whitespace and Unicode without normalization. A failed read is not an empty string. Only valueMatches and valueObservation diagnostics are returned; rawState is null and actual/expected text is omitted. Matching verifies a sampled condition only, not an action or cause. No input, focus, capture or fallback is performed. uia_range_value requires at least one inclusive minimumRangeValue/maximumRangeValue bound and a control selector, reads a finite RangeValue.Value and reports rangeValue and rangeValueObservation. Values are not normalized to percentages. uia_toggle_state requires expectedToggleState and reports toggleState. uia_expansion_state requires expectedExpansionState and a control selector, reads GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true) and reports expansionState (collapsed, expanded, partiallyExpanded or leafNode). uia_enabled and uia_disabled require a control selector in query and match isEnabled=true and false respectively. uia_onscreen and uia_offscreen require a control selector and match isOffscreen=false and true respectively. uia_selected and uia_unselected match isSelected=true and false respectively. This does not prove visibility or clickability. All three boolean properties require a VT_BOOL from GetCurrentPropertyValueEx with ignoreDefaultValue=true. Missing or unavailable is neither disabled, offscreen nor unselected. enabledObservation, offscreenObservation, selectedObservation, toggleStateObservation and expansionStateObservation retain method, readAttempted, readCompleted, rawState, hresult, error and elapsedMs. uiaStateIdentityScope, uiaStateIdentityPhase and uiaStateIdentityMatched retain identity evidence. Read failures, unknown states, missing TogglePattern/ExpandCollapsePattern/RangeValuePattern or identity changes end immediately without retry or fallback. A completed query finding no element or a valid nonmatching state can keep waiting; incomplete or failed reads cannot count as nonmatches. Synchronous COM can exceed the overall deadline; late matches cannot succeed.",
+                            "description": "image_present and image_absent reuse the first decoded PNG for this wait. A new wait reads the template again. Template input and decoding failures return minimizedWakeAttempted=false, captureAttempted=false and conditionVerified=false. For window_present and window_absent, enumerationComplete does not guarantee searchComplete. A complete search reports windowMatchCount. Only a complete window_present match with windowMatchCount=1 can supply windowFromStep. If no definite match exists and a remaining candidate lacks a required field, return conditionVerified=false with window_title_unavailable, window_class_name_unavailable, window_process_name_unavailable or window_process_id_unavailable. uia_toggle_state, uia_expansion_state, uia_range_value, uia_value_equals, uia_enabled, uia_disabled, uia_onscreen, uia_offscreen, uia_selected and uia_unselected require an explicit windowHandleHash, query.windowHandleHash or native session window. uia_value_equals and dom_value_equals require and accept expectedValue, a string of at most 16384 Unicode scalar values including empty or whitespace-only values. UIA value comparison requires a window or native session and a control selector, confirmed IsPassword=false, ValuePattern and strict VT_BSTR from GetCurrentPropertyValueEx(Value.Value, true). Comparison is exact, preserving case, whitespace and Unicode without normalization. A failed read is not an empty string. Only valueMatches and valueObservation diagnostics are returned; rawState is null and actual/expected text is omitted. Matching verifies a sampled condition only, not an action or cause. No input, focus, capture or fallback is performed. uia_range_value requires at least one inclusive minimumRangeValue/maximumRangeValue bound and a control selector, reads a finite RangeValue.Value and reports rangeValue and rangeValueObservation. Values are not normalized to percentages. dom_expansion_state requires expectedExpansionState=expanded/collapsed and a DOM selector/text/role query with optional page filters, without sessionId, window scope or native selectors. It samples native HTMLDetailsElement.open before exact aria-expanded=true/false on other HTMLElements without CSS inference, mutation or fallback. Missing elements keep waiting; unsupported, invalid, incomplete or late samples cannot match. uia_toggle_state requires expectedToggleState and reports toggleState. uia_expansion_state requires expectedExpansionState and a control selector, reads GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true) and reports expansionState (collapsed, expanded, partiallyExpanded or leafNode). uia_enabled and uia_disabled require a control selector in query and match isEnabled=true and false respectively. uia_onscreen and uia_offscreen require a control selector and match isOffscreen=false and true respectively. uia_selected and uia_unselected match isSelected=true and false respectively. This does not prove visibility or clickability. All three boolean properties require a VT_BOOL from GetCurrentPropertyValueEx with ignoreDefaultValue=true. Missing or unavailable is neither disabled, offscreen nor unselected. enabledObservation, offscreenObservation, selectedObservation, toggleStateObservation and expansionStateObservation retain method, readAttempted, readCompleted, rawState, hresult, error and elapsedMs. uiaStateIdentityScope, uiaStateIdentityPhase and uiaStateIdentityMatched retain identity evidence. Read failures, unknown states, missing TogglePattern/ExpandCollapsePattern/RangeValuePattern or identity changes end immediately without retry or fallback. A completed query finding no element or a valid nonmatching state can keep waiting; incomplete or failed reads cannot count as nonmatches. Synchronous COM can exceed the overall deadline; late matches cannot succeed.",
                             "enum": [
                                 "text_present", "text_absent",
                                 "image_present", "image_absent",
@@ -762,11 +770,11 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                                 "uia_present", "uia_absent", "uia_toggle_state", "uia_expansion_state", "uia_range_value", "uia_value_equals",
                                 "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected",
                                 "window_present", "window_absent",
-                                "dom_present", "dom_absent", "dom_value_equals"
+                                "dom_present", "dom_absent", "dom_value_equals", "dom_expansion_state"
                             ]
                         },
                         "expectedToggleState": { "type": "string", "enum": ["off", "on", "indeterminate"], "description": "Required only for condition=uia_toggle_state; other conditions reject this argument. A matching independent CurrentToggleState read establishes conditionVerified only and leaves the original click receipt unchanged." },
-                        "expectedExpansionState": { "type": "string", "enum": ["collapsed", "expanded", "partiallyExpanded", "leafNode"], "description": "Required only for condition=uia_expansion_state; other conditions reject this argument. Independently reads GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true). A match establishes conditionVerified only, without input, wake, capture, expansion/collapse dispatch or action replay." },
+                        "expectedExpansionState": { "type": "string", "enum": ["collapsed", "expanded", "partiallyExpanded", "leafNode"], "description": "Required only for condition=uia_expansion_state or dom_expansion_state; other conditions reject this argument. UIA independently reads GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true) and accepts all four states. DOM accepts only expanded/collapsed, using native HTMLDetailsElement.open before exact aria-expanded true/false on other HTMLElements. A match establishes conditionVerified only, without input, wake, capture, expansion/collapse dispatch or action replay." },
                         "expectedValue": {"type":"string", "maxLength":16384, "description":"Required only for uia_value_equals or dom_value_equals. Exact Unicode comparison preserves case and whitespace, including empty strings. No actual or expected text is returned."},
                         "minimumRangeValue": {"type":"number", "description":"Inclusive finite lower bound, accepted only for condition=uia_range_value. Supply at least one bound; minimumRangeValue must not exceed maximumRangeValue. No percentage normalization or tolerance is applied."},
                         "maximumRangeValue": {"type":"number", "description":"Inclusive finite upper bound, accepted only for condition=uia_range_value. Supply at least one bound; minimumRangeValue must not exceed maximumRangeValue. No percentage normalization or tolerance is applied."},
@@ -2169,6 +2177,78 @@ mod tests {
         ] {
             assert!(validate(&args).is_some(), "{args}");
         }
+    }
+
+    #[test]
+    fn dom_expansion_wait_schema_requires_two_states_and_dom_query_only() {
+        let tool = tool_by_name("observe.waitFor").unwrap();
+        let validate = |args: &Value| crate::schema_validation::validate_against_schema(args, &tool.input_schema, "$");
+        assert!(tool.input_schema["properties"]["condition"]["enum"].as_array().unwrap()
+            .contains(&json!("dom_expansion_state")));
+        let base = json!({"condition":"dom_expansion_state", "expectedExpansionState":"expanded",
+            "query":{"selector":"details","pageId":"page"}});
+        for state in ["expanded", "collapsed"] {
+            for query in [json!({"selector":"details"}), json!({"text":"Section","pageUrl":"https://example.invalid"}),
+                json!({"role":"treeitem","pageTitle":"Example"})] {
+                let mut args = base.clone();
+                args["expectedExpansionState"] = json!(state);
+                args["query"] = query;
+                assert!(validate(&args).is_none(), "{args}");
+            }
+        }
+        let mut missing = base.clone();
+        missing.as_object_mut().unwrap().remove("expectedExpansionState");
+        assert!(validate(&missing).is_some());
+        for state in [json!("partiallyExpanded"), json!("leafNode"), json!("Expanded"), json!(" expanded "),
+            json!(""), Value::Null, json!(true), json!(1)] {
+            let mut args = base.clone();
+            args["expectedExpansionState"] = state;
+            assert!(validate(&args).is_some(), "{args}");
+        }
+        for (field, value) in [("sessionId",json!("native")), ("windowHandleHash",json!("w")),
+            ("expectedToggleState",json!("on")), ("expectedValue",json!("")),
+            ("minimumRangeValue",json!(0)), ("maximumRangeValue",json!(100))] {
+            let mut args = base.clone();
+            args[field] = value;
+            assert!(validate(&args).is_some(), "{args}");
+        }
+        for query in [json!({}), json!({"selector":" "}), json!({"pageId":"page"}),
+            json!({"selector":"details","windowHandleHash":"w"}),
+            json!({"selector":"details","automationId":"tree"}),
+            json!({"selector":"details","className":"tree"}),
+            json!({"selector":"details","index":0})] {
+            let mut args = base.clone();
+            args["query"] = query;
+            assert!(validate(&args).is_some(), "{args}");
+        }
+        for mut args in [
+            json!({"condition":"dom_present","query":{"selector":"details"}}),
+            json!({"condition":"dom_absent","query":{"selector":"details"}}),
+            json!({"condition":"dom_value_equals","expectedValue":"","query":{"selector":"input"}}),
+            json!({"condition":"uia_present","query":{"windowHandleHash":"w","automationId":"tree"}}),
+            json!({"condition":"uia_enabled","query":{"windowHandleHash":"w","automationId":"tree"}}),
+            json!({"condition":"uia_toggle_state","expectedToggleState":"on","query":{"windowHandleHash":"w","automationId":"tree"}}),
+            json!({"condition":"uia_range_value","minimumRangeValue":0,"query":{"windowHandleHash":"w","automationId":"tree"}}),
+            json!({"condition":"uia_value_equals","expectedValue":"","query":{"windowHandleHash":"w","automationId":"tree"}}),
+            json!({"condition":"window_present","windowHandleHash":"w"}),
+            json!({"condition":"frame_changed","windowHandleHash":"w"}),
+        ] {
+            assert!(validate(&args).is_none(), "{args}");
+            args["expectedExpansionState"] = json!("expanded");
+            assert!(validate(&args).is_some(), "{args}");
+        }
+        // The DOM branch must not narrow the existing native four-state contract.
+        for state in ["expanded","collapsed","partiallyExpanded","leafNode"] {
+            assert!(validate(&json!({"condition":"uia_expansion_state","expectedExpansionState":state,
+                "query":{"windowHandleHash":"w","automationId":"tree"}})).is_none());
+        }
+        let automation = tool_by_name("automation.step").unwrap();
+        let mut args = json!({"resolve":{"kind":"uia","query":{"windowHandleHash":"w","automationId":"tree"}},
+            "action":{"type":"click"},"verify":{"expected":{"condition":"uia_expansion_state",
+                "expectedExpansionState":"expanded","query":{"windowHandleHash":"w","automationId":"tree"}}}});
+        assert!(crate::schema_validation::validate_against_schema(&args, &automation.input_schema, "$").is_none());
+        args["verify"]["expected"] = base;
+        assert!(crate::schema_validation::validate_against_schema(&args, &automation.input_schema, "$").is_some());
     }
 
     #[test]
