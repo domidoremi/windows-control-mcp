@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.82.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.83.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -468,6 +468,25 @@ Toggle の応答確認後に明確な反対状態を読んだ場合、10 ms 間�
 ```
 
 `window_present` 単独では確実な一致が 1 件あれば成功します。`windowFromStep` で参照した場合、複数一致または検索未完了なら待機ステップで停止し、1 件になるまでポーリングを続けません。待機レシートの `windowBindingSatisfied` と `result.evidence.searchComplete` を確認してください。`result.evidence.windowMatchCount` は検索完了時のみ返されます。
+
+### 検出したウィンドウのコントロールを列挙する
+
+`target.list` に `windowFromStep` を指定し、1 回の `workflow.run` でウィンドウとコントロールを検出します。プレビューでは検索しません。プロセス名を変更し、実行時に `dryRun` を `false` にします。
+
+```json
+{
+  "dryRun":true,
+  "evidenceLevel":"standard",
+  "steps":[
+    {"tool":"window.list","arguments":{"processName":"Editor"}},
+    {"tool":"target.list","windowFromStep":0,"arguments":{"controlType":"Button","limit":10}}
+  ]
+}
+```
+
+参照元は完全な検索で一意のウィンドウを確認する必要があります。フィルター付きの `window_present` 待機も参照できます。一覧ステップでは明示的なウィンドウハッシュ、`targetId`、セッション参照を省略します。初回成功の standard/debug 応答は `data.controlLists["1"]` に `windowHandleHash`、`controls`、`count`、ページ情報と検索状態を返します。行の `runtimeIdHash` とウィンドウハッシュを `target.resolve(kind="uia")` に渡します。行は現在のサンプルであり、キャッシュ済みターゲットではありません。各ページの `searchComplete` と `truncated` を確認し、次ページは新しい検出リクエストで取得します。
+
+要約とステップレシートは行を含みません。レシートの `controlList` はページのメタデータのみ保持します。監査と冪等キャッシュに行は保存しません。リプレイは再列挙せず、`controlLists` の代わりに履歴の `controlListSummaries` と `controlsOmitted=true` を返します。オフセットも履歴です。初回応答を失った場合、現在の行は新しい読み取りリクエストで取得します。失敗したワークフローは先行一覧を返しません。入力、フォーカス変更、選択、値の読み取り、フォールバックは追加しません。
 
 ### セッションを作成せずにコントロールを特定する
 

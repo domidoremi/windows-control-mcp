@@ -244,7 +244,7 @@ impl Runtime {
         {
             let record = CompletedIdempotencyRecord {
                 plan_id: plan_id.to_string(),
-                data: data.clone(),
+                data: workflow_replay_data(tool.name, data),
                 source_audit_id: data.get("auditId").and_then(Value::as_str).unwrap_or_default().to_string(),
             };
             let target = if tool.name == "automation.step" {
@@ -1428,6 +1428,7 @@ impl Runtime {
         let mut step_receipts = JsonObject::new();
         let mut resource_ids = JsonObject::new();
         let mut target_ids = JsonObject::new();
+        let mut control_lists = JsonObject::new();
         let mut saved_screenshots = JsonObject::new();
         let mut exec_dispatched = false;
         let mut side_effect_observed = false;
@@ -1449,6 +1450,11 @@ impl Runtime {
                 exec_dispatched = true;
             }
             record_workflow_resource(&mut resource_ids, idx, &step.tool, &step_res);
+            if ok && step.tool == "target.list"
+                && let Some(data) = step_res.get("data")
+            {
+                control_lists.insert(idx.to_string(), data.clone());
+            }
             // Return only the handle, never the target payload. Unlike cleanup IDs,
             // these process-local references do not belong in the persistent audit.
             if ok && matches!(step.tool.as_str(), "target.resolve" | "observe.waitFor")
@@ -1589,6 +1595,9 @@ impl Runtime {
         if !target_ids.is_empty() {
             data.insert("targetIds".into(), Value::Object(target_ids));
         }
+        if !control_lists.is_empty() {
+            data.insert("controlLists".into(), Value::Object(control_lists));
+        }
         if !saved_screenshots.is_empty() {
             data.insert("savedScreenshots".into(), Value::Object(saved_screenshots));
         }
@@ -1601,6 +1610,27 @@ impl Runtime {
         ev.insert("auditId".into(), audit_id);
         success(tool, started_at, data, ev)
     }
+}
+
+// A fresh workflow may return discovery rows. Keep only page metadata in its
+// process-local replay record; labels and selectors are not recovery resources.
+fn workflow_replay_data(tool: &str, data: &JsonObject) -> JsonObject {
+    data.iter().map(|(key, value)| {
+        if tool == "workflow.run" && key == "controlLists" {
+            let pages = value.as_object().into_iter().flatten().map(|(index, page)| {
+                let mut metadata = control_list_metadata(page);
+                metadata.insert("controlsOmitted".into(), json!(true));
+                (index.clone(), Value::Object(metadata))
+            }).collect();
+            ("controlListSummaries".into(), Value::Object(pages))
+        } else { (key.clone(), value.clone()) }
+    }).collect()
+}
+
+fn control_list_metadata(data: &Value) -> JsonObject {
+    data.as_object().into_iter().flatten()
+        .filter(|(key, _)| key.as_str() != "controls")
+        .map(|(key, value)| (key.clone(), value.clone())).collect()
 }
 
 // Stop at the source on failure, before any intervening steps can have side effects.
@@ -1854,6 +1884,9 @@ fn record_marked_stop(
 
 fn workflow_step_receipt(index: usize, tool: &str, result: &JsonObject) -> Value {
     let mut receipt = JsonObject::new();
+    if tool == "target.list" && let Some(data) = result.get("data") {
+        receipt.insert("controlList".into(), Value::Object(control_list_metadata(data)));
+    }
     // Preserve read progress for both explicit session IDs and step bindings.
     if matches!(tool, "observe.snapshot" | "observe.events")
         && let Some(data) = result.get("data")
@@ -2132,6 +2165,47 @@ mod tests {
     use crate::result::summarize_evidence;
 
     use super::*;
+
+    #[test]
+    fn workflow_control_lists_return_rows_only_on_fresh_standard_responses() {
+        let runtime = Runtime::new(crate::RuntimeEnv::new());
+        let workflow = crate::catalog::tool_by_name("workflow.run").unwrap();
+        let list = crate::catalog::tool_by_name("target.list").unwrap();
+        let page = runtime.target_list(&list, crate::result::now_ms(),
+            &json!({"windowHandleHash":"fixture","offset":20,"limit":1}),
+            |_, _, _, _, _| Ok((vec![json!({"name":"private label","runtimeIdHash":"selector"})],
+                json!({"searchComplete":false,"truncated":true,"truncationReason":"result_limit"}).as_object().unwrap().clone())));
+        let data = json!({"controlLists":{"1":page["data"]},"planId":"plan"}).as_object().unwrap().clone();
+        let receipt = workflow_step_receipt(1, "target.list", &page);
+        assert_eq!(receipt["controlList"]["nextOffset"], 21);
+        assert_eq!(receipt["controlList"]["count"], 1);
+        let raw = success(&workflow, crate::result::now_ms(), data.clone(),
+            workflow_run_evidence("plan", json!({"1":receipt}).as_object().unwrap().clone()));
+        for level in ["standard","debug","summary"] {
+            let view = crate::result::apply_evidence_level(raw.clone(), Some(level), None);
+            assert_eq!(view["summary"]["controlLists"]["1"]["controlsCount"], 1);
+            assert!(!serde_json::to_string(&view["summary"]).unwrap().contains("private label"));
+            assert!(!serde_json::to_string(&view["evidence"]).unwrap().contains("private label"));
+            assert_eq!(view.get("data").is_some(), level != "summary");
+        }
+        let fresh = runtime.run_idempotent_plan(&workflow, crate::result::now_ms(),
+            "control-list", "plan", false, || raw);
+        assert_eq!(fresh["data"]["controlLists"]["1"]["controls"][0]["name"], "private label");
+        {
+            let state = runtime.state.read().unwrap();
+            let CachedPlan::Completed {record,..} = state.cached_plans.values().next().unwrap() else { panic!("completed replay record") };
+            let encoded = serde_json::to_string(&record.data).unwrap();
+            assert!(!encoded.contains("private label"));
+            assert!(!encoded.contains("selector"));
+        }
+        let replay = runtime.run_idempotent_plan(&workflow, crate::result::now_ms(),
+            "control-list", "plan", true, || panic!("must not enumerate again"));
+        assert_eq!(replay["data"]["replayed"], true);
+        assert_eq!(replay["data"]["controlListSummaries"]["1"]["controlsOmitted"], true);
+        assert_eq!(replay["data"]["controlListSummaries"]["1"]["nextOffset"], 21);
+        assert!(replay["data"].get("controlLists").is_none());
+        assert_eq!(workflow_replay_data("automation.step", &data), data);
+    }
 
     #[test]
     fn window_bounds_workflow_tracks_acknowledged_and_unconfirmed_dispatch() {
@@ -2586,6 +2660,7 @@ mod tests {
             consumer("observe.waitFor", 0), consumer("observe.waitFor", 1),
             consumer("target.resolve", 0), consumer("target.resolve", 1),
             consumer("window.setBounds", 0), consumer("window.setBounds", 1),
+            consumer("target.list", 0), consumer("target.list", 1),
         ];
         let page = json!({"windows":[{"windowHandleHash":"first"}],"truncated":true});
         assert_eq!(bind_observation_windows(2, "window.list", &page, &mut pending), None);
@@ -2600,6 +2675,8 @@ mod tests {
         assert_eq!(pending[5].arguments["windowHandleHash"], "selected");
         assert_eq!(pending[7].arguments["windowHandleHash"], "selected");
         assert!(pending[8].arguments.is_empty());
+        assert_eq!(pending[9].arguments["windowHandleHash"], "selected");
+        assert!(pending[10].arguments.is_empty());
 
         let wait = json!({"condition":"window_present", "windowHandleHash":"echo", "searchComplete":true,
             "windowMatchCount":1, "window":{"windowHandleHash":"matched"}});
@@ -2615,12 +2692,14 @@ mod tests {
             assert!(pending[4].arguments.is_empty());
             assert!(pending[6].arguments.is_empty());
             assert!(pending[8].arguments.is_empty());
+            assert!(pending[10].arguments.is_empty());
         }
         assert_eq!(bind_observation_windows(1, "observe.waitFor", &wait, &mut pending), Some(true));
         assert_eq!(pending[1].arguments["windowHandleHash"], "matched");
         assert_eq!(pending[4].arguments["windowHandleHash"], "matched");
         assert_eq!(pending[6].arguments["windowHandleHash"], "matched");
         assert_eq!(pending[8].arguments["windowHandleHash"], "matched");
+        assert_eq!(pending[10].arguments["windowHandleHash"], "matched");
         assert_eq!(pending[0].arguments["windowHandleHash"], "selected");
     }
 
@@ -2686,6 +2765,47 @@ mod tests {
             assert_eq!(result["evidence"]["inputPath"], path, "{result:?}");
             assert_eq!(result["evidence"]["stepsRun"], 0);
         }
+        assert!(!dir.path().exists());
+    }
+
+    #[test]
+    fn workflow_target_list_preflights_patched_filters_without_enumerating() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-list-binding");
+        let runtime = Runtime::new(crate::RuntimeEnv::from([
+            ("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into()),
+            ("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string()),
+        ]));
+        for source in [
+            json!({"tool":"window.list","arguments":{"processId":42}}),
+            json!({"tool":"observe.waitFor","arguments":{"condition":"window_present","query":{"processId":42}}}),
+        ] {
+            let mut args = json!({"dryRun":true,"steps":[source,
+                {"tool":"target.list","windowFromStep":0,"arguments":{"controlType":"ListItem","isSelected":true,"offset":10,"limit":5}}]});
+            let preview = runtime.run_tool("workflow.run", &args);
+            assert_eq!(preview["ok"], true, "{preview:?}");
+            assert_eq!(preview["data"]["windowBindings"], json!({"1":0}));
+            for (patch, field) in [
+                (json!({"isSelected":null}), "isSelected"),
+                (json!({"offset":-1}), "offset"),
+                (json!({"limit":51}), "limit"),
+                (json!({"timeoutMs":49}), "timeoutMs"),
+                (json!({"nameExact":" "}), "nameExact"),
+                (json!({"windowHandleHash":"other"}), "windowHandleHash"),
+            ] {
+                for dry in [true,false] {
+                    args["dryRun"] = json!(dry);
+                    args["recoveryPatches"] = json!([{"stepIndex":1,"arguments":patch}]);
+                    let result = runtime.run_tool("workflow.run", &args);
+                    assert_eq!(result["error"]["code"], "validation_failed", "{result:?}");
+                    assert_eq!(result["evidence"]["inputPath"], format!("$.steps[1].arguments.{field}"));
+                    assert_eq!(result["evidence"]["stepsRun"], 0);
+                }
+            }
+        }
+        let state = runtime.state.read().unwrap();
+        assert!(state.targets.is_empty());
+        assert!(state.sessions.is_empty());
+        assert!(state.cached_plans.is_empty());
         assert!(!dir.path().exists());
     }
 

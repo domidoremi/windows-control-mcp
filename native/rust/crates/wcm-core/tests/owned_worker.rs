@@ -3643,6 +3643,7 @@ $window.Add_ContentRendered({
             assert_eq!(initial.0, 4);
             let mut env = RuntimeEnv::new();
             env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT".into(), "0".into());
+            env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
             let runtime = Runtime::new(env);
             for (name, selected) in [("Item 04",true), ("Item 03",false)] {
                 let listed = runtime.run_tool("target.list", &json!({"windowHandleHash":list_hash,
@@ -3656,6 +3657,51 @@ $window.Add_ContentRendered({
                 assert_eq!(listed["evidence"]["targetStored"], false);
                 assert_eq!(stable(), initial);
             }
+            for source in ["window.list", "observe.waitFor"] {
+                let lookup = if source == "window.list" {
+                    json!({"tool":source,"arguments":{"processId":fixture_pid,"titleExact":TITLE}})
+                } else {
+                    json!({"tool":source,"arguments":{"condition":"window_present","query":{"processId":fixture_pid,"titleExact":TITLE}}})
+                };
+                let workflow = json!({"idempotencyKey":format!("owned-discovery-{source}"),"steps":[lookup,
+                    {"tool":"target.list","windowFromStep":0,"arguments":{"controlType":"ListItem","isSelected":true,"timeoutMs":5000}},
+                    {"tool":"target.list","windowFromStep":0,"arguments":{"controlType":"ListItem","isSelected":false,"limit":1,"timeoutMs":5000}}
+                ]});
+                let fresh = runtime.run_tool("workflow.run", &workflow);
+                assert_eq!(fresh["ok"], true, "{fresh:?}");
+                let page = &fresh["data"]["controlLists"]["1"];
+                assert_eq!(page["windowHandleHash"], list_hash);
+                assert_eq!(page["searchComplete"], true);
+                assert_eq!(page["controls"][0]["name"], "Item 04");
+                assert_eq!(fresh["data"]["controlLists"]["2"]["nextOffset"], 1);
+                assert_eq!(fresh["evidence"]["stepReceipts"]["1"]["windowFromStep"], 0);
+                assert_eq!(fresh["evidence"]["stepReceipts"]["0"]["windowBindingSatisfied"], true);
+                let resolved = runtime.run_tool("target.resolve", &json!({"kind":"uia",
+                    "windowHandleHash":page["windowHandleHash"],
+                    "query":{"runtimeIdHash":page["controls"][0]["runtimeIdHash"]},
+                    "timeoutMs":5000}));
+                assert_eq!(resolved["ok"], true, "{resolved:?}");
+                let changed: Vec<u16> = "Owned discovery source renamed".encode_utf16().chain(Some(0)).collect();
+                unsafe { SetWindowTextW(hwnd, PCWSTR(changed.as_ptr())) }.unwrap();
+                let replay = runtime.run_tool("workflow.run", &workflow);
+                assert_eq!(replay["ok"], true, "{replay:?}");
+                assert_eq!(replay["data"]["replayed"], true);
+                assert_eq!(replay["evidence"]["stepsRun"], 0);
+                assert!(replay["data"].get("controlLists").is_none());
+                assert_eq!(replay["data"]["controlListSummaries"]["1"]["controlsOmitted"], true);
+                assert!(!serde_json::to_string(&replay).unwrap().contains("Item 04"));
+                let title: Vec<u16> = TITLE.encode_utf16().chain(Some(0)).collect();
+                unsafe { SetWindowTextW(hwnd, PCWSTR(title.as_ptr())) }.unwrap();
+                assert_eq!(stable(), initial);
+            }
+            let missing = runtime.run_tool("workflow.run", &json!({"steps":[
+                {"tool":"window.list","arguments":{"processId":fixture_pid,"titleExact":"Owned discovery absent window"}},
+                {"tool":"target.list","windowFromStep":0}
+            ]}));
+            assert_eq!(missing["ok"], false, "{missing:?}");
+            assert_eq!(missing["evidence"]["stepsRun"], 1);
+            assert_eq!(missing["evidence"]["stepReceipts"]["0"]["windowBindingSatisfied"], false);
+            assert_eq!(stable(), initial);
         }).join().unwrap();
         let discovery_after = SessionEndpoint::capture();
         assert_eq!(discovery_before.foreground.zip(discovery_after.foreground).map(|(a,b)| a == b), Some(true));
