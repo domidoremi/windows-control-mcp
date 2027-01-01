@@ -223,28 +223,39 @@ impl Browser {
         // Reject links/reparse points before recursively removing the owned tree.
         fn inspect(path: &Path) -> std::io::Result<()> {
             use std::os::windows::fs::MetadataExt;
-            let metadata = fs::symlink_metadata(path)?;
+            let metadata = match fs::symlink_metadata(path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            };
             if metadata.file_attributes() & 0x400 != 0 {
                 return Err(std::io::Error::other(
                     "unexpected reparse point in browser fixture",
                 ));
             }
             if metadata.is_dir() {
-                for entry in fs::read_dir(path)? {
+                let entries = match fs::read_dir(path) {
+                    Ok(entries) => entries,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(error) => return Err(error),
+                };
+                for entry in entries {
                     inspect(&entry?.path())?;
                 }
             }
             Ok(())
         }
         // Chrome teardown can leave a short-lived OS file handle after the Job
-        // reaches zero processes. Retry only sharing violations, with a bound;
+        // reaches zero processes. Profile entries can also disappear during
+        // teardown. Retry only sharing violations or disappearance, with a bound;
         // do not ignore cleanup failure or broaden the deletion scope.
         let deadline = Instant::now() + Duration::from_secs(5);
         while self.root.exists() {
             inspect(&self.root).map_err(|e| e.to_string())?;
             match fs::remove_dir_all(&self.root) {
                 Ok(()) => break,
-                Err(error) if error.raw_os_error() == Some(32) && Instant::now() < deadline => {
+                Err(error) if (error.raw_os_error() == Some(32) || error.kind() == std::io::ErrorKind::NotFound)
+                    && Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(50))
                 }
                 Err(error) => return Err(format!("{}: {error}", self.root.display())),
@@ -476,5 +487,130 @@ fn dom_read_scroll_real_browser() {
     browser.cleanup().unwrap();
     println!(
         "owned-browser-scroll-read={{\"observedCasesPassed\":5,\"unavailableCasesPassed\":5,\"staleCasePassed\":true,\"focusSelectionScrollPreserved\":true,\"jobEmpty\":true,\"profileRemoved\":true}}"
+    );
+}
+
+#[test]
+#[ignore = "requires explicit WCM_TEST_BROWSER executable and an owned headless browser"]
+fn dom_read_expansion_state_real_browser() {
+    let executable = PathBuf::from(
+        std::env::var_os("WCM_TEST_BROWSER")
+            .expect("set WCM_TEST_BROWSER to an absolute Chrome executable"),
+    );
+    let mut browser = Browser::launch(
+        &executable,
+        r#"<!doctype html><meta charset="utf-8">
+<style>html,body{margin:0;scroll-behavior:auto}#keep{position:fixed;top:0}#scrollable{margin-top:80px;width:240px;height:80px;overflow:auto}</style>
+<input id="keep"><div id="selected">synthetic-private-selection</div>
+<div id="scrollable"><div style="width:700px;height:500px">synthetic-private-scroll</div></div>
+<details id="native-closed" aria-expanded="true"><summary>synthetic-private-closed</summary><p>synthetic-private-panel</p></details>
+<details id="native-open" open="false" aria-expanded="false"><summary>synthetic-private-open</summary><p>synthetic-private-panel</p></details>
+<button id="aria-true" aria-expanded="true">synthetic-private-button</button>
+<div id="aria-false" role="treeitem" aria-expanded="false"><div style="display:block">synthetic-private-visible-child</div></div>
+<div id="aria-empty" aria-expanded=""></div><div id="aria-upper" aria-expanded="TRUE"></div>
+<div id="aria-spaces" aria-expanded=" true "></div><div id="aria-mixed" aria-expanded="mixed"></div>
+<div id="aria-missing"></div><svg id="non-html" aria-expanded="true"></svg>
+<div id="removed" aria-expanded="true"></div><div style="height:2000px"></div>
+<script>window.counts={click:0,key:0,focus:0,input:0,change:0,toggle:0,scroll:0};for(const [event,key] of [['click','click'],['keydown','key'],['focusin','focus'],['input','input'],['change','change'],['toggle','toggle'],['scroll','scroll']])document.addEventListener(event,()=>counts[key]++,true);</script>"#,
+    );
+    let endpoint = browser.endpoint();
+    let ws = browser.page_ws(&endpoint);
+    let ready = Instant::now() + Duration::from_secs(10);
+    while evaluate(&ws, "document.readyState") != "complete" {
+        assert!(Instant::now() < ready);
+        thread::sleep(Duration::from_millis(25));
+    }
+    evaluate(
+        &ws,
+        "const selection=getSelection(),range=document.createRange();range.selectNodeContents(document.querySelector('#selected'));selection.removeAllRanges();selection.addRange(range);const input=document.querySelector('#keep');input.value='synthetic-private-input';input.focus({preventScroll:true});input.setSelectionRange(2,5);const scrollable=document.querySelector('#scrollable');scrollable.scrollLeft=29;scrollable.scrollTop=47;window.scrollTo(0,60);true",
+    );
+    // Explicit fixture mutations can queue toggle/scroll events. Observe them
+    // before the baseline and after each read instead of resetting counters.
+    let settle = || {
+        let result = ws_cdp_call(
+            &ws,
+            "Runtime.evaluate",
+            json!({"expression":"new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))",
+                "returnByValue":true,"awaitPromise":true}),
+        ).unwrap();
+        assert!(result.get("exceptionDetails").is_none(), "fixture settle failed");
+        assert_eq!(result["result"]["value"], true);
+    };
+    let state = || evaluate(&ws, r#"(() => {const input=document.querySelector('#keep'),s=getSelection(),scrollable=document.querySelector('#scrollable');return {active:document.activeElement.id,counts:{...counts},inputSelection:[input.selectionStart,input.selectionEnd,input.selectionDirection],documentSelection:[s.anchorNode?.parentElement?.id,s.anchorOffset,s.focusNode?.parentElement?.id,s.focusOffset,s.toString()],windowScroll:[scrollX,scrollY],elementScroll:[scrollable.scrollLeft,scrollable.scrollTop],details:[...document.querySelectorAll('details')].map(el=>[el.id,el.open,el.getAttribute('aria-expanded')]),aria:[...document.querySelectorAll('[aria-expanded]')].map(el=>[el.id,el.getAttribute('aria-expanded')])}})()"#);
+    settle();
+    let fixture_state = state();
+    assert_eq!(fixture_state["active"], "keep");
+    assert_eq!(fixture_state["inputSelection"][0], 2);
+    assert_eq!(fixture_state["inputSelection"][1], 5);
+    assert_eq!(fixture_state["windowScroll"], json!([0, 60]));
+    assert_eq!(fixture_state["elementScroll"], json!([29, 47]));
+    let runtime = crate::runtime::Runtime::new(RuntimeEnv::from([(
+        "WINDOWS_CONTROL_MCP_DOM_CDP_URL".into(),
+        ws.clone(),
+    )]));
+    let resolve = |selector: &str| {
+        let result = runtime.run_tool(
+            "target.resolve",
+            &json!({"kind":"dom","query":{"selector":selector}}),
+        );
+        assert_eq!(result["ok"], true, "{result:?}");
+        result["data"]["targetId"].clone()
+    };
+    let read = |target_id: &Value, expected: Value| {
+        settle();
+        let before = state();
+        let result = runtime.run_tool(
+            "target.read",
+            &json!({"targetId":target_id,"timeoutMs":2500,"evidenceLevel":"standard"}),
+        );
+        assert_eq!(result["ok"], true, "{result:?}");
+        assert_eq!(result["data"]["expansionState"], expected, "{result:?}");
+        assert_eq!(result["data"]["dispatched"], false);
+        assert_eq!(result["data"]["verified"], false);
+        settle();
+        assert_eq!(state(), before);
+    };
+    for (selector, expected) in [
+        ("#native-closed", Some("collapsed")),
+        ("#native-open", Some("expanded")),
+        ("#aria-true", Some("expanded")),
+        ("#aria-false", Some("collapsed")),
+        ("#aria-empty", None), ("#aria-upper", None),
+        ("#aria-spaces", None), ("#aria-mixed", None),
+        ("#aria-missing", None), ("#non-html", None),
+    ] {
+        read(&resolve(selector), json!(expected));
+    }
+    let details = resolve("#native-closed");
+    for (open, expected) in [(true, "expanded"), (false, "collapsed")] {
+        evaluate(&ws, &format!("document.querySelector('#native-closed').open={open};true"));
+        read(&details, json!(expected));
+    }
+    let aria = resolve("#aria-true");
+    for (value, expected) in [(Some("false"), Some("collapsed")),
+        (Some("invalid"), None), (None, None), (Some("true"), Some("expanded"))] {
+        evaluate(&ws, &match value {
+            Some(value) => format!("document.querySelector('#aria-true').setAttribute('aria-expanded',{});true", json!(value)),
+            None => "document.querySelector('#aria-true').removeAttribute('aria-expanded');true".into(),
+        });
+        read(&aria, json!(expected));
+    }
+    let removed = resolve("#removed");
+    evaluate(&ws, "document.querySelector('#removed').remove();true");
+    settle();
+    let before = state();
+    let result = runtime.run_tool(
+        "target.read",
+        &json!({"targetId":removed,"timeoutMs":2500,"evidenceLevel":"standard"}),
+    );
+    assert_eq!(result["error"]["code"], "stale_target");
+    for section in ["data", "evidence"] {
+        assert!(result.get(section).and_then(|section| section.get("expansionState")).is_none());
+    }
+    settle();
+    assert_eq!(state(), before);
+    browser.cleanup().unwrap();
+    println!(
+        "owned-browser-expansion-read={{\"initialCasesPassed\":10,\"liveChangesPassed\":6,\"staleCasePassed\":true,\"focusSelectionScrollEventsPreserved\":true,\"jobEmpty\":true,\"profileRemoved\":true}}"
     );
 }

@@ -1900,6 +1900,7 @@ pub fn dom_read(
     'hidden', 'range', 'color', 'checkbox', 'radio', 'file',
     'submit', 'image', 'reset', 'button'
   ].includes(el.type);
+  const ariaExpanded = el instanceof HTMLElement ? el.getAttribute('aria-expanded') : null;
   const sample = {{
     found: true,
     isEnabled: disabled || enabled ? !disabled : null,
@@ -1907,6 +1908,8 @@ pub fn dom_read(
     isSelected: el instanceof HTMLOptionElement ? el.selected : null,
     toggleState: input && ['checkbox', 'radio'].includes(el.type)
       ? (el.type === 'checkbox' && el.indeterminate ? 'indeterminate' : el.checked ? 'on' : 'off') : null,
+    expansionState: el instanceof HTMLDetailsElement ? (el.open ? 'expanded' : 'collapsed')
+      : ariaExpanded === 'true' ? 'expanded' : ariaExpanded === 'false' ? 'collapsed' : null,
     valueObservation: 'not_requested', valueReadAttempted: false, value: null,
     textObservation: 'not_requested', textReadAttempted: false, text: null,
     textReturnedChars: null, textTruncated: null, textScanComplete: null, textExaminedNodes: 0,
@@ -2052,7 +2055,9 @@ pub fn dom_read(
     let nullable_bool = |key: &str| sample.get(key).is_some_and(|value| value.is_null() || value.is_boolean());
     let toggle_valid = sample.get("toggleState").is_some_and(|value| value.is_null()
         || matches!(value.as_str(), Some("on" | "off" | "indeterminate")));
-    if !["isEnabled", "isReadOnly", "isSelected"].iter().all(|key| nullable_bool(key)) || !toggle_valid {
+    let expansion_valid = sample.get("expansionState").is_some_and(|value| value.is_null()
+        || matches!(value.as_str(), Some("expanded" | "collapsed")));
+    if !["isEnabled", "isReadOnly", "isSelected"].iter().all(|key| nullable_bool(key)) || !toggle_valid || !expansion_valid {
         return Err(dom_read_error("provider_unavailable", "dom_read_response_invalid", &out));
     }
     let observation = sample.get("valueObservation").and_then(Value::as_str);
@@ -2074,11 +2079,10 @@ pub fn dom_read(
     }
     attach_dom_read_text(&mut out, sample, include_text, max_chars)?;
     attach_dom_read_scroll(&mut out, sample, include_scroll)?;
-    for key in ["isEnabled", "isReadOnly", "isSelected", "toggleState", "valueObservation", "valueReadAttempted"] {
+    for key in ["isEnabled", "isReadOnly", "isSelected", "toggleState", "expansionState", "valueObservation", "valueReadAttempted"] {
         out.insert(key.into(), sample[key].clone());
     }
     out.insert("isOffscreen".into(), Value::Null);
-    out.insert("expansionState".into(), Value::Null);
     out.insert("valueLength".into(), Value::Null);
     out.insert("valueTruncated".into(), Value::Null);
     if let Some(value) = value.and_then(Value::as_str) {
@@ -4920,13 +4924,57 @@ mod tests {
     fn dom_read_sample(observation: &str, attempted: bool, value: Value) -> Value {
         json!({
             "found": true, "isEnabled": true, "isReadOnly": false,
-            "isSelected": null, "toggleState": null,
+            "isSelected": null, "toggleState": null, "expansionState": null,
             "valueObservation": observation, "valueReadAttempted": attempted, "value": value
         })
     }
 
     fn dom_read_response(sample: Value) -> Value {
         json!({"result": {"type": "object", "value": sample}})
+    }
+
+    #[test]
+    fn dom_read_expansion_state_accepts_only_bounded_live_states_without_actions() {
+        for state in [Value::Null, json!("expanded"), json!("collapsed")] {
+            let mut sample = dom_read_sample("not_requested", false, Value::Null);
+            sample["expansionState"] = state.clone();
+            let mock = MockCdp::start(vec![Some(dom_read_response(sample))]);
+            let out = dom_read(&mock.target, false, false, false, 4096, 1000).unwrap();
+            assert_eq!(out["expansionState"], state);
+            assert_eq!(out["dispatched"], false);
+            assert_eq!(out["verified"], false);
+            let requests = mock.finish();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0]["method"], "Runtime.evaluate");
+            let script = requests[0]["params"]["expression"].as_str().unwrap();
+            for expected in ["el instanceof HTMLDetailsElement", "el.open ? 'expanded' : 'collapsed'",
+                "el instanceof HTMLElement", "el.getAttribute('aria-expanded')", "ariaExpanded === 'true'", "ariaExpanded === 'false'"] {
+                assert!(script.contains(expected), "{expected}");
+            }
+            for forbidden in [".click(", ".focus(", ".scrollIntoView(", "dispatchEvent",
+                ".setAttribute(", "el.open =", ".toggleAttribute(", "Input."] {
+                assert!(!script.contains(forbidden), "{forbidden}");
+            }
+        }
+        for invalid in [json!(true), json!(1), json!([]), json!({}), json!("leafNode"),
+            json!("partiallyExpanded"), json!("Expanded"), json!("synthetic-private-expanded")] {
+            let mut sample = dom_read_sample("observed", true, json!("synthetic-private-value"));
+            sample["expansionState"] = invalid;
+            let mock = MockCdp::start(vec![Some(dom_read_response(sample))]);
+            let error = dom_read(&mock.target, true, false, false, 4096, 1000).unwrap_err();
+            assert_eq!(error.payload["degradedReason"], "dom_read_response_invalid");
+            assert!(!error.payload.contains_key("expansionState"));
+            assert!(!error.payload.contains_key("values"));
+            assert!(!serde_json::to_string(&error.payload).unwrap().contains("synthetic-private"));
+            assert_eq!(mock.finish().len(), 1);
+        }
+        let mut missing = dom_read_sample("not_requested", false, Value::Null);
+        missing.as_object_mut().unwrap().remove("expansionState");
+        let mock = MockCdp::start(vec![Some(dom_read_response(missing))]);
+        let error = dom_read(&mock.target, false, false, false, 4096, 1000).unwrap_err();
+        assert_eq!(error.payload["degradedReason"], "dom_read_response_invalid");
+        assert!(!error.payload.contains_key("expansionState"));
+        assert_eq!(mock.finish().len(), 1);
     }
 
     fn dom_scroll_sample(observation: &str, attempted: bool, scroll: Value) -> Value {
@@ -5146,6 +5194,7 @@ mod tests {
         out.insert("isReadOnly".into(), json!(false));
         out.insert("isSelected".into(), json!(true));
         out.insert("toggleState".into(), json!("on"));
+        out.insert("expansionState".into(), json!("expanded"));
         let error = dom_read_complete(out, CdpDeadline::new(Duration::ZERO)).unwrap_err();
         assert_eq!(error.code, "provider_unavailable");
         assert_eq!(error.payload["degradedReason"], "dom_read_deadline_exceeded");
@@ -8275,6 +8324,8 @@ mod tests {
         let hit = json!({"result":{"value":{"tagName":if include_text { "DIV" } else { "INPUT" }}}});
         let mut sample = if include_text { dom_text_sample(private_value, false) }
             else { dom_read_sample("observed", true, json!(private_value)) };
+        let expansion = if include_text { "expanded" } else { "collapsed" };
+        sample["expansionState"] = json!(expansion);
         if include_text {
             sample.as_object_mut().unwrap().extend(json!({
                 "scrollObservation":"observed","scrollReadAttempted":true,"scroll":dom_scroll_metrics()
@@ -8310,6 +8361,8 @@ mod tests {
 
         assert_eq!(read["ok"], true, "{read:?}");
         assert_eq!(read["data"][content_key], json!([{"text":private_value}]));
+        assert_eq!(read["data"]["expansionState"], expansion);
+        assert_eq!(read["evidence"]["expansionState"], expansion);
         if include_text {
             assert_eq!(read["data"]["scrollValues"][0]["scrollTop"],63.125);
         }
@@ -8325,6 +8378,7 @@ mod tests {
             assert!(!serde_json::to_string(&view["evidence"]).unwrap().contains(private_value));
         }
         let summary = crate::result::apply_evidence_level(read, Some("summary"), None);
+        assert_eq!(summary["summary"]["expansionState"], expansion);
         assert_eq!(summary["summary"][if include_text { "textsCount" } else { "valuesCount" }], 1);
         assert!(!serde_json::to_string(&summary).unwrap().contains(private_value));
         assert!(!serde_json::to_string(&summary).unwrap().contains("63.125"));
@@ -8334,6 +8388,7 @@ mod tests {
         let receipts = &workflow["evidence"]["stepReceipts"];
         assert_eq!(receipts["0"]["targetBindingSatisfied"], true);
         assert_eq!(receipts["1"]["targetFromStep"], 0);
+        assert_eq!(receipts["1"]["result"]["evidence"]["expansionState"], expansion);
         assert_eq!(receipts["1"]["result"]["evidence"][if include_text { "textObservation" } else { "valueObservation" }], "observed");
         assert_eq!(receipts["1"]["result"]["evidence"][if include_text { "textReadAttempted" } else { "valueReadAttempted" }], true);
         assert_eq!(receipts["1"]["result"]["evidence"][if include_text { "textReturnedChars" } else { "valueLength" }], private_value.chars().count());
@@ -8341,6 +8396,7 @@ mod tests {
         assert_eq!(replay["ok"], true, "{replay:?}");
         assert_eq!(replay["evidence"]["replayed"], true);
         assert_eq!(replay["evidence"]["stepsRun"], 0);
+        assert!(replay["evidence"].get("stepReceipts").is_none());
         for result in [workflow, replay] {
             assert!(!serde_json::to_string(&result).unwrap().contains(private_value));
             assert!(!serde_json::to_string(&result).unwrap().contains("63.125"));
