@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.66.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.66.1](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -209,7 +209,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 对已定位且限定窗口的 UIA 目标，向 `target.read` 传入 `{"targetId":"<targetId>","includeRangeValue":true,"evidenceLevel":"standard"}`，独立启用 RangeValuePattern 读取，不设值，不回退到文本、OCR 或输入。可用时 `supportedPatterns` 包含 `RangeValue`。
 
-样本仅返回在 `data.rangeValues[0]`，含 `value`、`minimum`、`maximum`、`smallChange`、`largeChange` 和 `isReadOnly`。失败、不支持或非有限数属性为 `null`，保留零、负数和小数。`rangeValueObservation=observed` 仅表示至少一项属性读取成功，不代表全部已知，也不代表顺序读取是原子快照；全部不可读时为 `read_failed`，缺少模式时为 `unsupported_pattern`。
+样本仅返回在 `data.rangeValues[0]`，含 `value`、`minimum`、`maximum`、`smallChange`、`largeChange` 和 `isReadOnly`。失败、不支持或非有限数属性为 `null`，保留零、负数和小数。读取使用 `GetCurrentPropertyValueEx(..., true)` 并严格检查数值/布尔类型，不接受 UIA 默认值替代。写入前置检查及读回遵循相同规则：未知边界阻止 setter，后值不可用时不能确认设零请求。`rangeValueObservation=observed` 仅表示至少一项属性读取成功，不代表全部已知，也不代表顺序读取是原子快照；全部不可读时为 `read_failed`，缺少模式时为 `unsupported_pattern`。
 
 `includeRangeValue` 默认 `false`；`rangeValueReadAttempted` 在进入首个范围属性 getter 前保持 false。受保护或保护状态未知时不采样。身份丢失会丢弃全部样本，保留尝试标记。evidence、默认摘要、工作流回执及重放均不含数值样本，直接获取样本须用 standard/debug。`includeValue`、`includeText` 仍为独立选项。
 

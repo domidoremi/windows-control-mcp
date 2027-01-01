@@ -93,7 +93,10 @@ mod imp {
         UIA_ScrollPatternId, UIA_ScrollItemPatternId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
         UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
         UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
-        UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_RangeValuePatternId, UIA_RangeValueValuePropertyId, UIA_WindowControlTypeId,
+        UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_RangeValuePatternId, UIA_RangeValueValuePropertyId,
+        UIA_RangeValueMinimumPropertyId, UIA_RangeValueMaximumPropertyId,
+        UIA_RangeValueSmallChangePropertyId, UIA_RangeValueLargeChangePropertyId,
+        UIA_RangeValueIsReadOnlyPropertyId, UIA_WindowControlTypeId,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     use windows::core::{BSTR, Interface};
@@ -304,6 +307,16 @@ mod imp {
 
     fn control_flag(el: &IUIAutomationElement, property: UIA_PROPERTY_ID) -> Option<bool> {
         unsafe { el.GetCurrentPropertyValueEx(property, true) }.ok().and_then(strict_bool)
+    }
+
+    fn strict_range_number(value: &VARIANT) -> Option<f64> {
+        (value.vt() == VT_R8).then(|| f64::try_from(value).ok()).flatten()
+            .filter(|value| value.is_finite())
+    }
+
+    fn range_number(el: &IUIAutomationElement, property: UIA_PROPERTY_ID) -> Option<f64> {
+        // Typed RangeValue getters can substitute UIA defaults when the provider fails.
+        unsafe { el.GetCurrentPropertyValueEx(property, true) }.ok().as_ref().and_then(strict_range_number)
     }
 
     fn element_to_target(
@@ -1630,8 +1643,7 @@ mod imp {
             let value = result.map_err(|error| self.failed(
                 "GetCurrentPropertyValueEx(RangeValue.Value, true)", error,
             ))?;
-            let value = (value.vt() == VT_R8).then(|| f64::try_from(&value).ok()).flatten()
-                .filter(|value| value.is_finite());
+            let value = strict_range_number(&value);
             let Some(value) = value else {
                 let message = "UIA RangeValue.Value is unsupported or did not return a finite VT_R8.";
                 self.error = Some(message.into());
@@ -2511,16 +2523,16 @@ mod imp {
         }, || {
             prepare_range_value_write(
                 unsafe { el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok(), || {
-                    let read_only = unsafe { pattern.CurrentIsReadOnly() }.ok().map(|value| value.as_bool());
-                    let minimum = unsafe { pattern.CurrentMinimum() }.ok();
-                    let maximum = unsafe { pattern.CurrentMaximum() }.ok();
+                    let read_only = control_flag(&el, UIA_RangeValueIsReadOnlyPropertyId);
+                    let minimum = range_number(&el, UIA_RangeValueMinimumPropertyId);
+                    let maximum = range_number(&el, UIA_RangeValueMaximumPropertyId);
                     validate_range_value_write(value, read_only, minimum, maximum)?;
-                    Ok(range_value_number(unsafe { pattern.CurrentValue() }.ok()))
+                    Ok(range_value_number(range_number(&el, UIA_RangeValueValuePropertyId)))
                 },
             )
         }, || {
             require_unprotected(unsafe { el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok())?;
-            range_value_number(unsafe { pattern.CurrentValue() }.ok())
+            range_value_number(range_number(&el, UIA_RangeValueValuePropertyId))
         }, || {
             unsafe { pattern.SetValue(value) }.map_err(|error| uia_error(
                 "provider_unavailable", format!("RangeValuePattern.SetValue failed: {:?}", error.code()), "setRangeValue",
@@ -2602,10 +2614,6 @@ mod imp {
                 out.insert("textTruncated".into(), Value::Null);
             }
         }
-    }
-
-    fn finite_range_number(value: Option<f64>) -> Value {
-        json!(value.filter(|value| value.is_finite()))
     }
 
     fn attach_read_range_value(
@@ -2798,17 +2806,17 @@ mod imp {
             attach_read_range_value(&mut out, include_range_value, || {
                 sample_range_value(
                     unsafe { el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok(), || {
-                        let pattern = unsafe {
+                        let _pattern = unsafe {
                             el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
                         }.map_err(|_| "unsupported_pattern")?;
                         range_value_read_attempted = true;
                         Ok(JsonObject::from_iter([
-                            ("value".into(), finite_range_number(unsafe { pattern.CurrentValue() }.ok())),
-                            ("minimum".into(), finite_range_number(unsafe { pattern.CurrentMinimum() }.ok())),
-                            ("maximum".into(), finite_range_number(unsafe { pattern.CurrentMaximum() }.ok())),
-                            ("smallChange".into(), finite_range_number(unsafe { pattern.CurrentSmallChange() }.ok())),
-                            ("largeChange".into(), finite_range_number(unsafe { pattern.CurrentLargeChange() }.ok())),
-                            ("isReadOnly".into(), json!(unsafe { pattern.CurrentIsReadOnly() }.ok().map(|value| value.as_bool()))),
+                            ("value".into(), json!(range_number(el, UIA_RangeValueValuePropertyId))),
+                            ("minimum".into(), json!(range_number(el, UIA_RangeValueMinimumPropertyId))),
+                            ("maximum".into(), json!(range_number(el, UIA_RangeValueMaximumPropertyId))),
+                            ("smallChange".into(), json!(range_number(el, UIA_RangeValueSmallChangePropertyId))),
+                            ("largeChange".into(), json!(range_number(el, UIA_RangeValueLargeChangePropertyId))),
+                            ("isReadOnly".into(), json!(control_flag(el, UIA_RangeValueIsReadOnlyPropertyId))),
                         ]))
                     },
                 )
@@ -3358,11 +3366,13 @@ mod imp {
             attach_read_range_value(&mut out, false, || panic!("unrequested numeric getter"));
             assert_eq!(out["rangeValueObservation"], "not_requested");
             assert!(!out.contains_key("rangeValues"));
-            for value in [None, Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY)] {
-                assert_eq!(finite_range_number(value), Value::Null);
+            for value in [VARIANT::default(), VARIANT::from(false), VARIANT::from(0_i32),
+                VARIANT::from(0_f32), VARIANT::from("0"), VARIANT::from(f64::NAN),
+                VARIANT::from(f64::INFINITY), VARIANT::from(f64::NEG_INFINITY)] {
+                assert_eq!(strict_range_number(&value), None);
             }
             for value in [0.0, -23.75, f64::MIN_POSITIVE, f64::MAX] {
-                assert_eq!(finite_range_number(Some(value)).as_f64(), Some(value));
+                assert_eq!(strict_range_number(&VARIANT::from(value)), Some(value));
             }
             let sample = json!({"value":-23.75,"minimum":-40.0,"maximum":100.0,
                 "smallChange":null,"largeChange":10.0,"isReadOnly":false}).as_object().unwrap().clone();
