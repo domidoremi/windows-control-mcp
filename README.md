@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.68.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.69.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -206,6 +206,22 @@ The read re-finds the control and checks its window and runtime identity before 
 To read a document, explicitly pass `{"targetId":"<targetId>","includeText":true,"maxChars":4096,"evidenceLevel":"standard"}`. `includeText` defaults to `false` and is independent of `includeValue`. It reads only TextPattern `DocumentRange`, after confirming the control is unprotected, and returns the sample in `data.texts[0].text`. `textObservation` reports `not_requested`, `observed`, `unsupported_pattern`, `protected_control`, `protection_unknown` or `read_failed`. `textReadAttempted` marks entry into DocumentRange reading. Unsupported patterns do not fall back to another text source.
 
 `textReturnedChars` counts returned Unicode scalars; `textTruncated` marks a sample longer than `maxChars`. Both are `null` when no sample was obtained. The provider receives a finite UTF-16 budget with an extra-scalar probe; no full document length is reported. An observed empty document returns `""`. Text remains absent from summaries, evidence and workflow/replay receipts. DocumentRange may omit auxiliary content such as headers, footnotes and annotations.
+
+### Discover DOM candidates
+
+Enable the DOM provider with `WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER=1` or an automation profile that includes it, and configure a loopback CDP endpoint. Use `dom.list` before resolving one of several similar elements:
+
+```json
+{"selector":"form input","pageId":"<pageId>","offset":0,"limit":20,"evidenceLevel":"standard"}
+```
+
+Read `data.candidates`, choose a candidate, and pass its `resolve` object unchanged to `target.resolve`. Then use the returned `targetId` with `target.read` or `action.interact`. Candidates report a zero-based filtered `index`, tag/type, explicit role and enabled/read-only state; they do not include field values or element text. Listing does not create cached targets, focus, click, type or capture. Candidate locators appear only in direct standard/debug data, not summaries, audit metadata or workflow receipts.
+
+At least one non-blank `selector`, `text` or `role` is required. Matching follows `dom.find`: explicit role equality and case-insensitive text substring, combined with the selector. Only the top-level document is searched. Filtering precedes pagination; `offset` accepts 0–1999 and `limit` accepts 1–50. At most 2000 selector candidates are inspected. `truncationReason="result_limit"` and `nextOffset` require an observed extra match. `scan_limit` means the scan ended before all elements were inspected and does not provide a continuation offset. `searchComplete=false` must not be interpreted as a complete empty search.
+
+Each reusable locator is an exact structural CSS path, bounded to 128 levels and 4096 bytes. Unavailable paths return `resolve=null` with `locatorUnavailableReason`. Paths identify a position, not a persistent node: list again after insertion, reordering or navigation. HTTP discovery pins each locator to the selected real `pageId`; an unfiltered direct page WebSocket uses the configured endpoint and never adds the placeholder `direct` as a page filter. Page lookup failure never selects another page as a fallback.
+
+`timeoutMs` accepts 50–5000 (default 1000). Page selection and evaluation share a client CDP I/O budget of `min(timeoutMs,2500)` milliseconds. Late results are discarded; this does not cancel browser JavaScript or impose a hard deadline on CSS evaluation.
 
 ### Read DOM form state
 

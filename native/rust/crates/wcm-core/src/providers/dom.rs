@@ -1208,6 +1208,291 @@ fn dom_find_dispatch(env: &RuntimeEnv, query: &JsonObject) -> Result<JsonObject,
     Ok(out)
 }
 
+const DOM_LIST_SCAN_LIMIT: usize = 2000;
+const DOM_LIST_LOCATOR_DEPTH: usize = 128;
+const DOM_LIST_LOCATOR_LENGTH: usize = 4096;
+
+fn dom_list_error(code: &str, reason: &str, evidence: &JsonObject) -> ProviderError {
+    let mut out = evidence.clone();
+    for key in ["candidates", "count", "nextOffset", "examinedElements", "truncationReason"] {
+        out.remove(key);
+    }
+    out.insert("searchComplete".into(), json!(false));
+    out.insert("observationCompleted".into(), json!(false));
+    out.insert("observationStatus".into(), json!("unavailable"));
+    out.insert("degradedReason".into(), json!(reason));
+    ProviderError::new(code, "DOM candidates could not be listed.", out)
+}
+
+fn dom_list_endpoint(env: &RuntimeEnv, deadline: CdpDeadline, out: &mut JsonObject) -> Option<String> {
+    for key in ["WINDOWS_CONTROL_MCP_DOM_CDP_URL", "WINDOWS_CONTROL_MCP_CDP_URL"] {
+        if let Some(value) = env.get(key).map(|value| value.trim()).filter(|value| !value.is_empty()) {
+            return Some(value.to_owned());
+        }
+    }
+    if env.get("WINDOWS_CONTROL_MCP_CDP_AUTO_DISCOVER")
+        .is_some_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes")) {
+        for port in [9222, 9223, 9229, 9333] {
+            let remaining = deadline.remaining().ok()?;
+            let probe = CdpDeadline::new(remaining.min(Duration::from_millis(150)));
+            let endpoint = format!("http://127.0.0.1:{port}");
+            let mut written = false;
+            let result = http_get_json_with_deadline(&format!("{endpoint}/json/version"), probe, &mut written);
+            if written { out.insert("cdpHttpRequestWriteAttempted".into(), json!(true)); }
+            if result.is_ok() && deadline.remaining().is_ok() { return Some(endpoint); }
+        }
+    }
+    None
+}
+
+fn dom_list_select_page(
+    env: &RuntimeEnv, query: &JsonObject, deadline: CdpDeadline, out: &mut JsonObject,
+) -> Result<(String, Option<String>), ProviderError> {
+    let endpoint = dom_list_endpoint(env, deadline, out).ok_or_else(|| dom_list_error(
+        "provider_unavailable", if deadline.remaining().is_err() { "dom_list_deadline_exceeded" }
+            else { "dom_list_endpoint_not_configured" }, out,
+    ))?;
+    out.insert("endpointConfigured".into(), json!(true));
+    if let Err(error) = parse_loopback_host_port(&endpoint) {
+        return Err(dom_list_error(&error.code, "dom_list_endpoint_invalid", out));
+    }
+    let filter = |key: &str| query.get(key).and_then(Value::as_str).unwrap_or("");
+    let (page_id, page_url, page_title) = (filter("pageId"), filter("pageUrl"), filter("pageTitle"));
+    let pages = if endpoint.starts_with("ws://") {
+        if page_id.is_empty() && page_url.is_empty() && page_title.is_empty() {
+            out.insert("pageIdentitySource".into(), json!("configured_endpoint"));
+            return Ok((endpoint, None));
+        }
+        let mut written = false;
+        let response = ws_cdp_call_inner(&endpoint, "Target.getTargetInfo", json!({}), deadline, &mut written);
+        out.insert("cdpRequestWriteAttempted".into(), json!(written));
+        let response = response.map_err(|_| dom_list_error("provider_unavailable", "dom_list_page_lookup_failed", out))?;
+        let info = &response["targetInfo"];
+        if !["targetId", "type", "url", "title"].iter().all(|key| info[*key].is_string()) {
+            return Err(dom_list_error("provider_unavailable", "dom_list_page_response_invalid", out));
+        }
+        json!([{"id":info["targetId"], "type":info["type"], "url":info["url"],
+            "title":info["title"], "webSocketDebuggerUrl":endpoint}])
+    } else {
+        let mut written = false;
+        let response = http_get_json_with_deadline(
+            &format!("{}/json/list", endpoint.trim_end_matches('/')), deadline, &mut written,
+        );
+        if written { out.insert("cdpHttpRequestWriteAttempted".into(), json!(true)); }
+        response.map_err(|_| dom_list_error("provider_unavailable", "dom_list_page_lookup_failed", out))?
+    };
+    let pages = pages.as_array().ok_or_else(||
+        dom_list_error("provider_unavailable", "dom_list_page_response_invalid", out))?;
+    for page in pages {
+        if page["type"] != "page"
+            || (!page_id.is_empty() && page["id"].as_str() != Some(page_id))
+            || (!page_url.is_empty() && !page["url"].as_str().is_some_and(|value| value.contains(page_url)))
+            || (!page_title.is_empty() && !page["title"].as_str().is_some_and(|value| value.contains(page_title))) {
+            continue;
+        }
+        let id = page["id"].as_str().filter(|value| !value.trim().is_empty());
+        let ws = page["webSocketDebuggerUrl"].as_str().filter(|value| value.starts_with("ws://"));
+        let (Some(id), Some(ws)) = (id, ws) else {
+            return Err(dom_list_error("provider_unavailable", "dom_list_page_identity_unavailable", out));
+        };
+        if parse_loopback_host_port(ws).is_err() {
+            return Err(dom_list_error("provider_unavailable", "dom_list_page_identity_unavailable", out));
+        }
+        out.insert("pageIdentitySource".into(), json!("page_id"));
+        return Ok((ws.to_owned(), Some(id.to_owned())));
+    }
+    Err(dom_list_error("target_not_found", "dom_list_page_not_found", out))
+}
+
+fn dom_list_structural_locator(selector: &str) -> Result<Option<&'static str>, ()> {
+    if selector.len() > DOM_LIST_LOCATOR_LENGTH { return Ok(Some("selector_length_limit")); }
+    let mut segments = selector.split(" > ");
+    if segments.next() != Some(":root") { return Err(()); }
+    let mut depth = 1;
+    for segment in segments {
+        depth += 1;
+        let position = segment.strip_prefix(":nth-child(").and_then(|value| value.strip_suffix(')')).ok_or(())?;
+        if position.starts_with('0') || !position.bytes().all(|value| value.is_ascii_digit())
+            || position.parse::<usize>().ok().is_none_or(|value| value == 0) { return Err(()); }
+    }
+    Ok((depth > DOM_LIST_LOCATOR_DEPTH).then_some("depth_limit"))
+}
+
+fn dom_list_complete(mut out: JsonObject, deadline: CdpDeadline) -> Result<JsonObject, ProviderError> {
+    out.insert("cdpCallElapsedMs".into(), json!(deadline.started.elapsed().as_millis()));
+    let expired = deadline.remaining().is_err();
+    out.insert("cdpCallDeadlineExceeded".into(), json!(expired));
+    if expired { return Err(dom_list_error("provider_unavailable", "dom_list_deadline_exceeded", &out)); }
+    out.insert("observationCompleted".into(), json!(true));
+    out.insert("observationStatus".into(), json!("listed"));
+    Ok(out)
+}
+
+/// Enumerate bounded metadata on one selected page without creating cached targets.
+/// CSS evaluation and DNS are not cancellable; the shared client CDP budget rejects
+/// late results, including page selection, response parsing and locator validation.
+pub fn dom_list(env: &RuntimeEnv, query: &JsonObject) -> Result<JsonObject, ProviderError> {
+    let mut out = json!({"provider":"dom", "route":"dom-script", "identitySemantics":"locator_requery",
+        "domPageMatched":false, "domEvaluateAttempted":false, "domEvaluateResultReceived":false,
+        "liveReadAttempted":false, "targetStored":false, "dispatched":false, "verified":false,
+        "captureAttempted":false, "captureProduced":false, "minimizedWakeAttempted":false,
+        "minimizedWakeApplied":false, "observationCompleted":false, "observationStatus":"unavailable",
+        "cdpRequestWriteAttempted":false, "cdpHttpRequestWriteAttempted":false,
+        "endpointConfigured":false, "searchComplete":false, "timeoutScope":"cdp_transport",
+        "scanLimit":DOM_LIST_SCAN_LIMIT}).as_object().cloned().unwrap();
+    if query.keys().any(|key| !matches!(key.as_str(), "selector" | "text" | "role" | "pageId" | "pageUrl"
+        | "pageTitle" | "offset" | "limit" | "timeoutMs"))
+        || ["selector", "text", "role", "pageId", "pageUrl", "pageTitle"].iter()
+            .any(|key| query.get(*key).is_some_and(|value| !value.is_string())) {
+        return Err(dom_list_error("validation_failed", "dom_list_arguments_invalid", &out));
+    }
+    let field = |key: &str| query.get(key).and_then(Value::as_str).unwrap_or("");
+    let (selector, text, role) = (field("selector"), field("text"), field("role"));
+    if [selector, text, role].iter().all(|value| value.trim().is_empty()) {
+        return Err(dom_list_error("validation_failed", "dom_list_locator_missing", &out));
+    }
+    let integer = |key: &str, default: usize, minimum: usize, maximum: usize| {
+        match query.get(key) {
+            None => Some(default),
+            Some(value) => value.as_f64().filter(|value| value.is_finite() && value.fract() == 0.0
+                && *value >= minimum as f64 && *value <= maximum as f64).map(|value| value as usize),
+        }
+    };
+    let (Some(offset), Some(limit), Some(timeout)) = (integer("offset", 0, 0, 1999),
+        integer("limit", 20, 1, 50), integer("timeoutMs", 1000, 50, 5000)) else {
+        return Err(dom_list_error("validation_failed", "dom_list_limits_invalid", &out));
+    };
+    out.insert("offset".into(), json!(offset));
+    out.insert("limitedTo".into(), json!(limit));
+    out.insert("requestedTimeoutMs".into(), json!(timeout));
+    out.insert("effectiveTimeoutMs".into(), json!(timeout.min(2500)));
+    let deadline = CdpDeadline::new(Duration::from_millis(timeout as u64).min(CDP_TIMEOUT));
+    out.insert("liveReadAttempted".into(), json!(true));
+    let (ws_url, page_id) = dom_list_select_page(env, query, deadline, &mut out)?;
+    out.insert("domPageMatched".into(), json!(true));
+    let expression = format!(r#"(() => {{
+  const sel = {sel}, txt = {text}, role = {role};
+  const nodes = document.querySelectorAll(sel || '*');
+  const candidates = [];
+  let examined = 0, matched = 0, more = false;
+  const preview = (value, limit) => {{
+    let result = '', count = 0;
+    for (const scalar of value) {{ if (count++ === limit) break; result += scalar; }}
+    return result;
+  }};
+  const locate = el => {{
+    const steps = [];
+    let node = el;
+    while (node !== document.documentElement) {{
+      if (!node || !node.isConnected || node.ownerDocument !== document || !node.parentElement)
+        return {{ selector: null, locatorUnavailableReason: 'detached_target' }};
+      if (steps.length >= {max_depth} - 1)
+        return {{ selector: null, locatorUnavailableReason: 'depth_limit' }};
+      let position = 1;
+      for (let sibling = node.previousElementSibling; sibling; sibling = sibling.previousElementSibling) position++;
+      steps.push(':nth-child(' + position + ')');
+      node = node.parentElement;
+    }}
+    steps.reverse();
+    const selector = ':root' + (steps.length ? ' > ' + steps.join(' > ') : '');
+    if (selector.length > {max_length}) return {{ selector: null, locatorUnavailableReason: 'selector_length_limit' }};
+    return {{ selector, locatorUnavailableReason: null }};
+  }};
+  for (let i = 0; i < nodes.length && examined < {scan_limit}; i++) {{
+    const el = nodes[i];
+    examined++;
+    if (role && (el.getAttribute('role') || '').toLowerCase() !== role.toLowerCase()) continue;
+    if (txt && !(el.innerText || el.textContent || '').toLowerCase().includes(txt.toLowerCase())) continue;
+    const index = matched++;
+    if (index < {offset}) continue;
+    if (candidates.length === {limit}) {{ more = true; break; }}
+    const input = el instanceof HTMLInputElement;
+    const textarea = el instanceof HTMLTextAreaElement;
+    const readonlyInput = input && !['hidden','range','color','checkbox','radio','file','submit','image','reset','button'].includes(el.type);
+    const disabled = el.matches(':disabled'), enabled = el.matches(':enabled');
+    candidates.push({{ index, tagName: preview(el.tagName, 128), inputType: input ? preview(el.type, 64) : null,
+      role: preview(el.getAttribute('role') || '', 128), isEnabled: disabled || enabled ? !disabled : null,
+      isReadOnly: textarea || readonlyInput ? el.readOnly : null, ...locate(el) }});
+  }}
+  const reason = more ? 'result_limit' : examined < nodes.length ? 'scan_limit' : null;
+  return {{ candidates, examinedElements: examined, totalElements: nodes.length, matchedCount: matched,
+    searchComplete: reason === null, truncated: reason !== null, truncationReason: reason }};
+}})()"#, sel=json!(selector), text=json!(text), role=json!(role), max_depth=DOM_LIST_LOCATOR_DEPTH,
+        max_length=DOM_LIST_LOCATOR_LENGTH, scan_limit=DOM_LIST_SCAN_LIMIT);
+    let mut written = false;
+    out.insert("domEvaluateAttempted".into(), json!(true));
+    let response = ws_cdp_call_inner(&ws_url, "Runtime.evaluate",
+        json!({"expression":expression, "returnByValue":true, "silent":true}), deadline, &mut written);
+    if written { out.insert("cdpRequestWriteAttempted".into(), json!(true)); }
+    let response = response.map_err(|_| dom_list_error("provider_unavailable", "dom_list_transport_failed", &out))?;
+    out.insert("domEvaluateResultReceived".into(), json!(true));
+    if response.get("exceptionDetails").is_some() {
+        return Err(dom_list_error("provider_unavailable", "dom_list_script_exception", &out));
+    }
+    let invalid = || dom_list_error("provider_unavailable", "dom_list_response_invalid", &out);
+    let sample = response.get("result").filter(|result| result["type"] == "object" && result.get("subtype").is_none())
+        .and_then(|result| result.get("value")).and_then(Value::as_object).ok_or_else(invalid)?;
+    let rows = sample.get("candidates").and_then(Value::as_array).filter(|rows| rows.len() <= limit).ok_or_else(invalid)?;
+    let examined = sample.get("examinedElements").and_then(Value::as_u64).filter(|value| *value <= DOM_LIST_SCAN_LIMIT as u64).ok_or_else(invalid)? as usize;
+    let total = sample.get("totalElements").and_then(Value::as_u64).ok_or_else(invalid)?;
+    let matched = sample.get("matchedCount").and_then(Value::as_u64).filter(|value| *value <= examined as u64).ok_or_else(invalid)? as usize;
+    let reason = sample.get("truncationReason").ok_or_else(invalid)?;
+    let extra = reason.as_str() == Some("result_limit");
+    let scan_limited = reason.as_str() == Some("scan_limit");
+    let complete = reason.is_null();
+    if !(extra || scan_limited || complete) || total < examined as u64
+        || sample.get("searchComplete").and_then(Value::as_bool) != Some(complete)
+        || sample.get("truncated").and_then(Value::as_bool) != Some(!complete)
+        || (extra && (rows.len() != limit || matched != offset + limit + 1))
+        || (scan_limited && (examined != DOM_LIST_SCAN_LIMIT || total <= examined as u64))
+        || (complete && total != examined as u64)
+        || (!extra && rows.len() != matched.saturating_sub(offset)) {
+        return Err(invalid());
+    }
+    let mut candidates = Vec::with_capacity(rows.len());
+    for (position, row) in rows.iter().enumerate() {
+        let index = row.get("index").and_then(Value::as_u64);
+        if index != Some((offset + position) as u64)
+            || !row["tagName"].as_str().is_some_and(|value| !value.is_empty() && value.chars().count() <= 128)
+            || !row["role"].as_str().is_some_and(|value| value.chars().count() <= 128)
+            || !row.get("inputType").is_some_and(|value| value.is_null()
+                || value.as_str().is_some_and(|value| value.chars().count() <= 64))
+            || !["isEnabled", "isReadOnly"].iter().all(|key| row.get(*key).is_some_and(|value| value.is_null() || value.is_boolean())) {
+            return Err(invalid());
+        }
+        let raw_selector = row.get("selector").ok_or_else(invalid)?;
+        let raw_reason = row.get("locatorUnavailableReason").ok_or_else(invalid)?;
+        let (selector, unavailable) = if let Some(selector) = raw_selector.as_str() {
+            if !raw_reason.is_null() { return Err(invalid()); }
+            let unavailable = dom_list_structural_locator(selector).map_err(|_| invalid())?;
+            (unavailable.is_none().then_some(selector), unavailable)
+        } else if raw_selector.is_null() && matches!(raw_reason.as_str(), Some("depth_limit" | "selector_length_limit" | "detached_target")) {
+            (None, raw_reason.as_str())
+        } else { return Err(invalid()); };
+        let mut candidate = JsonObject::new();
+        for key in ["index", "tagName", "inputType", "role", "isEnabled", "isReadOnly"] {
+            candidate.insert(key.into(), row[key].clone());
+        }
+        candidate.insert("locatorKind".into(), json!("structural"));
+        let resolve = selector.map(|selector| {
+            let mut query = json!({"selector":selector}).as_object().cloned().unwrap();
+            if let Some(id) = page_id.as_ref() { query.insert("pageId".into(), json!(id)); }
+            json!({"kind":"dom", "query":query})
+        });
+        candidate.insert("resolve".into(), resolve.unwrap_or(Value::Null));
+        if let Some(reason) = unavailable { candidate.insert("locatorUnavailableReason".into(), json!(reason)); }
+        candidates.push(Value::Object(candidate));
+    }
+    out.insert("count".into(), json!(candidates.len()));
+    out.insert("candidates".into(), json!(candidates));
+    out.insert("examinedElements".into(), json!(examined));
+    out.insert("searchComplete".into(), json!(complete));
+    out.insert("truncated".into(), json!(!complete));
+    out.insert("truncationReason".into(), reason.clone());
+    if extra { out.insert("nextOffset".into(), json!(offset + limit)); }
+    dom_list_complete(out, deadline)
+}
+
 fn dom_read_evidence(include_value: bool, timeout_ms: u64) -> JsonObject {
     let mut out = json!({
         "provider": "dom", "route": "dom-script",
@@ -2948,6 +3233,247 @@ mod tests {
                 let _ = worker.join();
             }
         }
+    }
+
+    fn dom_list_row(index: usize, selector: &str) -> Value {
+        json!({"index":index, "tagName":"INPUT", "inputType":"text", "role":"",
+            "isEnabled":true, "isReadOnly":false, "selector":selector, "locatorUnavailableReason":null})
+    }
+
+    fn dom_list_sample(rows: Vec<Value>, examined: usize, total: usize, matched: usize, reason: Option<&str>) -> Value {
+        json!({"result":{"type":"object", "value":{
+            "candidates":rows, "examinedElements":examined, "totalElements":total, "matchedCount":matched,
+            "searchComplete":reason.is_none(), "truncated":reason.is_some(), "truncationReason":reason
+        }}})
+    }
+
+    #[test]
+    fn dom_list_requeries_metadata_without_values_actions_or_direct_placeholder_binding() {
+        let mut row = dom_list_row(1, ":root > :nth-child(2) > :nth-child(2)");
+        row["value"] = json!("synthetic-private-list-value");
+        row["text"] = json!("synthetic-private-list-label");
+        row["resolve"] = json!({"targetId":"must-not-copy"});
+        let mock = MockCdp::start(vec![Some(dom_list_sample(vec![row], 3, 3, 2, None))]);
+        let out = dom_list(&direct_page_env(&mock), json!({
+            "selector":"#form input", "text":"label", "role":"textbox", "offset":1, "timeoutMs":5000
+        }).as_object().unwrap()).unwrap();
+        assert_eq!(out["count"], 1);
+        assert_eq!(out["offset"], 1);
+        assert_eq!(out["limitedTo"], 20);
+        assert_eq!(out["searchComplete"], true);
+        assert_eq!(out["truncated"], false);
+        assert_eq!(out["truncationReason"], Value::Null);
+        assert!(!out.contains_key("nextOffset"));
+        assert_eq!(out["pageIdentitySource"], "configured_endpoint");
+        assert_eq!(out["effectiveTimeoutMs"], 2500);
+        assert_eq!(out["identitySemantics"], "locator_requery");
+        for key in ["targetStored", "dispatched", "verified", "captureAttempted", "captureProduced", "minimizedWakeAttempted"] {
+            assert_eq!(out[key], false, "{key}");
+        }
+        let candidate = &out["candidates"][0];
+        assert_eq!(candidate["index"], 1);
+        assert_eq!(candidate["locatorKind"], "structural");
+        assert_eq!(candidate["resolve"], json!({"kind":"dom", "query":{
+            "selector":":root > :nth-child(2) > :nth-child(2)"
+        }}));
+        let serialized = serde_json::to_string(&out).unwrap();
+        for omitted in ["synthetic-private-list-value", "synthetic-private-list-label", "must-not-copy", "targetId"] {
+            assert!(!serialized.contains(omitted), "{omitted}");
+        }
+        let requests = mock.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["method"], "Runtime.evaluate");
+        assert_eq!(requests[0]["params"]["returnByValue"], true);
+        assert_eq!(requests[0]["params"]["silent"], true);
+        let script = requests[0]["params"]["expression"].as_str().unwrap();
+        for expected in ["document.querySelectorAll(sel || '*')", "examined < 2000", "candidates.length === 20",
+            "if (index < 1)", "steps.length >= 128 - 1", "selector.length > 4096", "previousElementSibling"] {
+            assert!(script.contains(expected), "{expected}");
+        }
+        for forbidden in ["Array.from", ".value", ".click(", ".focus(", "dispatchEvent", "captureScreenshot", "el.selected ="] {
+            assert!(!script.contains(forbidden), "{forbidden}");
+        }
+    }
+
+    #[test]
+    fn dom_list_page_filters_bind_real_id_and_http_listing_never_reselects_a_different_page() {
+        let response = dom_list_sample(vec![dom_list_row(0, ":root > :nth-child(2)")], 1, 1, 1, None);
+        let mock = MockCdp::start(vec![Some(json!({"targetInfo":{
+            "type":"page", "targetId":"ABC", "url":"https://fixture.test/form", "title":"Form"
+        }})), Some(response.clone())]);
+        let out = dom_list(&direct_page_env(&mock), json!({"selector":"input", "pageTitle":"Form"}).as_object().unwrap()).unwrap();
+        assert_eq!(out["candidates"][0]["resolve"]["query"]["pageId"], "ABC");
+        let requests = mock.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["method"], "Target.getTargetInfo");
+        assert_eq!(requests[0]["params"], json!({}));
+
+        let mock = MockCdp::start(vec![Some(response)]);
+        let body = json!([
+            {"type":"page", "id":"OTHER", "url":"https://other.test", "title":"Other", "webSocketDebuggerUrl":"ws://127.0.0.1:1/not-selected"},
+            {"type":"page", "id":"ABC", "url":"https://fixture.test/form", "title":"Form", "webSocketDebuggerUrl":mock.target["wsUrl"]}
+        ]).to_string();
+        let crlf = String::from_utf8(vec![13, 10]).unwrap();
+        let wire = format!("HTTP/1.1 200 OK{crlf}Content-Length: {}{crlf}{crlf}{}", body.len(), body).into_bytes();
+        let (out, observed) = http_reply_fixture(vec![(Duration::ZERO, wire)], false, |url| {
+            let mut env = RuntimeEnv::new();
+            env.insert("WINDOWS_CONTROL_MCP_DOM_CDP_URL".into(), url.trim_end_matches("/json/list").to_owned());
+            dom_list(&env, json!({"selector":"input", "pageId":"ABC", "pageTitle":"Form", "pageUrl":"fixture.test"}).as_object().unwrap()).unwrap()
+        });
+        assert_eq!(observed["requestLine"], "GET /json/list HTTP/1.1");
+        assert_eq!(out["pageIdentitySource"], "page_id");
+        assert_eq!(out["candidates"][0]["resolve"]["query"], json!({"selector":":root > :nth-child(2)","pageId":"ABC"}));
+        assert_eq!(mock.finish().len(), 1);
+    }
+
+    #[test]
+    fn dom_list_second_candidate_resolves_reads_and_acts_through_its_structural_locator() {
+        let first = ":root > :nth-child(2) > :nth-child(1)";
+        let second = ":root > :nth-child(2) > :nth-child(2)";
+        let mock = MockCdp::start(vec![
+            Some(dom_list_sample(vec![dom_list_row(0, first), dom_list_row(1, second)], 2, 2, 2, None)),
+            Some(json!({"result":{"value":{"tagName":"INPUT"}}})),
+            Some(dom_read_response(dom_read_sample("observed", true, json!("second field")))),
+            Some(json!({"result":{"value":{"ok":true,"dispatched":true}}})),
+        ]);
+        let env = direct_page_env(&mock);
+        let listed = dom_list(&env, json!({"selector":"input"}).as_object().unwrap()).unwrap();
+        let query = listed["candidates"][1]["resolve"]["query"].as_object().unwrap();
+        let resolved = dom_find(&env, query).unwrap();
+        let target = resolved["target"].as_object().unwrap();
+        let read = dom_read(target, true, 4096, 1000).unwrap();
+        assert_eq!(read["values"], json!([{"text":"second field"}]));
+        let action = dom_action(target, "click", None, None, 1).unwrap();
+        assert_eq!(action["dispatched"], true);
+        let requests = mock.finish();
+        assert_eq!(requests.len(), 4);
+        for request in &requests[1..] {
+            assert_eq!(request["method"], "Runtime.evaluate");
+            assert!(request["params"]["expression"].as_str().unwrap().contains(&format!("const sel = {}", json!(second))));
+        }
+    }
+
+    #[test]
+    fn dom_list_page_lookup_failure_stops_before_element_evaluation() {
+        for (reply, code, reason) in [
+            (None, "provider_unavailable", "dom_list_page_lookup_failed"),
+            (Some(json!({"targetInfo":null})), "provider_unavailable", "dom_list_page_response_invalid"),
+            (Some(json!({"targetInfo":{"type":"page","targetId":"ABC","url":"https://fixture.test","title":"Other"}})),
+                "target_not_found", "dom_list_page_not_found"),
+        ] {
+            let mock = MockCdp::start(vec![reply]);
+            let error = dom_list(&direct_page_env(&mock), json!({"selector":"input","pageTitle":"Form"}).as_object().unwrap()).unwrap_err();
+            assert_eq!(error.code, code);
+            assert_eq!(error.payload["degradedReason"], reason);
+            assert_eq!(error.payload["domPageMatched"], false);
+            assert_eq!(error.payload["domEvaluateAttempted"], false);
+            assert_eq!(mock.finish().len(), 1);
+        }
+    }
+
+    #[test]
+    fn dom_list_pagination_distinguishes_confirmed_extra_match_scan_cap_and_completed_scan() {
+        for (rows, examined, total, matched, reason, offset, limit, next) in [
+            (vec![dom_list_row(0, ":root")], 3, 10, 2, Some("result_limit"), 0, 1, Some(1)),
+            (vec![dom_list_row(1998, ":root")], 2000, 3000, 1999, Some("scan_limit"), 1998, 1, None),
+            (vec![dom_list_row(1998, ":root")], 2000, 2000, 2000, Some("result_limit"), 1998, 1, Some(1999)),
+            (vec![], 2000, 3000, 0, Some("scan_limit"), 0, 20, None),
+            (vec![], 0, 0, 0, None, 0, 20, None),
+            (vec![], 4, 4, 2, None, 3, 20, None),
+            (vec![dom_list_row(1998, ":root"), dom_list_row(1999, ":root > :nth-child(1)")], 2000, 2000, 2000, None, 1998, 50, None),
+            (vec![dom_list_row(1999, ":root")], 2000, 2000, 2000, None, 1999, 1, None),
+        ] {
+            let mock = MockCdp::start(vec![Some(dom_list_sample(rows, examined, total, matched, reason))]);
+            let out = dom_list(&direct_page_env(&mock), json!({"selector":"input","offset":offset,"limit":limit}).as_object().unwrap()).unwrap();
+            assert_eq!(out.get("nextOffset"), next.map(|value| json!(value)).as_ref());
+            assert_eq!(out["searchComplete"], reason.is_none());
+            assert_eq!(out["truncationReason"], json!(reason));
+            assert_eq!(out["observationCompleted"], true);
+            assert_eq!(mock.finish().len(), 1);
+        }
+    }
+
+    #[test]
+    fn dom_list_locator_limits_never_return_truncated_or_unvalidated_selectors() {
+        let too_deep = format!(":root{}", " > :nth-child(1)".repeat(128));
+        let too_long = format!(":root{}", " > :nth-child(1234567890123456789)".repeat(128));
+        let mut rows = vec![dom_list_row(0, &too_deep), dom_list_row(1, &too_long)];
+        for reason in ["depth_limit", "selector_length_limit", "detached_target"] {
+            let mut row = dom_list_row(rows.len(), ":root");
+            row["selector"] = Value::Null;
+            row["locatorUnavailableReason"] = json!(reason);
+            rows.push(row);
+        }
+        let mock = MockCdp::start(vec![Some(dom_list_sample(rows, 5, 5, 5, None))]);
+        let out = dom_list(&direct_page_env(&mock), json!({"selector":"input"}).as_object().unwrap()).unwrap();
+        for (index, reason) in ["depth_limit", "selector_length_limit", "depth_limit", "selector_length_limit", "detached_target"].iter().enumerate() {
+            assert_eq!(out["candidates"][index]["resolve"], Value::Null);
+            assert_eq!(out["candidates"][index]["locatorUnavailableReason"], *reason);
+        }
+        assert_eq!(mock.finish().len(), 1);
+        assert_eq!(dom_list_structural_locator(":root"), Ok(None));
+        assert_eq!(dom_list_structural_locator(&format!(":root{}", " > :nth-child(1)".repeat(127))), Ok(None));
+        for selector in ["input", ":root > :nth-child(0)", ":root > :nth-child(01)", ":root > :nth-child()", ":root > input"] {
+            assert!(dom_list_structural_locator(selector).is_err(), "{selector}");
+        }
+    }
+
+    #[test]
+    fn dom_list_invalid_responses_and_transport_failures_return_stable_content_free_errors() {
+        let valid = dom_list_sample(vec![dom_list_row(0, ":root")], 1, 1, 1, None);
+        let mut invalid_index = valid.clone();
+        invalid_index["result"]["value"]["candidates"][0]["index"] = json!(1);
+        let mut invalid_metadata = valid.clone();
+        invalid_metadata["result"]["value"]["candidates"][0]["isEnabled"] = json!("synthetic-private-list-value");
+        let mut invalid_selector = valid.clone();
+        invalid_selector["result"]["value"]["candidates"][0]["selector"] = json!("synthetic-private-list-value");
+        let mut invalid_subtype = valid.clone();
+        invalid_subtype["result"]["subtype"] = json!("array");
+        let invalid_extra = dom_list_sample(vec![dom_list_row(0, ":root")], 1, 2, 1, Some("result_limit"));
+        let invalid_scan = dom_list_sample(vec![], 1, 2, 0, Some("scan_limit"));
+        for (response, reason) in [
+            (None, "dom_list_transport_failed"),
+            (Some(json!({"exceptionDetails":{"text":"synthetic-private-list-value"}})), "dom_list_script_exception"),
+            (Some(json!({"result":{"type":"object","value":null}})), "dom_list_response_invalid"),
+            (Some(json!({"result":{"type":"object","value":[]}})), "dom_list_response_invalid"),
+            (Some(invalid_index), "dom_list_response_invalid"), (Some(invalid_metadata), "dom_list_response_invalid"),
+            (Some(invalid_selector), "dom_list_response_invalid"), (Some(invalid_subtype), "dom_list_response_invalid"),
+            (Some(invalid_extra), "dom_list_response_invalid"), (Some(invalid_scan), "dom_list_response_invalid"),
+        ] {
+            let mock = MockCdp::start(vec![response]);
+            let error = dom_list(&direct_page_env(&mock), json!({"selector":"input"}).as_object().unwrap()).unwrap_err();
+            assert_eq!(error.payload["degradedReason"], reason);
+            assert_eq!(error.payload["observationCompleted"], false);
+            assert!(!serde_json::to_string(&error.payload).unwrap().contains("synthetic-private-list-value"));
+            assert!(!error.message.contains("synthetic-private-list-value"));
+            assert!(!error.payload.contains_key("candidates"));
+            assert_eq!(mock.finish().len(), 1);
+        }
+    }
+
+    #[test]
+    fn dom_list_validates_before_network_and_final_deadline_discards_candidates() {
+        let mock = MockCdp::start(vec![None]);
+        for query in [json!({}), json!({"selector":"  "}), json!({"selector":false}),
+            json!({"selector":"input","offset":-1}), json!({"selector":"input","offset":2000}),
+            json!({"selector":"input","limit":0}), json!({"selector":"input","limit":51}),
+            json!({"selector":"input","timeoutMs":49}), json!({"selector":"input","timeoutMs":5001}),
+            json!({"selector":"input","offset":0.5}), json!({"selector":"input","unknown":true})] {
+            let error = dom_list(&direct_page_env(&mock), query.as_object().unwrap()).unwrap_err();
+            assert_eq!(error.code, "validation_failed");
+            assert_eq!(error.payload["liveReadAttempted"], false);
+            assert_eq!(error.payload["cdpRequestWriteAttempted"], false);
+        }
+        assert!(mock.finish().is_empty());
+        let out = json!({"candidates":[{"resolve":{"query":{"selector":"synthetic-private-selector"}}}],
+            "count":1,"nextOffset":1,"searchComplete":true,"observationCompleted":false}).as_object().cloned().unwrap();
+        let error = dom_list_complete(out, CdpDeadline::new(Duration::ZERO)).unwrap_err();
+        assert_eq!(error.payload["degradedReason"], "dom_list_deadline_exceeded");
+        assert_eq!(error.payload["observationCompleted"], false);
+        assert_eq!(error.payload["searchComplete"], false);
+        assert!(!error.payload.contains_key("candidates"));
+        assert!(!error.payload.contains_key("nextOffset"));
+        assert!(!serde_json::to_string(&error.payload).unwrap().contains("synthetic-private-selector"));
     }
 
     fn dom_read_sample(observation: &str, attempted: bool, value: Value) -> Value {

@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.68.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.69.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -206,6 +206,22 @@ ScrollItemPattern を公開する解決済み項目には、`action.interact` �
 文書本文を読む場合は `{"targetId":"<targetId>","includeText":true,"maxChars":4096,"evidenceLevel":"standard"}` を明示します。`includeText` は既定で `false`、`includeValue` とは独立です。保護されていないと確認した後、TextPattern の `DocumentRange` のみを読み、`data.texts[0].text` に返します。`textObservation` は `not_requested`、`observed`、`unsupported_pattern`、`protected_control`、`protection_unknown`、`read_failed` を返します。`textReadAttempted` は DocumentRange 読み取りの開始を示します。未対応の場合、別の本文ソースにはフォールバックしません。
 
 `textReturnedChars` は返された Unicode スカラー数、`textTruncated` は `maxChars` を超えるサンプルの検出を示します。取得できない場合は両方とも `null` です。有限 UTF-16 予算と追加スカラーのプローブを使用し、全文長は報告しません。空文書の取得成功は `""` を返します。本文は要約、evidence、ワークフロー・リプレイのレシートには入りません。DocumentRange はヘッダー、脚注、注釈などを含まない場合があります。
+
+### DOM 候補の検出
+
+`WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER=1` または DOM を含む自動化プロファイルで provider を有効にし、ループバック CDP エンドポイントを設定します。似た要素が複数ある場合は、まず `dom.list` で候補を取得します。
+
+```json
+{"selector":"form input","pageId":"<pageId>","offset":0,"limit":20,"evidenceLevel":"standard"}
+```
+
+`data.candidates` から選んだ候補の `resolve` オブジェクトをそのまま `target.resolve` に渡し、返された `targetId` を `target.read` または `action.interact` で使用します。候補はゼロ始まりの絞り込み後 `index`、タグ/型、明示 role、有効/読み取り専用状態を返し、値や要素テキストは返しません。一覧取得はターゲットのキャッシュ、フォーカス、クリック、入力、撮影を行いません。候補ロケーターは直接の standard/debug data にのみ含まれ、要約、監査メタデータ、ワークフローレシートには残りません。
+
+空白でない `selector`、`text`、`role` のいずれかが必要です。条件は `dom.find` と同じく、明示 role の一致と大文字小文字を区別しないテキスト部分一致を selector と組み合わせます。対象はトップレベル文書のみです。絞り込み後にページ分割し、`offset` は 0–1999、`limit` は 1–50 です。selector 候補を最大 2000 個確認します。追加の一致を確認した場合のみ `truncationReason="result_limit"` と `nextOffset` を返します。`scan_limit` は未確認の要素が残ることを示し、継続オフセットは返しません。`searchComplete=false` を完全な空検索と解釈してはなりません。
+
+再利用可能なロケーターは最大 128 階層・4096 バイトの正確な構造 CSS パスです。生成できなければ `resolve=null` と `locatorUnavailableReason` を返します。パスは文書内の位置であり、ノードの同一性を保証しません。挿入、並べ替え、ナビゲーション後は再取得が必要です。HTTP 検出では実際の `pageId` を固定します。条件なしの直接 WebSocket は設定された接続先を使用し、仮の `direct` をページ条件に追加しません。ページ検索失敗時に別ページへフォールバックしません。
+
+`timeoutMs` は 50–5000、既定値 1000 です。ページ選択と評価は `min(timeoutMs,2500)` ミリ秒のクライアント CDP I/O 予算を共有し、遅延結果は破棄します。ブラウザーの JavaScript を取り消すものではなく、CSS 評価の厳密な期限でもありません。
 
 ### DOM フォームの状態を読み取る
 

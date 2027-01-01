@@ -52,6 +52,7 @@ pub const HIDDEN_TOOL_NAMES: &[&str] = &[
     "maa.run",
     "workflow.run",
     "dom.find",
+    "dom.list",
     "action.setValue",
     "action.select",
 ];
@@ -1549,6 +1550,30 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             ),
         },
         ToolDefinition {
+            name: "dom.list",
+            title: "List DOM Candidates",
+            description: "Optional bounded CDP DOM candidate discovery; enabled with the DOM provider. Requires a non-blank selector, text or role and applies all non-empty page filters. Returns form metadata without labels or values; no click, focus, input, capture or target cache write. Inspects at most the first 2000 selected elements, filters before pagination, and reports incomplete scans without claiming absence. nextOffset requires an observed additional match. Candidate resolve arguments use structural selectors for current page positions, not persistent node identity. Re-list after insertion, reordering or navigation. A path deeper than 128 levels or longer than 4096 characters returns resolve=null rather than a shortened selector. Only top-level document elements are listed, not iframe contents or shadow trees. Client CDP I/O uses min(timeoutMs,2500ms); late samples are discarded, but remote JavaScript is not hard-cancelled. Candidates appear only in direct standard/debug data, never evidence or summaries.",
+            capability: "dom.provider",
+            provider: "dom",
+            risk: ToolRisk::Optional,
+            default_visible: false,
+            enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER"),
+            input_schema: object_schema(
+                json!({
+                    "selector": { "type": "string" },
+                    "text": { "type": "string" },
+                    "role": { "type": "string" },
+                    "pageId": { "type": "string", "description": "Exact CDP page ID. All non-empty page filters must match. A direct WebSocket checks only its attached page." },
+                    "pageUrl": { "type": "string", "description": "Case-sensitive substring of the page URL." },
+                    "pageTitle": { "type": "string", "description": "Case-sensitive substring of the page title." },
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 1999, "default": 0 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 },
+                    "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 1000 }
+                }),
+                &[],
+            ),
+        },
+        ToolDefinition {
             name: "action.setValue",
             title: "Set Value",
             description: "Optional UIA/DOM set-value action, hidden by default. UIA samples only explicitly unprotected values. DOM requires a native editable input or textarea. Disabled, read-only and unsupported controls return unsupported_target with domActionBlockedReason before writing or sending events. If a native input would clear or normalize the supplied string, validation_failed (domActionBlockedReason=value_would_change) leaves the control untouched. Supply the exact format accepted by the input. Use action.select for a single-select. DOM compares the same connected text input or textarea before and after synchronous input/change handlers, only with empty, on or off autocomplete. valueChangeObserved and expectedValueObserved are null when unavailable. valueVerified requires acknowledgement and an exact immediate readback. No readback text is returned. Saving is not verified.",
@@ -1629,6 +1654,7 @@ pub fn list_automation_profile_tool_names(profile: &str) -> Vec<&'static str> {
         "window.focus",
         "window.restore",
         "dom.find",
+        "dom.list",
         "action.setValue",
         "action.select",
     ];
@@ -1844,6 +1870,37 @@ mod tests {
         ("observe.waitFor", "/properties/query"),
         ("automation.step", "/properties/resolve/properties/query"),
     ];
+
+    #[test]
+    fn dom_list_shares_the_dom_gate_and_advertises_bounded_discovery() {
+        let tool = tool_by_name("dom.list").unwrap();
+        let find = tool_by_name("dom.find").unwrap();
+        assert_eq!(tool.enable_env, find.enable_env);
+        assert_eq!(tool.capability, find.capability);
+        assert_eq!(tool.risk, ToolRisk::Optional);
+        assert!(!tool.default_visible);
+        assert!(HIDDEN_TOOL_NAMES.contains(&tool.name));
+        for profile in AUTOMATION_PROFILE_NAMES {
+            let names = list_automation_profile_tool_names(profile);
+            assert_eq!(names.contains(&tool.name), names.contains(&find.name), "{profile}");
+        }
+        for (value, enabled) in [("0", false), ("1", true)] {
+            let env = RuntimeEnv::from([("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER".into(), value.into())]);
+            assert_eq!(is_tool_enabled(&tool, &env), enabled);
+        }
+        let schema = Value::Object(tool.input_schema);
+        assert_eq!(schema["additionalProperties"], false);
+        for key in ["selector", "text", "role", "pageId", "pageUrl", "pageTitle"] {
+            assert_eq!(schema["properties"][key]["type"], "string");
+        }
+        for (key, min, max, default) in [("offset", 0, 1999, 0), ("limit", 1, 50, 20), ("timeoutMs", 50, 5000, 1000)] {
+            let field = &schema["properties"][key];
+            assert_eq!(field["type"], "integer");
+            assert_eq!(field["minimum"], min);
+            assert_eq!(field["maximum"], max);
+            assert_eq!(field["default"], default);
+        }
+    }
 
     #[test]
     fn visual_queries_advertise_zero_based_ocr_occurrence() {
@@ -2118,7 +2175,7 @@ mod tests {
         let env = RuntimeEnv::new();
         let visible = list_visible_tool_definitions(&env);
         let mcp = list_mcp_tool_definitions(&env);
-        assert_eq!(tool_catalog().len(), 39);
+        assert_eq!(tool_catalog().len(), 40);
         assert_eq!(DEFAULT_TOOL_NAMES.len(), 23);
         assert_eq!(visible.len(), 23);
         assert_eq!(mcp.len(), 23);
