@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.67.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.68.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -195,7 +195,7 @@ Call `action.interact` with `{"action":"scrollIntoView","targetId":"<targetId>",
 
 ## Read a control before changing it
 
-After `target.resolve` returns a window-scoped UIA `targetId`, call `target.read` with `{"targetId":"<targetId>"}` to sample `isEnabled`, `isOffscreen`, `isReadOnly`, `isSelected` and `toggleState`. Unsupported or unreadable properties are `null`, not `false`. This is a live read; `target.preview` still reads only cached metadata. Point, image, OCR, DOM and desktop-wide targets are not supported by `target.read`.
+After `target.resolve` returns a window-scoped UIA `targetId`, call `target.read` with `{"targetId":"<targetId>"}` to sample `isEnabled`, `isOffscreen`, `isReadOnly`, `isSelected` and `toggleState`. Unsupported or unreadable properties are `null`, not `false`. This is a live read; `target.preview` still reads only cached metadata. DOM targets support the separate form-state path below; point, image, OCR and desktop-wide targets are not supported.
 
 To read an input value, explicitly pass `{"targetId":"<targetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}`. Only a confirmed non-password control may return ValuePattern text in `data.values[0].text`. Check `valueObservation`, `valueLength` (Unicode scalar count) and `valueTruncated`; an observed empty string differs from an unavailable value. Default summaries and workflow receipts omit the text. `maxChars` accepts 1–16384 and defaults to 4096.
 
@@ -204,6 +204,18 @@ The read re-finds the control and checks its window and runtime identity before 
 To read a document, explicitly pass `{"targetId":"<targetId>","includeText":true,"maxChars":4096,"evidenceLevel":"standard"}`. `includeText` defaults to `false` and is independent of `includeValue`. It reads only TextPattern `DocumentRange`, after confirming the control is unprotected, and returns the sample in `data.texts[0].text`. `textObservation` reports `not_requested`, `observed`, `unsupported_pattern`, `protected_control`, `protection_unknown` or `read_failed`. `textReadAttempted` marks entry into DocumentRange reading. Unsupported patterns do not fall back to another text source.
 
 `textReturnedChars` counts returned Unicode scalars; `textTruncated` marks a sample longer than `maxChars`. Both are `null` when no sample was obtained. The provider receives a finite UTF-16 budget with an extra-scalar probe; no full document length is reported. An observed empty document returns `""`. Text remains absent from summaries, evidence and workflow/replay receipts. DocumentRange may omit auxiliary content such as headers, footnotes and annotations.
+
+### Read DOM form state
+
+For a `targetId` returned by `target.resolve(kind="dom")`, `target.read` samples live form properties: `isEnabled`, `isReadOnly`, `isSelected` and `toggleState`. Unsupported properties are null; `isOffscreen` and `expansionState` remain null. Each read re-queries the cached page WebSocket endpoint and selector/text/role locator. `identitySemantics="locator_requery"` does not assert that the same DOM node survived between calls. A missing target, failed page connection or script exception stops the read without selecting another page or using cached state.
+
+```json
+{"targetId":"<domTargetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}
+```
+
+Value reading is opt-in and supports only textarea or `input type="text"`; both require `autocomplete` empty, `on` or `off`. Other field types and autofill semantics do not return values. An observed empty string is valid. Text is bounded by Unicode scalar count and appears only in direct `data.values[0].text` at standard/debug level, never evidence, audit metadata, workflow receipts or the cached target. Check `valueObservation`, `valueLength` and `valueTruncated`. DOM rejects `includeText=true` or `includeRangeValue=true` before accessing the page; false is allowed. The read does not click, focus, write, capture or fall back to OCR/clipboard.
+
+`timeoutMs` accepts 50–5000 (default 1000); DOM uses a client CDP I/O budget of `min(timeoutMs,2500)` milliseconds. This does not cancel remote JavaScript or establish a hard browser execution deadline. Late samples are discarded. Workflow `targetFromStep` accepts a DOM resolve source with the same restrictions; replay returns historical receipts without re-querying or retaining value text.
 
 ### Read a slider or progress indicator
 
@@ -285,7 +297,7 @@ After enabling `workflow.run`, use `targetFromStep` to pass an earlier `target.r
 }
 ```
 
-Preview returns `targetBindings: {"1":0,"2":0,"3":0}` without resolving controls or reading the cache. Indices are zero-based and must reference an earlier `target.resolve`, not a wait or action. A read requires a window-scoped UIA source, scoped directly or through existing window/session step bindings. Actions retain their normal route, identity and permission checks; binding grants no fallback or authorization. A later read is a separate observation, not automatic verification of the action.
+Preview returns `targetBindings: {"1":0,"2":0,"3":0}` without resolving controls or reading the cache. Indices are zero-based and must reference an earlier `target.resolve`, not a wait or action. A read requires a DOM source or a window-scoped UIA source, scoped directly or through existing window/session step bindings. DOM reads reject `includeText=true` and `includeRangeValue=true` before execution. Actions retain their normal route, identity and permission checks; binding grants no fallback or authorization. A later read is a separate observation, not automatic verification of the action.
 
 Bound steps must omit `arguments.targetId`, `arguments.windowHandleHash`, `windowFromStep` and `sessionFromStep`. Patched conflicts are rejected before the first step. A successful source without an ID stops at the source with `targetBindingSatisfied=false`, before intermediate or later steps. Receipts record `targetFromStep` but omit value text even when requested. Idempotent replay returns historical receipts without resolving, reading or dispatching actions again; state can still change between steps.
 

@@ -724,15 +724,26 @@ impl Runtime {
             return failure(tool, started_at, "target_not_found", "Target was not found in this runtime.",
                 "Call target.resolve to obtain a current targetId.", evidence, true);
         };
-        if target.get("kind").and_then(Value::as_str) != Some("uia")
-            || ["windowHandleHash", "runtimeIdHash"].iter().any(|key|
-                target.get(*key).and_then(Value::as_str).is_none_or(|value| value.trim().is_empty())) {
-            return failure(tool, started_at, "validation_failed", "target.read requires a window-scoped UIA target with runtime identity.",
-                "Resolve a UIA control with an explicit windowHandleHash first.", evidence, false);
-        }
         let include_value = args["includeValue"].as_bool().unwrap_or(false);
         let include_text = args["includeText"].as_bool().unwrap_or(false);
         let include_range_value = args["includeRangeValue"].as_bool().unwrap_or(false);
+        let dom = target.get("kind").and_then(Value::as_str) == Some("dom");
+        if dom {
+            for (field, requested) in [("includeText", include_text), ("includeRangeValue", include_range_value)] {
+                if requested {
+                    evidence.insert("inputPath".into(), json!(format!("$.{field}")));
+                    return failure(tool, started_at, "validation_failed",
+                        "DOM target.read supports form state and optional includeValue only.",
+                        "Omit includeText and includeRangeValue or set them to false.", evidence, false);
+                }
+            }
+        } else if target.get("kind").and_then(Value::as_str) != Some("uia")
+            || ["windowHandleHash", "runtimeIdHash"].iter().any(|key|
+                target.get(*key).and_then(Value::as_str).is_none_or(|value| value.trim().is_empty())) {
+            return failure(tool, started_at, "validation_failed",
+                "target.read requires a DOM target or a window-scoped UIA target with runtime identity.",
+                "Call target.resolve with kind=dom or with kind=uia and an explicit windowHandleHash.", evidence, false);
+        }
         let max_chars = args["maxChars"].as_f64().unwrap_or(4096.0) as usize;
         let timeout = args["timeoutMs"].as_f64().unwrap_or(1000.0) as u64;
         evidence.insert("liveReadAttempted".into(), json!(true));
@@ -742,7 +753,7 @@ impl Runtime {
                 evidence.extend(err.payload);
                 err.payload = evidence;
                 return self.windows_provider_failure(tool, started_at, &err,
-                    "Refresh target.resolve after an identity or target failure; inspect the read diagnostics before retrying.");
+                    "Refresh target.resolve after a locator, identity or target failure; inspect the read diagnostics before retrying.");
             }
         };
         data.insert("targetId".into(), json!(id));
@@ -5891,6 +5902,41 @@ mod tests {
             assert_eq!(result["error"]["code"], "validation_failed");
             assert_eq!(result["evidence"]["liveReadAttempted"], false);
         }
+    }
+
+    #[test]
+    fn target_read_dom_routes_live_samples_without_refreshing_the_locator() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("target.read").unwrap();
+        let target = json!({"kind":"dom","route":"dom","wsUrl":"ws://127.0.0.1:1/page/fixture",
+            "selector":"#entry","text":"","role":""});
+        runtime.set_target("dom", target.as_object().unwrap().clone());
+        let stored_at = runtime.cached_target("dom").unwrap().stored_at;
+        for field in ["includeText", "includeRangeValue"] {
+            let result = runtime.target_read(&tool, 0, &json!({"targetId":"dom",(field):true}),
+                |_,_,_,_,_,_| panic!("unsupported DOM content reached provider"));
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["evidence"]["inputPath"], format!("$.{field}"));
+            assert_eq!(result["evidence"]["liveReadAttempted"], false);
+        }
+        let result = runtime.target_read(&tool, 0, &json!({"targetId":"dom","includeValue":true,
+            "includeText":false,"includeRangeValue":false,"maxChars":3,"timeoutMs":100}),
+            |actual, value, text, range, limit, timeout| {
+                assert_eq!(actual, target.as_object().unwrap());
+                assert_eq!((value,text,range,limit,timeout), (true,false,false,3,100));
+                Ok(json!({"provider":"dom","identitySemantics":"locator_requery",
+                    "isEnabled":true,"valueObservation":"observed","values":[{"text":"私密🪟"}]}).as_object().unwrap().clone())
+            });
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["data"]["values"], json!([{"text":"私密🪟"}]));
+        assert_eq!(result["evidence"]["identitySemantics"], "locator_requery");
+        assert_eq!(result["evidence"]["dispatched"], false);
+        assert!(!serde_json::to_string(&result["evidence"]).unwrap().contains("私密"));
+        let summary = crate::result::apply_evidence_level(result, None, None);
+        assert!(!serde_json::to_string(&summary).unwrap().contains("私密"));
+        assert_eq!(summary["summary"]["valuesCount"], 1);
+        assert_eq!(runtime.cached_target("dom").unwrap().stored_at, stored_at);
+        assert_eq!(runtime.get_target("dom").unwrap(), target.as_object().unwrap().clone());
     }
 
     #[test]
