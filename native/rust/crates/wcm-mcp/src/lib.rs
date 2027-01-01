@@ -1485,6 +1485,32 @@ mod tests {
     }
 
     #[test]
+    fn scroll_into_view_schema_and_stdio_reject_non_semantic_routes_before_dispatch() {
+        let tool = wcm_core::tool_by_name("action.interact").unwrap();
+        assert!(tool.input_schema["properties"]["action"]["enum"].as_array().unwrap().contains(&json!("scrollIntoView")));
+        let valid = json!({"action":"scrollIntoView", "targetId":"resolved-item", "executionMode":"semantic"});
+        assert!(schema_validation::validate_mcp_tool_arguments(&tool, &valid).is_none());
+        for mode in ["background", "intrusive"] {
+            let runtime = Runtime::new(RuntimeEnv::new());
+            let server = Server::new(&runtime);
+            let request = json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"action.interact","arguments":{
+                    "action":"scrollIntoView","executionMode":mode,"windowHandleHash":"not-a-window"
+                }}
+            });
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(response["result"]["isError"], true);
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["error"]["code"], "validation_failed", "{result}");
+            assert_eq!(result["evidence"]["dispatched"], false);
+            assert_eq!(result["evidence"]["fallbackAttempted"], false);
+        }
+    }
+
+    #[test]
     fn action_interact_integer_schema_preserves_bounds_and_accepts_integral_floats() {
         let interact = wcm_core::tool_by_name("action.interact").unwrap();
         for (name, minimum, maximum) in INTERACT_INTEGER_BOUNDS {

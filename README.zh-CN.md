@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.56.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.57.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -166,6 +166,12 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 每次调用都会重新扫描实时 UIA 树，界面变化可能导致跨页重复或遗漏。跳过的控件仍计入时间和遍历预算。`data.searchComplete` 只说明本次扫描是否完成，不表示已返回跳过的控件。若为 `false`，即使没有 `nextOffset`，也不能据此断定未列出的控件不存在。
 
 控件受保护或保护状态未知时，`labelsOmitted` 说明省略 `name` 和 `automationId` 的原因。超过 128 个字符的标签只返回 `namePreview` 或 `automationIdPreview`，不能将预览前缀用作精确选择器。
+
+## 将已定位的 UIA 项滚动入视口
+
+对已定位且提供 ScrollItemPattern 的项目调用 `action.interact`：`{"action":"scrollIntoView","targetId":"<targetId>","executionMode":"semantic"}`，也支持 `auto`。项目本身无需提供 ScrollPattern；已有 `action.scroll` 仍按方向和数量滚动容器。
+
+`timeoutMs` 限制目标查找，不是 COM provider 调用的硬截止时间。该动作不显式选择、点击或聚焦项目，不回退到窗口消息、系统输入或虚拟项实体化。第三方 provider 仍可能改变焦点，须检查前台/光标观测。`scrollIntoViewAcknowledged` 记录 API 确认，`offscreenBefore/After` 采样 IsOffscreen，`targetInViewObserved` 表示读到未离屏状态。`visibilityChangeObserved` 区分状态变化与原本已在视口。`scrollIntoViewVerified` 要求 API 确认及身份匹配的未离屏样本，不证明完全可见、无遮挡或可点击；整体 `verified` 仍为 false。未知样本保持 null；身份丢失时清空样本，但保留分发进度。分发部分完成或未确认时不得盲目重试。
 
 ## 修改控件前读取当前状态
 

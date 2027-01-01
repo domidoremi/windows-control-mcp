@@ -3618,6 +3618,18 @@ mod tests {
     }
 
     #[test]
+    fn scroll_into_view_workflow_failures_keep_dispatch_side_effect_state() {
+        for (dispatched, possible, expected) in [(Some(false), false, false), (Some(true), false, true), (None, true, true)] {
+            let result = json!({"ok":false, "evidence":{
+                "action":"scrollIntoView", "dispatched":dispatched, "partialDispatchPossible":possible,
+                "dispatchPrimitiveAttempts":usize::from(possible || dispatched == Some(true)),
+                "scrollIntoViewAcknowledged":false, "targetInViewObserved":null
+            }});
+            assert_eq!(workflow_step_may_have_side_effect("action.interact", result.as_object().unwrap()), expected);
+        }
+    }
+
+    #[test]
     fn workflow_side_effect_detection_covers_nested_and_secondary_receipts() {
         let frame = json!({"ok":false,"evidence":{"frameObservation":{"baselineReset":true}}});
         assert!(workflow_step_may_have_side_effect("observe.snapshot", frame.as_object().unwrap()));

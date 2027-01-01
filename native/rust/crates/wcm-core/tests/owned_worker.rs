@@ -44,6 +44,10 @@ fn main() {
             assert_eq!(args.len(), 1);
             windows_test::scroll_readback_fixture();
         }
+        Some("--scroll-into-view-fixture") => {
+            assert_eq!(args.len(), 1);
+            windows_test::scroll_into_view_fixture();
+        }
         Some("--physical-cursor-fixture") => windows_test::cursor_fixture(),
         Some("--frame-comparison-fixture") => {
             assert_eq!(args.len(), 1);
@@ -2072,6 +2076,150 @@ $window.Content = $panel
             "cleanupVerified":true, "foregroundPreserved":true, "cursorPreserved":true}));
     }
 
+    pub(super) fn scroll_into_view_fixture() {
+        // Keep every item realized so the offscreen target can be resolved before
+        // scrolling. WPF supplies ScrollItemPattern; no custom provider is used.
+        let script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class ScrollDesktop {
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern IntPtr GetThreadDesktop(uint id);
+    [DllImport("user32.dll")] public static extern bool GetUserObjectInformationW(IntPtr h, int index, out int value, uint size, IntPtr needed);
+}
+'@
+$desk = [ScrollDesktop]::GetThreadDesktop([ScrollDesktop]::GetCurrentThreadId())
+$inputDesktop = 1
+if ($desk -eq [IntPtr]::Zero -or -not [ScrollDesktop]::GetUserObjectInformationW($desk, 6, [ref]$inputDesktop, 4, [IntPtr]::Zero) -or $inputDesktop -ne 0) {
+    throw 'Scroll fixture requires a non-input desktop.'
+}
+Add-Type -AssemblyName PresentationFramework
+$window = [System.Windows.Window]::new()
+$window.Title = 'Wcm scroll fixture preparing'
+$window.Width = 360; $window.Height = 220
+$window.ShowActivated = $false
+$panel = [System.Windows.Controls.StackPanel]::new()
+$list = [System.Windows.Controls.ListBox]::new()
+$list.Height = 100
+$list.SelectionMode = [System.Windows.Controls.SelectionMode]::Single
+[System.Windows.Controls.VirtualizingStackPanel]::SetIsVirtualizing($list, $false)
+[System.Windows.Controls.ScrollViewer]::SetCanContentScroll($list, $false)
+[System.Windows.Controls.ScrollViewer]::SetVerticalScrollBarVisibility($list, [System.Windows.Controls.ScrollBarVisibility]::Auto)
+$itemsPanel = [System.Windows.Controls.ItemsPanelTemplate]::new()
+$itemsPanel.VisualTree = [System.Windows.FrameworkElementFactory]::new([System.Windows.Controls.StackPanel])
+$list.ItemsPanel = $itemsPanel
+foreach ($index in 0..29) {
+    $item = [System.Windows.Controls.ListBoxItem]::new()
+    $item.Content = 'Owned scroll item {0:D2}' -f $index
+    $item.Height = 28
+    [System.Windows.Automation.AutomationProperties]::SetAutomationId($item, ('ScrollItem{0:D2}' -f $index))
+    [void]$list.Items.Add($item)
+}
+$list.SelectedIndex = 0
+[void]$panel.Children.Add($list)
+$unsupported = [System.Windows.Controls.TextBox]::new()
+$unsupported.Text = 'Not a scroll item'
+$unsupported.IsReadOnly = $true
+[System.Windows.Automation.AutomationProperties]::SetAutomationId($unsupported, 'ScrollUnsupported')
+[void]$panel.Children.Add($unsupported)
+$window.Content = $panel
+$window.Add_ContentRendered({
+    $window.UpdateLayout()
+    $window.Title = 'Wcm owned worker fixture ready'
+})
+[void]$window.ShowDialog()
+"#;
+        let encoded = STANDARD.encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        let powershell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|directory| directory.join("pwsh.exe"))
+            .find(|path| path.is_file()).expect("Scroll fixture requires PowerShell 7 with WPF on PATH");
+        let before = SessionEndpoint::capture();
+        let OwnedFixture { runtime, id, hash, desktop, .. } = start_owned_fixture_executable(
+            &powershell, &["-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", &encoded], Duration::from_secs(15), 1024);
+        let session = owned_session_guard(&runtime, &id);
+        let raw_desktop = desktop.0.0 as isize;
+        let reader = thread::spawn(move || {
+            let desk = HDESK(raw_desktop as *mut _);
+            unsafe { SetThreadDesktop(desk) }.unwrap();
+            assert_eq!(unsafe { GetThreadDesktop(GetCurrentThreadId()) }.unwrap(), desk);
+            let runtime = Runtime::new(RuntimeEnv::new());
+            let resolve = |automation_id: &str| {
+                let result = runtime.run_tool("target.resolve", &json!({
+                    "kind":"uia", "query":{"windowHandleHash":hash,"automationId":automation_id}
+                }));
+                assert_eq!(result["ok"], true, "{result:?}");
+                result["data"]["targetId"].as_str().unwrap().to_owned()
+            };
+            let selected = resolve("ScrollItem00");
+            let target = resolve("ScrollItem25");
+            let unsupported = resolve("ScrollUnsupported");
+            let read = |id: &str| {
+                let result = runtime.run_tool("target.read", &json!({"targetId":id}));
+                assert_eq!(result["ok"], true, "{result:?}");
+                assert_eq!(result["data"]["uiaReadIdentityMatched"], true);
+                result
+            };
+            assert_eq!(read(&target)["data"]["isOffscreen"], true);
+            let assert_selection_unchanged = || {
+                assert_eq!(read(&selected)["data"]["isSelected"], true);
+                assert_eq!(read(&target)["data"]["isSelected"], false);
+            };
+            assert_selection_unchanged();
+            let mut cases = 0;
+            for mode in ["semantic", "auto"] {
+                let result = runtime.run_tool("action.interact", &json!({
+                    "action":"scrollIntoView","targetId":target,"executionMode":mode
+                }));
+                assert_eq!(result["ok"], true, "{result:?}");
+                let data = &result["data"];
+                assert_eq!(data["dispatched"], true, "{result:?}");
+                assert_eq!(data["dispatchPrimitiveAttempts"], 1, "{result:?}");
+                assert_eq!(data["dispatchPrimitiveAcknowledgements"], 1, "{result:?}");
+                assert_eq!(data["lastDispatchPrimitive"], "ScrollItemPattern.ScrollIntoView");
+                assert_eq!(data["scrollIntoViewAcknowledged"], true);
+                assert_eq!(data["targetIdentityMatched"], true);
+                assert_eq!(data["intrusiveFallbackRequired"], false);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let state = read(&target);
+                    if state["data"]["isOffscreen"] == false { break; }
+                    assert!(Instant::now() < deadline, "Scrolled item remained offscreen: {state:?}");
+                    thread::sleep(Duration::from_millis(20));
+                }
+                assert_selection_unchanged();
+                cases += 1;
+            }
+            let rejected = runtime.run_tool("action.interact", &json!({
+                "action":"scrollIntoView","targetId":unsupported,"executionMode":"semantic"
+            }));
+            assert_eq!(rejected["ok"], false, "{rejected:?}");
+            assert_eq!(rejected["error"]["code"], "intrusive_fallback_required");
+            let evidence = &rejected["evidence"];
+            assert_eq!(evidence["dispatched"], false, "{rejected:?}");
+            assert_eq!(evidence["dispatchPrimitiveAttempts"], 0, "{rejected:?}");
+            assert_eq!(evidence["dispatchPrimitiveAcknowledgements"], 0, "{rejected:?}");
+            assert_eq!(evidence["fallbackAttempted"], false);
+            assert_selection_unchanged();
+            assert_eq!(read(&target)["data"]["isOffscreen"], false);
+            cases + 1
+        });
+        let outcome = reader.join();
+        desktop.close();
+        let closed = session.close();
+        let after = SessionEndpoint::capture();
+        let cases = outcome.unwrap();
+        assert_eq!(closed["data"]["processCleanupVerified"], true);
+        assert_eq!(closed["data"]["workerCleanup"]["workerExitObserved"], true);
+        assert_eq!(closed["data"]["workerCleanup"]["workerIoReleased"], true);
+        assert_eq!(before.foreground.zip(after.foreground).map(|(a,b)| a == b), Some(true));
+        assert_eq!(before.cursor.zip(after.cursor).map(|(a,b)| a == b), Some(true));
+        println!("scroll-into-view={}", json!({"scrollIntoViewCasesPassed":cases,
+            "cleanupVerified":true, "selectionPreserved":true,
+            "foregroundPreserved":true, "cursorPreserved":true}));
+    }
+
     pub(super) fn value_readback_fixture() {
         let before = SessionEndpoint::capture();
         let OwnedFixture { runtime, id, hash, desktop, fixture_pid, hwnd, .. } = start_owned_fixture();
@@ -2454,6 +2602,7 @@ $window.Content = $panel
 
     pub(super) fn acceptance() {
         document_readback_fixture();
+        scroll_into_view_fixture();
         let foreground_before = unsafe { GetForegroundWindow() }.0 as isize;
         assert_ne!(foreground_before, 0, "independent foreground sample unavailable");
         let cursor_before = sample_physical_cursor();
