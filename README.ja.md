@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.78.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.79.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -205,7 +205,16 @@ UIA クライアントはコントロールへのアクセス前に `AutoSetFocu
 
 `boundsSetAcknowledged` は API 確認、`boundsMatched` は独立した正確な読み戻し一致です。`boundsVerified` は API 確認、有効な状態と同一性、DPI コンテキストの復元成功も要求します。初期一致でも再読し、安定した一致は `boundsAlreadyMatched=true`、`dispatched=false`、`boundsVerified=false` を返します。アプリのサイズ制約や非同期レイアウトでは送信後に `verification_failed` となる場合があります。`requestedBounds`、`boundsBefore`、`boundsAfter` を確認し、無条件に再試行しないでください。
 
-PMV2 に入れない場合は送信しません。復元失敗は `dpiContextRestored=false` と実際の進行を保持します。HWND・スレッド・プロセス確認と送信は非原子的で、同一スレッド・プロセス内の HWND 再利用を完全には検知できません。ワークフローの事前検証、復旧引数検証、同一接続での冪等リプレイに対応し、`windowFromStep` は未対応です。第三者アプリとモニター間 DPI 互換性は個別の受入検証が必要です。
+PMV2 に入れない場合は送信しません。復元失敗は `dpiContextRestored=false` と実際の進行を保持します。HWND・スレッド・プロセス確認と送信は非原子的で、同一スレッド・プロセス内の HWND 再利用を完全には検知できません。ワークフローの事前検証、復旧引数検証、同一接続での冪等リプレイに対応します。`windowFromStep` で同じワークフローのフィルター付き `window.list` または `window_present` の完全かつ一意な結果を参照し、レイアウトステップの明示的ハッシュを省略します。未一致・複数一致・検索未完了は参照元で停止し、レイアウトしません。バインディングは復元・フォーカス変更・再試行の許可を追加しません。第三者アプリとモニター間 DPI 互換性は個別の受入検証が必要です。
+
+同じプレビュー可能なワークフロー内で一意なウィンドウを検索し、レイアウトします。プロセス ID とタイトルを対象の検索条件に置き換えます。
+
+```json
+{"idempotencyKey":"layout-report","steps":[
+  {"tool":"window.list","arguments":{"processId":42,"titleExact":"Report"}},
+  {"tool":"window.setBounds","windowFromStep":0,"arguments":{"left":-100,"top":40,"width":800,"height":600}}
+]}
+```
 
 ## 解決済みの UIA 項目を表示範囲へスクロールする
 

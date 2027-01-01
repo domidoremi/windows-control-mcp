@@ -1197,8 +1197,8 @@ pub fn build_workflow_plan_checked(
             None => None,
             Some(value) => {
                 let path = format!("$.steps[{step_idx}].windowFromStep");
-                if !matches!(tool.as_str(), "observe.start" | "observe.waitFor" | "screenshot.capture" | "target.resolve") {
-                    return Err(WorkflowPlanError::new(path, "Only observe.start, observe.waitFor, screenshot.capture and target.resolve accept windowFromStep."));
+                if !matches!(tool.as_str(), "observe.start" | "observe.waitFor" | "screenshot.capture" | "target.resolve" | "window.setBounds") {
+                    return Err(WorkflowPlanError::new(path, "Only observe.start, observe.waitFor, screenshot.capture, target.resolve and window.setBounds accept windowFromStep."));
                 }
                 if session_from_step.is_some() {
                     return Err(WorkflowPlanError::new(path, "Choose windowFromStep or sessionFromStep, not both."));
@@ -1396,10 +1396,10 @@ pub fn build_workflow_plan_checked(
                     "Reference an earlier filtered window.list or observe.waitFor with condition=window_present.",
                 ));
             }
-            if step.tool == "screenshot.capture" && step.arguments.contains_key("targetId") {
+            if matches!(step.tool.as_str(), "screenshot.capture" | "window.setBounds") && step.arguments.contains_key("targetId") {
                 return Err(WorkflowPlanError::new(
                     format!("$.steps[{index}].arguments.targetId"),
-                    "Omit targetId when windowFromStep selects the capture window.",
+                    "Omit targetId when windowFromStep selects the window.",
                 ));
             }
             if step.arguments.contains_key("sessionId") {
@@ -1952,7 +1952,8 @@ mod tests {
         let start = json!({"tool":"observe.start","windowFromStep":0});
         let wait = json!({"tool":"observe.waitFor","windowFromStep":0,"arguments":{"condition":"frame_changed"}});
         let resolve = json!({"tool":"target.resolve","windowFromStep":0,"arguments":{"kind":"uia"}});
-        for consumer in [&start, &wait, &resolve, &json!({"tool":"screenshot.capture","windowFromStep":0})] {
+        let bounds = json!({"tool":"window.setBounds","windowFromStep":0,"arguments":{"left":-100,"top":40,"width":800,"height":600}});
+        for consumer in [&start, &wait, &resolve, &bounds, &json!({"tool":"screenshot.capture","windowFromStep":0})] {
             let page = |offset: Value| plan(json!({"steps":[list, consumer],
                 "recoveryPatches":[{"stepIndex":0,"arguments":{"processId":42,"offset":offset}}]
             }));
@@ -1979,6 +1980,68 @@ mod tests {
             "recoveryPatches":[{"stepIndex":0,"arguments":{"windowHandleHash":hash}}]
         })).unwrap().current_plan_id;
         assert_ne!(by_hash("first"), by_hash("second"));
+    }
+
+    #[test]
+    fn workflow_window_bounds_binding_checks_effective_sources_and_selectors() {
+        let plan = |args: Value| build_workflow_plan_checked(args.as_object().unwrap());
+        let list = json!({"tool":"window.list","arguments":{"titleExact":"Layout"}});
+        let bounds = json!({"tool":"window.setBounds","windowFromStep":0,"arguments":{
+            "left":-100,"top":40,"width":800,"height":600
+        }});
+        let base = json!({"steps":[list,bounds]});
+        let original = plan(base.clone()).unwrap();
+        assert_eq!(original.steps[1].window_from_step, Some(0));
+        assert!(!original.steps[1].arguments.contains_key("windowHandleHash"));
+        for source in [list, json!({"tool":"observe.waitFor","arguments":{
+            "condition":"window_present","query":{"className":"Layout"}
+        }})] {
+            let mut args = base.clone();
+            args["steps"][0] = source;
+            assert!(plan(args).is_ok());
+        }
+        let mut changed = base.clone();
+        changed["recoveryPatches"] = json!([{"stepIndex":1,"arguments":{"left":-200}}]);
+        let patched = plan(changed).unwrap();
+        assert_eq!(patched.steps[1].arguments["left"], -200);
+        assert_ne!(patched.current_plan_id, original.current_plan_id);
+        for (patch, field) in [
+            (json!({"targetId":"other"}), "targetId"),
+            (json!({"sessionId":"other"}), "sessionId"),
+            (json!({"windowHandleHash":"window_pending"}), "windowHandleHash"),
+            (json!({"hints":{"windowHandleHash":"other"}}), "hints.windowHandleHash"),
+            (json!({"query":{"windowHandleHash":"other"}}), "query.windowHandleHash"),
+        ] {
+            for via_patch in [false, true] {
+                let mut args = base.clone();
+                if via_patch {
+                    args["recoveryPatches"] = json!([{"stepIndex":1,"arguments":patch}]);
+                } else {
+                    args["steps"][1]["arguments"].as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+                }
+                assert_eq!(plan(args).unwrap_err().input_path, format!("$.steps[1].arguments.{field}"));
+            }
+        }
+        for (source, patch, path) in [
+            (base["steps"][0].clone(), json!({"offset":1}), "$.steps[0].arguments.offset"),
+            (json!({"tool":"window.list","arguments":{"limit":1}}), json!({"limit":2}), "$.steps[1].windowFromStep"),
+            (json!({"tool":"observe.waitFor","arguments":{"condition":"window_present","query":{"className":"Layout"}}}),
+                json!({"condition":"window_absent"}), "$.steps[1].windowFromStep"),
+        ] {
+            let mut args = base.clone();
+            args["steps"][0] = source;
+            args["recoveryPatches"] = json!([{"stepIndex":0,"arguments":patch}]);
+            assert_eq!(plan(args).unwrap_err().input_path, path);
+        }
+        for (field, value, path) in [
+            ("sessionFromStep", json!(0), "$.steps[1].sessionFromStep"),
+            ("targetFromStep", json!(0), "$.steps[1].targetFromStep"),
+            ("alwaysRun", json!(true), "$.steps[1].alwaysRun"),
+        ] {
+            let mut args = base.clone();
+            args["steps"][1][field] = value;
+            assert_eq!(plan(args).unwrap_err().input_path, path);
+        }
     }
 
     #[test]

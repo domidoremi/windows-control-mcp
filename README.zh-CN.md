@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.78.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.79.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -205,7 +205,16 @@ UIA 客户端在访问控件前禁用并确认 `AutoSetFocus`。客户端创建�
 
 `boundsSetAcknowledged` 只表示调用确认；`boundsMatched` 表示独立读回精确匹配；`boundsVerified` 还要求调用已确认、窗口状态和身份有效、DPI 上下文恢复成功。初始已匹配时仍独立复读，稳定匹配返回 `boundsAlreadyMatched=true`、`dispatched=false`、`boundsVerified=false`。应用尺寸约束或异步布局可能导致已派发但 `verification_failed`。检查 `requestedBounds`、`boundsBefore`、`boundsAfter`，不要盲目重试。
 
-进入 PMV2 失败时零派发；恢复失败返回 `dpiContextRestored=false` 并保留实际进度。HWND/线程/进程检查与派发不是原子操作，不能完全识别同线程同进程的 HWND 重用。支持工作流预检、恢复参数校验及同连接幂等重放；暂不支持 `windowFromStep`。第三方应用及跨显示器 DPI 兼容性须单独验收。
+进入 PMV2 失败时零派发；恢复失败返回 `dpiContextRestored=false` 并保留实际进度。HWND/线程/进程检查与派发不是原子操作，不能完全识别同线程同进程的 HWND 重用。支持工作流预检、恢复参数校验及同连接幂等重放。可用 `windowFromStep` 在同一工作流中引用筛选后的 `window.list` 或 `window_present` 完整唯一结果，并省略布局步骤的显式哈希。没有匹配、匹配不唯一或搜索不完整时在来源步骤停止，不执行布局。绑定不恢复窗口、不聚焦，也不授予重试权限。第三方应用及跨显示器 DPI 兼容性须单独验收。
+
+示例：在同一个可预览工作流中查找唯一窗口并调整布局。进程 ID 和标题须替换为目标窗口条件。
+
+```json
+{"idempotencyKey":"layout-report","steps":[
+  {"tool":"window.list","arguments":{"processId":42,"titleExact":"Report"}},
+  {"tool":"window.setBounds","windowFromStep":0,"arguments":{"left":-100,"top":40,"width":800,"height":600}}
+]}
+```
 
 ## 将已定位的 UIA 项滚动入视口
 

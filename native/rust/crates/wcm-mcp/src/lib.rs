@@ -811,12 +811,104 @@ mod tests {
                 assert_eq!(result["evidence"]["stepsRun"], 0);
                 assert_eq!(result["evidence"]["dispatched"], false);
             }
-            let unsupported_binding = call("workflow.run", json!({"dryRun":dry_run,"steps":[
+            let selector_conflict = call("workflow.run", json!({"dryRun":dry_run,"steps":[
                 {"tool":"window.list","arguments":{"titleExact":"fixture"}},
                 {"tool":"window.setBounds","windowFromStep":0,"arguments":valid}
             ]}));
-            assert_eq!(unsupported_binding["error"]["code"], "validation_failed", "{unsupported_binding}");
-            assert_eq!(unsupported_binding["evidence"]["stepsRun"], 0);
+            assert_eq!(selector_conflict["error"]["code"], "validation_failed", "{selector_conflict}");
+            assert_eq!(selector_conflict["evidence"]["stepsRun"], 0);
+            assert_eq!(selector_conflict["evidence"]["inputPath"], "$.steps[1].arguments.windowHandleHash");
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
+    fn workflow_window_bounds_binding_previews_and_preflights_effective_arguments() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let call = |args: &Value| {
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"workflow.run","arguments":args}});
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            let result = response["result"]["structuredContent"].clone();
+            assert_eq!(result["evidence"]["stepsRun"], 0, "{result}");
+            assert_eq!(result["evidence"]["dispatched"], false, "{result}");
+            result
+        };
+        let base = json!({"dryRun":true,"evidenceLevel":"standard","steps":[
+            {"tool":"window.list","arguments":{"titleExact":"Layout","offset":0}},
+            {"tool":"window.setBounds","windowFromStep":0,"arguments":{
+                "left":-100,"top":40,"width":800,"height":600
+            }}
+        ]});
+        let present = json!({"tool":"observe.waitFor","arguments":{
+            "condition":"window_present","query":{"className":"Layout"}
+        }});
+        for source in [base["steps"][0].clone(), present.clone()] {
+            let mut args = base.clone();
+            args["steps"][0] = source;
+            let result = call(&args);
+            assert_eq!(result["ok"], true, "{result}");
+            assert_eq!(result["data"]["windowBindings"], json!({"1":0}));
+            args["recoveryPatches"] = json!([{"stepIndex":1,"arguments":{"left":-200,"width":1024}}]);
+            let patched = call(&args);
+            assert_eq!(patched["ok"], true, "{patched}");
+            assert_eq!(patched["data"]["windowBindings"], json!({"1":0}));
+        }
+        let mut repaired = base.clone();
+        repaired["steps"][0] = present.clone();
+        repaired["steps"][0]["arguments"]["condition"] = json!("window_absent");
+        repaired["recoveryPatches"] = json!([{"stepIndex":0,"arguments":{"condition":"window_present"}}]);
+        assert_eq!(call(&repaired)["ok"], true);
+        for dry_run in [false, true] {
+            for (patch, field) in [
+                (json!({"targetId":"other"}), "targetId"),
+                (json!({"sessionId":"other"}), "sessionId"),
+                (json!({"windowHandleHash":"window_pending"}), "windowHandleHash"),
+                (json!({"hints":{"windowHandleHash":"other"}}), "hints.windowHandleHash"),
+                (json!({"query":{"windowHandleHash":"other"}}), "query.windowHandleHash"),
+                (json!({"width":0}), "width"), (json!({"height":-1}), "height"),
+                (json!({"left":1.5}), "left"), (json!({"top":2147483648_i64}), "top"),
+                (json!({"left":i32::MAX}), "width"), (json!({"top":i32::MAX}), "height"),
+                (json!({"width":null}), "width"),
+            ] {
+                for via_patch in [false, true] {
+                    let mut args = base.clone();
+                    args["dryRun"] = json!(dry_run);
+                    if via_patch {
+                        args["recoveryPatches"] = json!([{"stepIndex":1,"arguments":patch}]);
+                    } else {
+                        args["steps"][1]["arguments"].as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+                    }
+                    let result = call(&args);
+                    assert_eq!(result["error"]["code"], "validation_failed", "{result}");
+                    assert_eq!(result["evidence"]["inputPath"], format!("$.steps[1].arguments.{field}"), "{result}");
+                }
+            }
+            for (source, patch, path) in [
+                (base["steps"][0].clone(), json!({"offset":1}), "$.steps[0].arguments.offset"),
+                (base["steps"][0].clone(), json!({"titleExact":" "}), "$.steps[0].arguments.titleExact"),
+                (json!({"tool":"window.list","arguments":{"limit":1}}), json!({"limit":2}), "$.steps[1].windowFromStep"),
+                (present.clone(), json!({"condition":"window_absent"}), "$.steps[1].windowFromStep"),
+                (present.clone(), json!({"query":{"className":" "}}), "$.steps[0].arguments.query.className"),
+            ] {
+                let mut args = base.clone();
+                args["dryRun"] = json!(dry_run);
+                args["steps"][0] = source;
+                args["recoveryPatches"] = json!([{"stepIndex":0,"arguments":patch}]);
+                let result = call(&args);
+                assert_eq!(result["error"]["code"], "validation_failed", "{result}");
+                assert_eq!(result["evidence"]["inputPath"], path, "{result}");
+            }
+            for field in ["left", "top", "width", "height"] {
+                let mut args = base.clone();
+                args["dryRun"] = json!(dry_run);
+                args["steps"][1]["arguments"].as_object_mut().unwrap().remove(field);
+                assert_eq!(call(&args)["error"]["code"], "validation_failed");
+            }
         }
         assert!(!audit_dir.path.join("audit.jsonl").exists());
     }
@@ -3807,6 +3899,7 @@ mod tests {
         assert_eq!(binding["minimum"], 0);
         assert_eq!(binding["maximum"], 18);
         assert!(binding["description"].as_str().unwrap().contains("non-DOM target.resolve"));
+        assert!(binding["description"].as_str().unwrap().contains("window.setBounds"));
 
         let preview = |args: &Value| {
             let params = json!({"name":"workflow.run", "arguments":args});

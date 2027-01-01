@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.78.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.79.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -205,7 +205,16 @@ The provider calls `SetWindowPos` at most once with `NOACTIVATE | NOZORDER | NOO
 
 `boundsSetAcknowledged` records API acknowledgement; `boundsMatched` records exact independent readback. `boundsVerified` also requires acknowledgement, eligible window state, matching identity and successful DPI-context restoration. An initial match still receives independent readback: a stable match returns `boundsAlreadyMatched=true`, `dispatched=false`, `boundsVerified=false`. Application size constraints or asynchronous layout can produce `verification_failed` after dispatch. Inspect `requestedBounds`, `boundsBefore` and `boundsAfter`; do not blindly retry.
 
-Failure to enter PMV2 dispatches nothing. Restoration failure returns `dpiContextRestored=false` while preserving dispatch progress. HWND/thread/process checks and dispatch are non-atomic and cannot fully detect HWND reuse within the same thread/process. Workflow preflight, recovery-argument validation and same-connection idempotent replay are supported; `windowFromStep` is not supported. Third-party applications and cross-monitor DPI compatibility require separate acceptance.
+Failure to enter PMV2 dispatches nothing. Restoration failure returns `dpiContextRestored=false` while preserving dispatch progress. HWND/thread/process checks and dispatch are non-atomic and cannot fully detect HWND reuse within the same thread/process. Workflow preflight, recovery-argument validation and same-connection idempotent replay are supported. Use `windowFromStep` to consume a complete, unique filtered `window.list` or `window_present` result in the same workflow; omit the layout step's explicit hash. Missing, ambiguous or incomplete searches stop at the source before layout. Binding does not restore, focus or authorize retries. Third-party applications and cross-monitor DPI compatibility require separate acceptance.
+
+Example: discover a unique window and lay it out in one previewable workflow. Replace the process ID and title with the intended window selectors.
+
+```json
+{"idempotencyKey":"layout-report","steps":[
+  {"tool":"window.list","arguments":{"processId":42,"titleExact":"Report"}},
+  {"tool":"window.setBounds","windowFromStep":0,"arguments":{"left":-100,"top":40,"width":800,"height":600}}
+]}
+```
 
 ## Bring a resolved UIA item into view
 
