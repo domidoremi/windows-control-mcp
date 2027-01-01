@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.79.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.80.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -289,6 +289,8 @@ input/textarea/select/option、編集可能領域、script/style/template/noscri
 `timeoutMs` は `min(timeoutMs,2500)` ミリ秒のクライアント CDP I/O 予算です。リモート JavaScript の停止やブラウザー実行の厳密な期限は保証しません。期限後のサンプルは破棄します。ワークフローの `targetFromStep` も同じ制約で DOM 解決元を受け付けます。リプレイは再検索せず、値本文を保持しない過去のレシートを返します。
 
 ### Web 要素の出現・消失を待つ
+
+`condition="dom_value_equals"` と `expectedValue` で現在の `.value` property を待機します。例：`{"condition":"dom_value_equals","expectedValue":"Ready🦀","query":{"pageId":"<pageId>","selector":"#entry"}}`。autocomplete が空/on/off の textarea と text input のみを扱い、その他または保護された要素は直ちに失敗します。比較は大文字小文字、空白、Unicode を正規化せず保持し、空文字を含め最大 16384 Unicode scalar を受け付けます。要素不在または有効な不一致は再観測します。実際値と期待値の本文は結果、要約、監査、workflow/replay receipt に含めません。現在値の標本だけを確認し、value attribute や保存完了の証明にはしません。
 
 DOM provider を有効にし、ループバック CDP を設定してから `observe.waitFor` を呼び出します：`{"condition":"dom_present","query":{"pageId":"<pageId>","selector":"#save-success"},"timeoutMs":5000}`。読み込み表示の消失には `dom_absent` を使います。`query` は `selector`、`text`、`role`、`pageId`、`pageUrl`、`pageTitle` のみを受け付け、指定値は空白以外を含む文字列とし、要素の条件を一つ以上指定します。ウィンドウハッシュとネイティブ観測 sessionId は受け付けません。
 

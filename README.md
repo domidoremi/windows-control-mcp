@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.79.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.80.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -289,6 +289,8 @@ The text path skips input/textarea/select/option, editable regions, script/style
 `timeoutMs` accepts 50–5000 (default 1000); DOM uses a client CDP I/O budget of `min(timeoutMs,2500)` milliseconds. This does not cancel remote JavaScript or establish a hard browser execution deadline. Late samples are discarded. Workflow `targetFromStep` accepts a DOM resolve source with the same restrictions; replay returns historical receipts without re-querying or retaining value text.
 
 ### Wait for a web element to appear or disappear
+
+Use `condition="dom_value_equals"` with `expectedValue` to wait for the current `.value` property, for example `{"condition":"dom_value_equals","expectedValue":"Ready🦀","query":{"pageId":"<pageId>","selector":"#entry"}}`. Only textarea and text inputs with autocomplete empty/on/off are supported; other or protected controls fail immediately. Comparison preserves case, whitespace and Unicode without normalization, including empty strings, up to 16384 Unicode scalars. Missing elements and readable mismatches continue polling. Actual and expected text are omitted from results, summaries, audit and workflow/replay receipts. This verifies a sampled value, not a value attribute or proof of a completed save.
 
 With the DOM provider enabled and loopback CDP configured, call `observe.waitFor`: `{"condition":"dom_present","query":{"pageId":"<pageId>","selector":"#save-success"},"timeoutMs":5000}`. Use `dom_absent` to wait for a loading indicator to disappear. `query` accepts only `selector`, `text`, `role`, `pageId`, `pageUrl` and `pageTitle`; supplied fields must be nonblank strings, with at least one element locator. Window hashes and native observation sessionId are not accepted.
 

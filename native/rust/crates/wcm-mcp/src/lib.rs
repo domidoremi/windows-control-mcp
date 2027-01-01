@@ -739,6 +739,60 @@ mod tests {
     }
 
     #[test]
+    fn dom_value_wait_stdio_validates_expectations_and_effective_workflow_arguments() {
+        let audit_dir = WorkflowAuditDir::new();
+        let mut env = audit_dir.runtime_env();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER".into(), "1".into());
+        let runtime = Runtime::new(env);
+        let server = Server::new(&runtime);
+        let call = |name: &str, arguments: Value| {
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":name,"arguments":arguments}});
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            response["result"]["structuredContent"].clone()
+        };
+        let base = json!({"condition":"dom_value_equals","expectedValue":"private-expected-sentinel",
+            "query":{"selector":"#entry","pageId":"fixture"}});
+        for expected in [String::new(), " \t".into(), "中文🦀".into(), "🦀".repeat(16384)] {
+            let mut args = base.clone(); args["expectedValue"] = json!(expected);
+            let preview = call("workflow.run", json!({"dryRun":true,"steps":[{"tool":"observe.waitFor","arguments":args}]}));
+            assert_eq!(preview["ok"], true, "{preview}");
+            assert_eq!(preview["evidence"]["stepsRun"], 0);
+            assert!(!preview.to_string().contains("🦀"));
+        }
+        let mut missing = base.clone(); missing.as_object_mut().unwrap().remove("expectedValue");
+        for args in [missing,
+            json!({"condition":"dom_value_equals","expectedValue":false,"query":{"selector":"#entry"}}),
+            json!({"condition":"dom_value_equals","expectedValue":"🦀".repeat(16385),"query":{"selector":"#entry"}}),
+            json!({"condition":"dom_absent","expectedValue":"private-expected-sentinel","query":{"selector":"#entry"}}),
+        ] {
+            let result = call("observe.waitFor", args);
+            assert_eq!(result["error"]["code"], "validation_failed", "{result}");
+            assert!(!result.to_string().contains("private-expected-sentinel"));
+        }
+        for patch in [json!({"expectedValue":null}), json!({"condition":"dom_present"}),
+            json!({"windowHandleHash":"unrelated"}),json!({"sessionId":"unrelated"}),
+            json!({"query":{"selector":"#entry","extra":true}})] {
+            for dry in [true, false] {
+                let result = call("workflow.run", json!({"dryRun":dry,"steps":[
+                    {"tool":"health"},{"tool":"observe.waitFor","arguments":base}],
+                    "recoveryPatches":[{"stepIndex":1,"arguments":patch}]}));
+                assert_eq!(result["error"]["code"], "validation_failed", "{result}");
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert!(!result.to_string().contains("private-expected-sentinel"));
+            }
+        }
+        let repaired = call("workflow.run", json!({"dryRun":true,"steps":[{"tool":"observe.waitFor",
+            "arguments":{"condition":"dom_value_equals","query":{"selector":"#entry"}}}],
+            "recoveryPatches":[{"stepIndex":0,"arguments":{"expectedValue":"private-expected-sentinel"}}]}));
+        assert_eq!(repaired["ok"], true, "{repaired}");
+        assert!(!repaired.to_string().contains("private-expected-sentinel"));
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
     fn window_set_bounds_stdio_schema_and_preflight_reject_invalid_rectangles_without_dispatch() {
         let audit_dir = WorkflowAuditDir::new();
         let runtime = Runtime::new(audit_dir.runtime_env());
