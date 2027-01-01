@@ -207,7 +207,7 @@ fn check_client_config_with_command(
         ));
     }
 
-    // Without a requested profile, keep the manual install default but skip comparison.
+    // New entries default to manual. Existing entries keep their profile unless requested.
     let expected_profile = parse_automation_profile(options.expected_profile.as_deref().unwrap_or("manual"));
     if expected_profile.is_none() {
         issues.push(Issue::new(
@@ -217,19 +217,24 @@ fn check_client_config_with_command(
         ));
     }
 
-    let install_hint = |profile: &str| if target.config_format == "codex-toml" {
+    let install_hint = |profile: Option<&str>| if target.config_format == "codex-toml" {
         format!(
             "Update {} with [mcp_servers.windows-control-mcp], then restart Codex or start a new Codex session.",
             config_path.display()
         )
     } else {
+        let Ok(dev_executable) = std::env::current_exe() else {
+            return "Locate windows-control-dev and run install-client with the reported root, config and entrypoint paths; preserve the existing environment unless a profile change was requested.".to_owned();
+        };
         let mut command = format!(
-            "cargo run --manifest-path {} --bin windows-control-dev -- install-client --apply --root {} --config-path {} --profile {}",
-            powershell_literal(&entry_paths.manifest_path.to_string_lossy()),
+            "& {} install-client --apply --root {} --config-path {}",
+            powershell_literal(&dev_executable.to_string_lossy()),
             powershell_literal(&base_root.to_string_lossy()),
             powershell_literal(&config_path.to_string_lossy()),
-            powershell_literal(profile),
         );
+        if let Some(profile) = profile {
+            command.push_str(&format!(" --profile {}", powershell_literal(profile)));
+        }
         if entrypoint.is_some() {
             command.push_str(&format!(
                 " --entrypoint-path {}",
@@ -258,6 +263,8 @@ fn check_client_config_with_command(
     let mut entry_enabled = Some(true);
     let mut automation_profile: Option<String> = None;
     let mut observed_entry: Option<Value> = None;
+    let mut environment_requires_review = false;
+    let mut trusted_profile_conflict = false;
 
     if let Some(entry) = parsed_entry.as_ref() {
         if target.config_format == "codex-toml" {
@@ -283,6 +290,13 @@ fn check_client_config_with_command(
             Some(value) => Vec::<String>::deserialize(value).ok(),
         };
         let profile_env = client_profile_env(entry, &mut issues);
+        environment_requires_review = entry.get("env").is_some_and(|value|
+            value.as_object().is_none_or(|env| env.values().any(|value| !value.is_string())))
+            || (options.expected_profile.is_none() && profile_env.get(PROFILE_KEY)
+                .is_some_and(|value| parse_automation_profile(value).is_none()));
+        trusted_profile_conflict = options.expected_profile.is_some()
+            && expected_profile.is_some_and(|profile| profile != "dev-auto")
+            && profile_env.get(TRUSTED_KEY).is_some_and(|value| value == "1");
         let effective_profile = resolve_automation_profile(&profile_env);
         automation_profile = Some(effective_profile.to_owned());
 
@@ -396,10 +410,20 @@ fn check_client_config_with_command(
             ),
             reason: if entry_enabled == Some(false) { "entry_disabled" } else { "entry_invalid" }.to_owned(),
         });
+    } else if repair.is_some() && (environment_requires_review || trusted_profile_conflict) {
+        next_actions.push(NextAction {
+            action: "review-client-environment".to_owned(),
+            command: if trusted_profile_conflict {
+                "Review WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO in the selected client entry. It overrides the requested profile; install-client preserves this override and cannot resolve the mismatch by changing --profile alone."
+            } else {
+                "Correct the invalid environment shape, value types or automation profile in the selected client entry. install-client preserves existing fields and does not discard invalid environment data."
+            }.to_owned(),
+            reason: if trusted_profile_conflict { "trusted_profile_override" } else { "invalid_environment" }.to_owned(),
+        });
     } else if !missing_manifest && let (Some(profile), Some((action, reason))) = (expected_profile, repair) {
         next_actions.push(NextAction {
             action: action.to_owned(),
-            command: install_hint(profile),
+            command: install_hint((options.expected_profile.is_some() || parsed_entry.is_none()).then_some(profile)),
             reason: reason.to_owned(),
         });
     }
@@ -444,6 +468,47 @@ fn check_client_config_with_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_hints_preserve_profiles_and_require_review_for_invalid_environment_or_override() -> Result<(), String> {
+        let root = std::env::temp_dir().join(format!("wcm-dev-repair-hint-{}", wcm_core::trace_id()));
+        fs::create_dir(&root).map_err(|e| e.to_string())?;
+        let binary = root.join("server.exe");
+        fs::write(&binary, b"fixture").map_err(|e| e.to_string())?;
+        let config = root.join("client.json");
+        for (environment, requested, expected_action, expected_profile) in [
+            (json!({PROFILE_KEY:"desktop-auto","CUSTOM":"synthetic-private"}), None, "reinstall-client-config", None),
+            (json!({PROFILE_KEY:"desktop-auto"}), Some("manual"), "reinstall-client-config", Some("manual")),
+            (json!({PROFILE_KEY:"invalid"}), Some("input-auto"), "reinstall-client-config", Some("input-auto")),
+            (json!({PROFILE_KEY:"invalid"}), None, "review-client-environment", None),
+            (json!({PROFILE_KEY:"manual",TRUSTED_KEY:"1"}), Some("manual"), "review-client-environment", None),
+            (json!({PROFILE_KEY:"manual",TRUSTED_KEY:"1"}), Some("dev-auto"), "reinstall-client-config", Some("dev-auto")),
+            (json!({PROFILE_KEY:"manual",TRUSTED_KEY:"1"}), None, "reinstall-client-config", None),
+            (json!({"CUSTOM":42}), Some("manual"), "review-client-environment", None),
+            (Value::Null, None, "review-client-environment", None),
+        ] {
+            let original = json!({"mcpServers":{SERVER_NAME:{"command":"old.exe","env":environment}}}).to_string();
+            fs::write(&config, &original).map_err(|e| e.to_string())?;
+            let checked = check_client_config(ClientConfigOptions {
+                root: Some(root.clone()), config_path: Some(config.clone()),
+                entrypoint_path: Some(binary.clone()), expected_profile: requested.map(str::to_owned),
+                ..Default::default()
+            });
+            assert_eq!(checked.next_actions.len(), 1, "{checked:?}");
+            let action = &checked.next_actions[0];
+            assert_eq!(action.action, expected_action);
+            match expected_profile {
+                Some(profile) => assert!(action.command.contains(&format!("--profile '{profile}'"))),
+                None => assert!(!action.command.contains("--profile '")),
+            }
+            if expected_action == "review-client-environment" {
+                assert!(!action.command.starts_with("& "));
+            }
+            assert!(!serde_json::to_string(&checked).map_err(|e| e.to_string())?.contains("synthetic-private"));
+            assert_eq!(fs::read_to_string(&config).map_err(|e| e.to_string())?, original);
+        }
+        fs::remove_dir_all(root).map_err(|e| e.to_string())
+    }
 
     #[test]
     fn client_config_validates_all_env_value_types_in_json_and_toml_without_exposing_values() -> Result<(), String> {

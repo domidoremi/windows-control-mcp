@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.86.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.87.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -83,6 +83,10 @@ To compare the effective profile, add `--expected-profile input-auto`. Names are
 For a Cargo launch, `client-config-check` and `install-client` require a file at `native/rust/Cargo.toml` under the project root. If you see `cargo_workspace_missing`, check `--root` or use `--entrypoint-path` to point to the standalone server executable.
 
 `install-client` also requires Cargo to resolve from its process PATH. Otherwise both preview and `--apply` fail with `cargo_command_unresolved` before creating a backup or changing client configuration. Make Cargo available to the client process, or select the standalone server EXE with `--entrypoint-path`; EXE installs do not require Cargo. PATH resolution does not verify that Cargo can build or start the server.
+
+`install-client` repairs only the selected server's launch command and arguments. Existing client fields and environment entries are preserved, including numeric literals in custom fields. An omitted `--profile` preserves the existing profile (including an absent key); a new entry defaults to `manual`. An explicit `--profile` updates only that environment key. The trusted full-auto override is retained and can take precedence over the requested profile. Invalid entry/environment shapes or non-string environment values stop both preview and apply before backup or write. Preview templates show only the launch fields and a requested/new-entry profile, not preserved custom fields or environment values; they are not replacement entries. Changed existing files receive a rollback backup; matching entries are not rewritten.
+
+JSON repair hints invoke the actual `windows-control-dev` executable with PowerShell literal quoting, including standalone installations without Cargo sources. Existing profiles are not changed unless `--expected-profile` was specified. Invalid preserved environment data and conflicts with `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` require an explicit environment review instead of a destructive or ineffective reinstall hint. Checks never apply a repair or inspect the current client session.
 
 ### Verify the stdio connection
 

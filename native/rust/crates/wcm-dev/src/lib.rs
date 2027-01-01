@@ -748,13 +748,9 @@ mod tests {
 
         for checked in [missing, invalid] {
             let hint = &checked.next_actions[0].command;
-            assert!(
-                hint.contains(&format!(
-                    "--manifest-path '{}'",
-                    temp.join("native").join("rust").join("Cargo.toml").display(),
-                )),
-                "{hint}",
-            );
+            let dev = std::env::current_exe().map_err(|e| e.to_string())?;
+            assert!(hint.starts_with(&format!("& '{}' install-client", dev.display().to_string().replace('\'', "''"))), "{hint}");
+            assert!(!hint.contains("cargo run") && !hint.contains("--manifest-path"), "{hint}");
             assert!(hint.contains(&format!("--root '{}'", temp.display())), "{hint}");
             assert!(hint.contains(&format!("--config-path '{}'", config.display())), "{hint}");
             assert!(hint.contains("--profile 'manual'"), "{hint}");
