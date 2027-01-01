@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.69.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.70.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -206,6 +206,14 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 读取文档正文时，显式传入 `{"targetId":"<targetId>","includeText":true,"maxChars":4096,"evidenceLevel":"standard"}`。`includeText` 默认 `false`，与 `includeValue` 独立；确认控件未受保护后，仅读取 TextPattern 的 `DocumentRange`，在 `data.texts[0].text` 返回样本。`textObservation` 返回 `not_requested`、`observed`、`unsupported_pattern`、`protected_control`、`protection_unknown` 或 `read_failed`。`textReadAttempted` 标记已进入 DocumentRange 读取；不支持时不回退到其他正文来源。
 
 `textReturnedChars` 为返回的 Unicode 标量数；`textTruncated` 标记样本超出 `maxChars`。未获得样本时两者均为 `null`。向 provider 传递有限 UTF-16 预算并预留一个额外标量作为截断探针，不报告全文长度。成功读取空文档返回 `""`。正文不进入摘要、evidence 或工作流及重放回执。DocumentRange 可能不包含页眉、脚注、批注等辅助内容。
+
+### 读取文档选中文本
+
+对已定位、限定窗口的 UIA 文档调用 `target.read`：`{"targetId":"<targetId>","includeText":true,"textScope":"selection","maxChars":4096,"evidenceLevel":"standard"}`。省略 `textScope` 或使用 `document` 时保持上面的 DocumentRange 行为。`selection` 必须同时设置 `includeText=true`，不支持 DOM 目标。
+
+读取 `data.texts` 中按 provider 顺序排列的 `{rangeIndex,text}`。最多检查 16 个范围，共享一个以 Unicode 标量计数的 `maxChars` 预算，不插入分隔符。`selectionRangeCount` 为 provider 返回的范围数，`selectionRangesInspected` 为已检查范围数，`selectionCollapsedRanges` 为不读取正文的光标折叠范围数。完整空选区或仅含光标的选区返回 `texts=[]`；`unsupported_selection` 不代表确认没有选区。
+
+`textTruncationReason` 为 null、`character_limit`、`range_limit` 或 `character_and_range_limit`；`textTruncated=true` 表示字符或范围覆盖不完整，不报告遗漏长度。任一已尝试范围读取失败时丢弃全部选中文本并返回 `textObservation=read_failed`；身份丢失丢弃全部样本。读取不调用修改选区、焦点、滚动位置或剪贴板的 API，不回退到 OCR。选区可在调用间变化，样本不是原子快照。正文仍不进入摘要、evidence 或工作流及重放回执。
 
 ### 发现 DOM 候选元素
 

@@ -4082,10 +4082,37 @@ mod tests {
     }
 
     #[test]
+    fn workflow_selection_read_preflights_patched_flags_before_resolution() {
+        let mut env = crate::types::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT".into(), "0".into());
+        let runtime = Runtime::new(env);
+        let base = json!({"dryRun":true,"steps":[
+            {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture"}},
+            {"tool":"target.read","targetFromStep":0,"arguments":{"includeText":true,"textScope":"selection"}}
+        ]});
+        assert_eq!(runtime.run_tool("workflow.run", &base)["ok"], true);
+        for preview in [false, true] {
+            for include in [json!(false), json!(null)] {
+                let mut args = base.clone();
+                args["dryRun"] = json!(preview);
+                args["recoveryPatches"] = json!([{"stepIndex":1,"arguments":{"includeText":include}}]);
+                let result = runtime.run_tool("workflow.run", &args);
+                assert_eq!(result["error"]["code"], "validation_failed", "{result:?}");
+                assert_eq!(result["evidence"]["inputPath"], "$.steps[1].arguments.includeText");
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert_eq!(result["evidence"]["dispatched"], false);
+            }
+        }
+    }
+
+    #[test]
     fn workflow_document_receipts_and_idempotent_replay_omit_body() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let read = json!({"ok":true, "capability":"target.read",
-            "data":{"texts":[{"text":"synthetic-private-document"}],"rangeValues":[{"value":-23.75}]},
+            "data":{"textScope":"selection","texts":[
+                {"rangeIndex":0,"text":"synthetic-private-document"},
+                {"rangeIndex":2,"text":"synthetic-second-selection"}],"rangeValues":[{"value":-23.75}]},
             "evidence":{"textReadAttempted":true, "textObservation":"observed",
                 "textReturnedChars":26, "textTruncated":true, "rangeValueReadAttempted":true,
                 "rangeValueObservation":"observed", "dispatched":false}
@@ -4095,6 +4122,7 @@ mod tests {
             JsonObject::from_iter([("0".into(), receipt)]));
         let text = serde_json::to_string(&evidence).unwrap();
         assert!(!text.contains("synthetic-private-document"));
+        assert!(!text.contains("synthetic-second-selection"));
         assert!(!text.contains("texts"));
         assert!(!text.contains("rangeValues"));
         assert!(!text.contains("-23.75"));
@@ -4108,11 +4136,13 @@ mod tests {
         assert_eq!(replay["ok"], true);
         for result in [result, replay] {
             assert!(!serde_json::to_string(&result).unwrap().contains("synthetic-private-document"));
+            assert!(!serde_json::to_string(&result).unwrap().contains("synthetic-second-selection"));
             assert!(!serde_json::to_string(&result).unwrap().contains("-23.75"));
         }
         let state = runtime.state.read().unwrap();
         let CachedPlan::Completed { record, .. } = state.cached_plans.get("workflow.run:document-key").unwrap() else { panic!("missing completion") };
         assert!(!serde_json::to_string(&record.data).unwrap().contains("synthetic-private-document"));
+        assert!(!serde_json::to_string(&record.data).unwrap().contains("synthetic-second-selection"));
         assert!(!serde_json::to_string(&record.data).unwrap().contains("-23.75"));
     }
 

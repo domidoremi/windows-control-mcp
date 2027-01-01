@@ -1723,6 +1723,22 @@ mod tests {
     }
 
     #[test]
+    fn workflow_selection_read_binds_scope_into_plan_identity_and_rejects_dom() {
+        let plan = |args: Value| build_workflow_plan_checked(args.as_object().unwrap());
+        let base = json!({"steps":[
+            {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture"}},
+            {"tool":"target.read","targetFromStep":0,"arguments":{"includeText":true,"textScope":"selection"}}
+        ]});
+        assert!(plan(base.clone()).is_ok());
+        let mut document = base.clone();
+        document["steps"][1]["arguments"]["textScope"] = json!("document");
+        assert_ne!(plan(base.clone()).unwrap().current_plan_id, plan(document).unwrap().current_plan_id);
+        let mut dom = base;
+        dom["steps"][0]["arguments"] = json!({"kind":"dom","query":{"selector":"#entry"}});
+        assert_eq!(plan(dom).unwrap_err().input_path, "$.steps[1].arguments.includeText");
+    }
+
+    #[test]
     fn workflow_window_bindings_require_a_filtered_source_and_identify_the_plan() {
         let plan = |args: Value| build_workflow_plan_checked(args.as_object().unwrap());
         let list = json!({"tool":"window.list","arguments":{"processId":42}});
