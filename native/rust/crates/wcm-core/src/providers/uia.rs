@@ -1825,6 +1825,145 @@ mod imp {
         result
     }
 
+    pub fn uia_set_expansion(
+        target: &JsonObject, expand: bool, timeout_ms: u64,
+    ) -> Result<JsonObject, ProviderError> {
+        observe_action(target, "uia-semantic", "uia_expansion_readback", |dispatch| {
+            let mut result = uia_set_expansion_dispatch(target, expand, timeout_ms, dispatch);
+            let out = match &mut result {
+                Ok(out) => out,
+                Err(error) => &mut error.payload,
+            };
+            if !out.contains_key("expansionStateAfter") {
+                attach_expansion_readback(out, None, None, expand, false, false);
+            }
+            result
+        })
+    }
+
+    fn attach_expansion_readback(
+        out: &mut JsonObject, before: Option<ExpandCollapseState>, after: Option<ExpandCollapseState>,
+        expand: bool, acknowledged: bool, already_satisfied: bool,
+    ) {
+        let before = before.and_then(expansion_name);
+        let after = after.and_then(expansion_name);
+        let expected = if expand { "expanded" } else { "collapsed" };
+        out.insert("expansionStateBefore".into(), json!(before));
+        out.insert("expansionStateAfter".into(), json!(after));
+        out.insert("expectedExpansionState".into(), json!(expected));
+        out.insert("expansionChangeObserved".into(), json!(before.zip(after).map(|(a, b)| a != b)));
+        out.insert("expansionSetAcknowledged".into(), json!(acknowledged));
+        out.insert("expansionVerified".into(), json!(acknowledged && after == Some(expected)));
+        out.insert("expansionAlreadySatisfied".into(), json!(already_satisfied));
+    }
+
+    fn set_expansion_with_identity(
+        dispatch: &mut DispatchProgress, expand: bool, mut matches: impl FnMut() -> bool,
+        mut sample: impl FnMut() -> Option<ExpandCollapseState>,
+        operation: impl FnOnce() -> Result<(), ProviderError>,
+    ) -> Result<JsonObject, ProviderError> {
+        let action = if expand { "expand" } else { "collapse" };
+        let matched = matches();
+        let before = if matched { sample() } else { None };
+        // Sampling enters the provider. Identity must still match before any mutation.
+        if !matched || !matches() {
+            let mut error = stale_window_read(Ok(JsonObject::new()), action);
+            attach_expansion_readback(&mut error.payload, None, None, expand, false, false);
+            error.payload.insert("targetIdentityMatched".into(), json!(false));
+            error.payload.insert("targetIdentityCheckPhase".into(), json!("before_dispatch"));
+            return Err(error);
+        }
+        match before {
+            Some(state) if state == ExpandCollapseState_LeafNode => {
+                let mut error = uia_error("unsupported_target", "A leaf node cannot expand or collapse.", action);
+                attach_expansion_readback(&mut error.payload, before, None, expand, false, false);
+                return Err(error);
+            }
+            Some(state) if matches!(expansion_name(state), Some("collapsed" | "expanded" | "partiallyExpanded")) => {}
+            _ => {
+                let mut error = uia_error("provider_unavailable", "The current UIA expansion state is unavailable or unknown.", action);
+                attach_expansion_readback(&mut error.payload, before, None, expand, false, false);
+                return Err(error);
+            }
+        }
+        let expected = if expand { ExpandCollapseState_Expanded } else { ExpandCollapseState_Collapsed };
+        let already_satisfied = before == Some(expected);
+        let primitive = if expand { "ExpandCollapsePattern.Expand" } else { "ExpandCollapsePattern.Collapse" };
+        let mut result = if already_satisfied {
+            Ok(JsonObject::new())
+        } else {
+            dispatch.call(primitive, true, operation).map(|()| JsonObject::new())
+        };
+        let acknowledged = !already_satisfied && result.is_ok();
+        let after = sample();
+        let matched = matches();
+        if !matched {
+            result = Err(stale_window_read(result, action));
+        }
+        let out = match &mut result {
+            Ok(out) => out,
+            Err(error) => &mut error.payload,
+        };
+        attach_expansion_readback(
+            out, before.filter(|_| matched), after.filter(|_| matched), expand, acknowledged,
+            already_satisfied && matched,
+        );
+        if already_satisfied {
+            out.insert("noOp".into(), json!(true));
+            out.insert("noOpReason".into(), json!("expansion_already_satisfied"));
+        }
+        out.insert("targetIdentityMatched".into(), json!(matched));
+        out.insert("targetIdentityCheckPhase".into(), json!(if already_satisfied { "after_read" } else { "after_dispatch" }));
+        result
+    }
+
+    fn uia_set_expansion_dispatch(
+        target: &JsonObject, expand: bool, timeout_ms: u64, dispatch: &mut DispatchProgress,
+    ) -> Result<JsonObject, ProviderError> {
+        let action = if expand { "expand" } else { "collapse" };
+        let required = |key: &str| target.get(key).and_then(Value::as_str).filter(|value| !value.trim().is_empty());
+        let hash = required("windowHandleHash").ok_or_else(|| uia_error(
+            "unsupported_target", "Setting expansion requires a window-scoped UIA target.", action,
+        ))?;
+        let runtime_id = required("runtimeIdHash").ok_or_else(|| uia_error(
+            "unsupported_target", "Setting expansion requires an already resolved UIA runtime identity.", action,
+        ))?;
+        let original = visual_target_by_hash(hash).ok_or_else(|| uia_error(
+            "stale_target", "The original UIA window is unavailable.", action,
+        ))?;
+        let _com = ComGuard::init()?;
+        let automation = create_automation()?;
+        let ResolvedElement { element: el, .. } = refind_or_stale(&automation, target, action, timeout_ms)
+            .map_err(|error| {
+                let mut error = target_read_search_failure(error);
+                error.message = "The UIA target could not be revalidated for expansion.".into();
+                error.payload.insert("message".into(), json!(error.message));
+                error.payload.insert("action".into(), json!(action));
+                error
+            })?;
+        let pattern = unsafe {
+            el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+        }.map_err(|_| uia_error(
+            "unsupported_target", "The UIA target does not expose ExpandCollapsePattern.", action,
+        ))?;
+        let mut out = set_expansion_with_identity(dispatch, expand, || {
+            TargetIdentity::capture(original.0) == Some(original.1)
+                && visual_target_by_hash(hash) == Some(original)
+                && element_runtime_id_hash(&el).ok().is_some_and(|id| id.eq_ignore_ascii_case(runtime_id))
+        }, || unsafe { pattern.CurrentExpandCollapseState() }.ok(), || {
+            (if expand { unsafe { pattern.Expand() } } else { unsafe { pattern.Collapse() } })
+                .map_err(|error| uia_error(
+                    "provider_unavailable", format!("ExpandCollapsePattern.{action} failed: {:?}", error.code()), action,
+                ))
+        })?;
+        out.insert("ok".into(), json!(true));
+        out.insert("provider".into(), json!("windows-rust"));
+        out.insert("mode".into(), json!("rust-uia"));
+        out.insert("action".into(), json!(action));
+        out.insert("pattern".into(), json!("ExpandCollapsePattern"));
+        Ok(out)
+    }
+
     fn uia_invoke_dispatch(
         target: &JsonObject,
         timeout_ms: u64,
@@ -2502,6 +2641,9 @@ mod imp {
             let toggle = unsafe {
                 el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
             }.ok().and_then(|pattern| unsafe { pattern.CurrentToggleState() }.ok()).and_then(toggle_state_name);
+            let expansion = unsafe {
+                el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+            }.ok().and_then(|pattern| unsafe { pattern.CurrentExpandCollapseState() }.ok()).and_then(expansion_name);
             let read_only = value_pattern.as_ref()
                 .and_then(|pattern| unsafe { pattern.CurrentIsReadOnly() }.ok()).map(|flag| flag.as_bool());
             let mut out = JsonObject::new();
@@ -2512,6 +2654,7 @@ mod imp {
             out.insert("isReadOnly".into(), json!(read_only));
             out.insert("isSelected".into(), json!(selected));
             out.insert("toggleState".into(), json!(toggle));
+            out.insert("expansionState".into(), json!(expansion));
             let mut value_read_attempted = false;
             attach_read_value(&mut out, include_value, max_chars, || {
                 let protection = unsafe { el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok();
@@ -3152,13 +3295,14 @@ mod imp {
             let error = read_with_identity(|| matches.next().unwrap(), || {
                 json!({"values":[{"text":"synthetic-secret-value"}], "texts":[{"text":"synthetic-document"}],
                     "textReadAttempted":true, "rangeValueReadAttempted":true,
-                    "rangeValues":[{"value":-23.75}], "isSelected":true}).as_object().unwrap().clone()
+                    "rangeValues":[{"value":-23.75}], "isSelected":true, "expansionState":"expanded"}).as_object().unwrap().clone()
             }).unwrap_err();
             assert_eq!(error.code, "stale_target");
             assert_eq!(error.payload["uiaReadIdentityMatched"], false);
             assert_eq!(error.payload["textReadAttempted"], true);
             assert_eq!(error.payload["rangeValueReadAttempted"], true);
             assert!(!error.payload.contains_key("rangeValues"));
+            assert!(!error.payload.contains_key("expansionState"));
             assert!(!Value::Object(error.payload.clone()).to_string().contains("-23.75"));
             assert!(!Value::Object(error.payload.clone()).to_string().contains("synthetic-document"));
             assert!(!Value::Object(error.payload).to_string().contains("synthetic-secret-value"));
@@ -3548,6 +3692,180 @@ mod imp {
                 assert_eq!(error.payload["scrollIntoViewAcknowledged"], false);
                 assert_eq!(error.payload["offscreenAfter"], Value::Null);
                 assert_eq!(error.payload["verified"], false);
+            }
+        }
+
+        #[test]
+        fn explicit_expansion_skips_an_already_satisfied_state_without_claiming_dispatch() {
+            for expand in [false, true] {
+                let expected = if expand { ExpandCollapseState_Expanded } else { ExpandCollapseState_Collapsed };
+                let out = observe_action(&JsonObject::new(), "uia-semantic", "uia_expansion_readback", |dispatch| {
+                    set_expansion_with_identity(dispatch, expand, || true, || Some(expected), || panic!("no-op dispatched"))
+                }).unwrap();
+                assert_eq!(out["dispatched"], false);
+                assert_eq!(out["dispatchPrimitiveAttempts"], 0);
+                assert_eq!(out["dispatchPrimitiveAcknowledgements"], 0);
+                assert_eq!(out["lastDispatchPrimitive"], Value::Null);
+                assert_eq!(out["expansionAlreadySatisfied"], true);
+                assert_eq!(out["noOp"], true);
+                assert_eq!(out["noOpReason"], "expansion_already_satisfied");
+                assert_eq!(out["expansionStateBefore"], json!(expansion_name(expected)));
+                assert_eq!(out["expansionStateAfter"], json!(expansion_name(expected)));
+                assert_eq!(out["expansionChangeObserved"], false);
+                assert_eq!(out["expansionSetAcknowledged"], false);
+                assert_eq!(out["expansionVerified"], false);
+                assert_eq!(out["verified"], false);
+            }
+        }
+
+        #[test]
+        fn explicit_expansion_no_op_reports_concurrent_state_change_without_retry() {
+            for expand in [false, true] {
+                let expected = if expand { ExpandCollapseState_Expanded } else { ExpandCollapseState_Collapsed };
+                let changed = if expand { ExpandCollapseState_Collapsed } else { ExpandCollapseState_Expanded };
+                let mut samples = [Some(expected), Some(changed)].into_iter();
+                let out = observe_action(&JsonObject::new(), "uia-semantic", "uia_expansion_readback", |dispatch| {
+                    set_expansion_with_identity(dispatch, expand, || true, || samples.next().unwrap(), || panic!("no-op retried"))
+                }).unwrap();
+                assert_eq!(out["noOp"], true);
+                assert_eq!(out["expansionAlreadySatisfied"], true);
+                assert_eq!(out["expansionSetAcknowledged"], false);
+                assert_eq!(out["expansionStateBefore"], json!(expansion_name(expected)));
+                assert_eq!(out["expansionStateAfter"], json!(expansion_name(changed)));
+                assert_eq!(out["expansionChangeObserved"], true);
+                assert_eq!(out["expansionVerified"], false);
+                assert_eq!(out["dispatched"], false);
+                assert_eq!(out["dispatchPrimitiveAttempts"], 0);
+            }
+        }
+
+        #[test]
+        fn explicit_expansion_rejects_leaf_unknown_and_unreadable_state_before_dispatch() {
+            for expand in [false, true] {
+                for (state, code) in [
+                    (Some(ExpandCollapseState_LeafNode), "unsupported_target"),
+                    (Some(ExpandCollapseState(99)), "provider_unavailable"),
+                    (None, "provider_unavailable"),
+                ] {
+                    let samples = std::cell::Cell::new(0);
+                    let error = observe_action(&JsonObject::new(), "uia-semantic", "uia_expansion_readback", |dispatch| {
+                        set_expansion_with_identity(dispatch, expand, || true, || {
+                            samples.set(samples.get() + 1);
+                            state
+                        }, || panic!("invalid state dispatched"))
+                    }).unwrap_err();
+                    assert_eq!(error.code, code);
+                    assert_eq!(samples.get(), 1);
+                    assert_eq!(error.payload["dispatched"], false);
+                    assert_eq!(error.payload["dispatchPrimitiveAttempts"], 0);
+                    assert_eq!(error.payload["expansionStateAfter"], Value::Null);
+                    assert_eq!(error.payload["expansionSetAcknowledged"], false);
+                    assert_eq!(error.payload["expansionVerified"], false);
+                }
+            }
+        }
+
+        #[test]
+        fn explicit_expansion_dispatches_the_requested_direction_once_and_checks_readback() {
+            for expand in [false, true] {
+                let expected = if expand { ExpandCollapseState_Expanded } else { ExpandCollapseState_Collapsed };
+                let primitive = if expand { "ExpandCollapsePattern.Expand" } else { "ExpandCollapsePattern.Collapse" };
+                for before in [ExpandCollapseState_PartiallyExpanded, if expand { ExpandCollapseState_Collapsed } else { ExpandCollapseState_Expanded }] {
+                    for (after, verified) in [(Some(expected), true), (Some(before), false), (None, false), (Some(ExpandCollapseState(99)), false)] {
+                        let mut samples = [Some(before), after].into_iter();
+                        let calls = std::cell::Cell::new(0);
+                        let out = observe_action(&JsonObject::new(), "uia-semantic", "uia_expansion_readback", |dispatch| {
+                            set_expansion_with_identity(dispatch, expand, || true, || samples.next().unwrap(), || {
+                                calls.set(calls.get() + 1);
+                                Ok(())
+                            })
+                        }).unwrap();
+                        assert_eq!(calls.get(), 1);
+                        assert_eq!(out["dispatched"], true);
+                        assert_eq!(out["dispatchPrimitiveAttempts"], 1);
+                        assert_eq!(out["dispatchPrimitiveAcknowledgements"], 1);
+                        assert_eq!(out["lastDispatchPrimitive"], primitive);
+                        assert_eq!(out["expansionAlreadySatisfied"], false);
+                        assert_eq!(out["expansionSetAcknowledged"], true);
+                        assert_eq!(out["expansionVerified"], verified);
+                        assert_eq!(out["expansionStateAfter"], json!(after.and_then(expansion_name)));
+                        assert_eq!(out["verified"], false);
+                        assert_eq!(out["fallbackAttempted"], false);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn explicit_expansion_failure_is_not_promoted_by_matching_readback() {
+            for identity_matched in [false, true] {
+                let mut checks = [true, true, identity_matched].into_iter();
+                let mut samples = [Some(ExpandCollapseState_Collapsed), Some(ExpandCollapseState_Expanded)].into_iter();
+                let error = observe_action(&JsonObject::new(), "uia-semantic", "uia_expansion_readback", |dispatch| {
+                    set_expansion_with_identity(dispatch, true, || checks.next().unwrap(), || samples.next().unwrap(), || {
+                        Err(uia_error("provider_unavailable", "Expansion acknowledgement was unavailable.", "expand"))
+                    })
+                }).unwrap_err();
+                assert_eq!(error.code, if identity_matched { "provider_unavailable" } else { "stale_target" });
+                let out = error.payload;
+                assert_eq!(out["dispatched"], Value::Null);
+                assert_eq!(out["partialDispatchPossible"], true);
+                assert_eq!(out["dispatchPrimitiveAttempts"], 1);
+                assert_eq!(out["dispatchPrimitiveAcknowledgements"], 0);
+                assert_eq!(out["expansionStateAfter"], if identity_matched { json!("expanded") } else { Value::Null });
+                assert_eq!(out["expansionSetAcknowledged"], false);
+                assert_eq!(out["expansionVerified"], false);
+                assert_eq!(out["verified"], false);
+            }
+        }
+
+        #[test]
+        fn explicit_expansion_identity_loss_prevents_dispatch_or_revokes_samples() {
+            for already_satisfied in [false, true] {
+                for states in [[false, false, false], [true, false, false], [true, true, false]] {
+                    let mut checks = states.into_iter();
+                    let dispatched = std::cell::Cell::new(false);
+                    let sampled = std::cell::Cell::new(false);
+                    let error = observe_action(&JsonObject::new(), "uia-semantic", "uia_expansion_readback", |dispatch| {
+                        set_expansion_with_identity(dispatch, true, || checks.next().unwrap(), || {
+                            sampled.set(true);
+                            Some(if already_satisfied { ExpandCollapseState_Expanded } else { ExpandCollapseState_Collapsed })
+                        }, || {
+                            dispatched.set(true);
+                            Ok(())
+                        })
+                    }).unwrap_err();
+                    assert_eq!(error.code, "stale_target");
+                    assert_eq!(sampled.get(), states[0]);
+                    assert_eq!(dispatched.get(), !already_satisfied && states[0] && states[1]);
+                    let out = error.payload;
+                    assert_eq!(out["dispatchPrimitiveAttempts"], usize::from(dispatched.get()));
+                    assert_eq!(out["dispatchPrimitiveAcknowledgements"], usize::from(dispatched.get()));
+                    assert_eq!(out["expansionSetAcknowledged"], dispatched.get());
+                    assert_eq!(out["targetIdentityMatched"], false);
+                    assert_eq!(out["targetResolved"], false);
+                    assert_eq!(out["expansionAlreadySatisfied"], false);
+                    for key in ["expansionStateBefore", "expansionStateAfter", "expansionChangeObserved"] {
+                        assert_eq!(out[key], Value::Null, "{key}");
+                    }
+                    assert_eq!(out["expansionVerified"], false);
+                    assert_eq!(out["verified"], false);
+                }
+            }
+        }
+
+        #[test]
+        fn explicit_expansion_requires_resolved_window_identity_before_com_access() {
+            for expand in [false, true] {
+                for target in [json!({}), json!({"windowHandleHash":"fixture"}), json!({"runtimeIdHash":"fixture"})] {
+                    let error = uia_set_expansion(target.as_object().unwrap(), expand, 50).unwrap_err();
+                    assert_eq!(error.code, "unsupported_target");
+                    assert_eq!(error.payload["dispatched"], false);
+                    assert_eq!(error.payload["dispatchPrimitiveAttempts"], 0);
+                    assert_eq!(error.payload["expansionStateBefore"], Value::Null);
+                    assert_eq!(error.payload["expansionStateAfter"], Value::Null);
+                    assert_eq!(error.payload["expansionVerified"], false);
+                }
             }
         }
 
@@ -4895,7 +5213,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{uia_find, uia_invoke, uia_read, uia_scroll, uia_scroll_into_view, uia_select, uia_set_range_value, uia_set_value};
+pub use imp::{uia_find, uia_invoke, uia_read, uia_scroll, uia_scroll_into_view, uia_select, uia_set_expansion, uia_set_range_value, uia_set_value};
 
 #[cfg(windows)]
 pub(crate) use imp::{ComGuard, WaitReader, create_automation, uia_list};
@@ -5056,6 +5374,25 @@ pub fn uia_scroll_into_view(
             "COM IUIAutomation provider is only available on Windows.",
         );
         attach_scroll_item_readback(&mut error.payload, None, None, false);
+        Err(error)
+    })
+}
+
+#[cfg(not(windows))]
+pub fn uia_set_expansion(
+    target: &crate::types::JsonObject, expand: bool, _timeout_ms: u64,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    super::action_evidence::observe_action(target, "uia-semantic", "uia_expansion_readback", |_| {
+        let mut error = crate::providers::ProviderError::unavailable(
+            "COM IUIAutomation provider is only available on Windows.",
+        );
+        for key in ["expansionStateBefore", "expansionStateAfter", "expansionChangeObserved"] {
+            error.payload.insert(key.into(), serde_json::Value::Null);
+        }
+        error.payload.insert("expectedExpansionState".into(), serde_json::json!(if expand { "expanded" } else { "collapsed" }));
+        error.payload.insert("expansionVerified".into(), serde_json::json!(false));
+        error.payload.insert("expansionSetAcknowledged".into(), serde_json::json!(false));
+        error.payload.insert("expansionAlreadySatisfied".into(), serde_json::json!(false));
         Err(error)
     })
 }

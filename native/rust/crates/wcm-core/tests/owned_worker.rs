@@ -2005,6 +2005,16 @@ $progress = [System.Windows.Controls.ProgressBar]::new()
 $progress.Minimum = 0; $progress.Maximum = 200; $progress.Value = 72.5
 [System.Windows.Automation.AutomationProperties]::SetAutomationId($progress, '86')
 [void]$panel.Children.Add($progress)
+$tree = [System.Windows.Controls.TreeView]::new()
+$parent = [System.Windows.Controls.TreeViewItem]::new()
+$parent.Header = 'Expandable parent'
+[System.Windows.Automation.AutomationProperties]::SetAutomationId($parent, '87')
+$leaf = [System.Windows.Controls.TreeViewItem]::new()
+$leaf.Header = 'Leaf child'
+[System.Windows.Automation.AutomationProperties]::SetAutomationId($leaf, '88')
+[void]$parent.Items.Add($leaf)
+[void]$tree.Items.Add($parent)
+[void]$panel.Children.Add($tree)
 $window.Content = $panel
 [void]$window.ShowDialog()
 "#;
@@ -2039,6 +2049,43 @@ $window.Content = $panel
             let empty = resolve(EMPTY_DOCUMENT_ID);
             let slider = resolve(85);
             let progress = resolve(86);
+            let parent = resolve(87);
+            let read_expansion = |target: &str| {
+                let result = runtime.run_tool("target.read", &json!({"targetId":target}));
+                assert_eq!(result["ok"], true, "{result:?}");
+                result["data"]["expansionState"].as_str().expect("readable expansion state").to_owned()
+            };
+            assert_eq!(read_expansion(&parent), "collapsed");
+            for (action, state, no_op) in [
+                ("collapse", "collapsed", true), ("expand", "expanded", false),
+                ("expand", "expanded", true), ("collapse", "collapsed", false),
+            ] {
+                let result = runtime.run_tool("action.interact", &json!({
+                    "action":action,"targetId":parent,"executionMode":"semantic"
+                }));
+                assert_eq!(result["ok"], true, "{result:?}");
+                for section in ["data", "evidence"] {
+                    assert_eq!(result[section]["expansionStateAfter"], state);
+                    assert_eq!(result[section]["expansionAlreadySatisfied"], no_op);
+                    assert_eq!(result[section]["expansionSetAcknowledged"], !no_op);
+                    assert_eq!(result[section]["expansionVerified"], !no_op);
+                    assert_eq!(result[section]["dispatched"], !no_op);
+                    assert_eq!(result[section]["dispatchPrimitiveAttempts"], usize::from(!no_op));
+                    assert_eq!(result[section]["verified"], false);
+                    assert_eq!(result[section]["fallbackAttempted"], false);
+                }
+                assert_eq!(read_expansion(&parent), state);
+            }
+            let expanded = runtime.run_tool("action.interact", &json!({"action":"expand","targetId":parent}));
+            assert_eq!(expanded["ok"], true, "{expanded:?}");
+            let leaf = resolve(88);
+            assert_eq!(read_expansion(&leaf), "leafNode");
+            for action in ["expand", "collapse"] {
+                let result = runtime.run_tool("action.interact", &json!({"action":action,"targetId":leaf}));
+                assert_eq!(result["error"]["code"], "unsupported_target", "{result:?}");
+                assert_eq!(result["evidence"]["dispatched"], false);
+                assert_eq!(result["evidence"]["dispatchPrimitiveAttempts"], 0);
+            }
             let cached = runtime.run_tool("target.preview", &json!({"targetId":slider}));
             assert!(cached["data"]["target"]["supportedPatterns"].as_array().unwrap().contains(&json!("RangeValue")), "{cached:?}");
             let omitted_range = runtime.run_tool("target.read", &json!({"targetId":slider}));
@@ -2177,9 +2224,12 @@ $window.Content = $panel
         let cases = outcome.unwrap();
         assert_eq!(closed["data"]["processCleanupVerified"], true);
         assert_eq!(before.foreground.zip(after.foreground).map(|(a,b)| a == b), Some(true));
-        assert_eq!(before.cursor.zip(after.cursor).map(|(a,b)| a == b), Some(true));
+        assert_eq!(before.cursor.zip(after.cursor).map(|(a,b)| a == b), Some(true),
+            "Document/range/expansion assertions completed; cursor {:?} -> {:?}, input tick {:?} -> {:?}; cause not established",
+            before.cursor, after.cursor, before.input_tick, after.input_tick);
         println!("document-readback={}", json!({"documentCasesPassed":cases,"rangeValueCasesPassed":3,
             "rangeValueWriteCasesPassed":9,"rangeValueWorkflowReplaySkippedDispatch":true,
+            "expansionCasesPassed":7,
             "cleanupVerified":true, "foregroundPreserved":true, "cursorPreserved":true}));
     }
 

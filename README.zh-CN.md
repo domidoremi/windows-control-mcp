@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.61.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.62.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -214,6 +214,14 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 `rangeValueSetAcknowledged` 表示 setter 确认；`expectedRangeValueObserved` 比较有限后值是否精确等于请求值，`rangeValueChangeObserved` 比较前后值。`rangeValueVerified` 要求 setter 确认、身份匹配且后值精确相等；整体 `verified=false`，不证明应用完成了业务操作。量化后的不同值如实返回不匹配。读回不可用时比较为 null，身份失效会撤销比较并保留派发进度。动作回执不含请求数值、前后样本或上下限；实际数值须显式 `target.read(includeRangeValue=true)`。
 
 重复设同一值仍可能有副作用。需要幂等恢复时使用下述 workflow.run；重放不再次设值。
+
+### 展开或折叠控件
+
+对已解析、窗口限定且提供 ExpandCollapsePattern 的 UIA 目标，调用 `action.interact` 并传入 `{"action":"expand","targetId":"<targetId>","executionMode":"semantic"}`，折叠使用 `collapse`。仅支持 auto/semantic，不回退到点击、消息或系统输入；现有 `click` 行为不变。`target.read` 返回 `expansionState`：`collapsed`、`expanded`、`partiallyExpanded`、`leafNode`，不可读时为 null。
+
+初始状态已匹配时跳过操作，返回 `noOp=true`、`expansionAlreadySatisfied=true` 和零次分发。否则最多尝试一次 Expand 或 Collapse。叶节点、未知或不可读状态在分发前停止。前后采样不具原子性：no-op 记录初始匹配，不保证状态随后不再变化。
+
+`expansionSetAcknowledged` 记录 API 确认；`expansionVerified` 要求确认、身份匹配及后读状态符合请求，no-op 时保持 false；整体 `verified` 仍为 false。身份丢失时丢弃状态样本和比较，保留 API 确认与分发进度。`timeoutMs` 限制查找，不限制同步 COM 调用。分发结果不明确时先检查状态再重试；该操作不证明应用级完成，也不排除第三方 provider 副作用。
 
 ### 在同一工作流中定位、操作并读取
 

@@ -1378,6 +1378,8 @@ impl Runtime {
                         | "scroll"
                         | "scrollIntoView"
                         | "setRangeValue"
+                        | "expand"
+                        | "collapse"
                         | "typeText"
                         | "pressKey"
                         | "hotkey"
@@ -1390,7 +1392,7 @@ impl Runtime {
                     tool,
                     started_at,
                     Some("$.action"),
-                    "action.interact.action must be one of click, doubleClick, rightClick, longPress, drag, hover, scroll, scrollIntoView, setRangeValue, typeText, pressKey, or hotkey.",
+                    "action.interact.action must be one of click, doubleClick, rightClick, longPress, drag, hover, scroll, scrollIntoView, setRangeValue, expand, collapse, typeText, pressKey, or hotkey.",
                 );
             }
         };
@@ -1518,7 +1520,7 @@ impl Runtime {
             .and_then(Value::as_str)
             .unwrap_or("");
 
-        if matches!(action, "scrollIntoView" | "setRangeValue")
+        if matches!(action, "scrollIntoView" | "setRangeValue" | "expand" | "collapse")
             && (!matches!(execution_mode, "auto" | "semantic") || target_route != "uia")
         {
             return self.action_interact_validation_failure(
@@ -1595,6 +1597,7 @@ impl Runtime {
             let semantic_res = match action {
                 "scrollIntoView" => Some((uia_ops.scroll_into_view)(t, timeout_ms)),
                 "setRangeValue" => range_value.map(|value| (uia_ops.set_range_value)(t, value, timeout_ms)),
+                "expand" | "collapse" => Some((uia_ops.set_expansion)(t, action == "expand", timeout_ms)),
                 "click" => match parse_interact_button(action, args) {
                     Ok(bg_input::MouseButton::Left) => Some((uia_ops.invoke)(t, timeout_ms)),
                     Ok(_) => None,
@@ -2338,6 +2341,7 @@ impl LegacySemanticUiaOps<'static> {
 
 struct UiaSemanticOps<'a> {
     invoke: UiaInvokeFn<'a>,
+    set_expansion: &'a dyn Fn(&JsonObject, bool, u64) -> Result<JsonObject, ProviderError>,
     set_range_value: UiaSetRangeValueFn<'a>,
     set_value: UiaSetValueFn<'a>,
     scroll: UiaScrollFn<'a>,
@@ -2348,6 +2352,7 @@ impl UiaSemanticOps<'static> {
     fn live() -> Self {
         Self {
             invoke: &uia::uia_invoke,
+            set_expansion: &uia::uia_set_expansion,
             set_range_value: &uia::uia_set_range_value,
             set_value: &uia::uia_set_value,
             scroll: &uia::uia_scroll,
@@ -5106,6 +5111,67 @@ mod tests {
                 assert!(!Value::Object(view).to_string().contains("fixture text"));
             }
         }
+    }
+
+    #[test]
+    fn explicit_expansion_routes_requested_state_and_preserves_no_op_receipts() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("action.interact").unwrap();
+        runtime.set_target("item", json!({"route":"uia","windowHandleHash":"fixture"}).as_object().unwrap().clone());
+        let calls = std::cell::Cell::new(0);
+        let expand = |_: &JsonObject, expanded: bool, timeout: u64| {
+            calls.set(calls.get() + 1);
+            assert_eq!(timeout, 250);
+            let state = if expanded { "expanded" } else { "collapsed" };
+            Ok(json!({"expansionStateBefore":state,"expansionStateAfter":state,
+                "expectedExpansionState":state,"expansionAlreadySatisfied":true,
+                "expansionSetAcknowledged":false,"expansionChangeObserved":false,"expansionVerified":false,
+                "noOp":true,"noOpReason":"already_in_requested_state","dispatched":false,
+                "dispatchPrimitiveAttempts":0,"dispatchPrimitiveAcknowledgements":0,
+                "verified":false,"fallbackAttempted":false
+            }).as_object().unwrap().clone())
+        };
+        let ops = UiaSemanticOps { set_expansion: &expand, ..UiaSemanticOps::live() };
+        for action in ["expand", "collapse"] {
+            for mode in ["auto", "semantic"] {
+                let args = json!({"action":action,"targetId":"item","executionMode":mode,"timeoutMs":250});
+                let result = runtime.action_interact_dispatch_with_uia(&tool, 0, args.as_object().unwrap(), &mut None, &ops);
+                assert_eq!(result["ok"], true, "{result:?}");
+                for level in ["standard", "summary"] {
+                    let view = crate::result::apply_evidence_level(result.clone(), Some(level), None);
+                    for section in ["evidence", if level == "standard" { "data" } else { "summary" }] {
+                        assert_eq!(view[section]["expansionStateAfter"], if action == "expand" { "expanded" } else { "collapsed" });
+                        assert_eq!(view[section]["expansionAlreadySatisfied"], true);
+                        assert_eq!(view[section]["expansionSetAcknowledged"], false);
+                        assert_eq!(view[section]["expansionVerified"], false);
+                        assert_eq!(view[section]["noOp"], true);
+                        assert_eq!(view[section]["dispatched"], false);
+                    }
+                }
+            }
+            for args in [
+                json!({"action":action}),
+                json!({"action":action,"targetId":"item","executionMode":"background"}),
+                json!({"action":action,"targetId":"item","executionMode":"intrusive"}),
+                json!({"action":action,"targetId":"item","rangeValue":25}),
+                json!({"action":action,"targetId":"item","windowHandleHash":"conflict"}),
+            ] {
+                let mut wake = None;
+                let result = runtime.action_interact_dispatch_with_uia(&tool, 0, args.as_object().unwrap(), &mut wake, &ops);
+                assert_eq!(result["ok"], false, "{result:?}");
+                assert_eq!(result["evidence"]["dispatched"], false);
+                assert_eq!(result["evidence"]["fallbackAttempted"], false);
+                assert!(wake.is_none());
+            }
+            for route in ["dom", "point", "ocr", "image"] {
+                runtime.set_target("other", json!({"route":route}).as_object().unwrap().clone());
+                let result = runtime.action_interact_dispatch_with_uia(&tool, 0,
+                    json!({"action":action,"targetId":"other"}).as_object().unwrap(), &mut None, &ops);
+                assert_eq!(result["error"]["code"], "validation_failed");
+                assert_eq!(result["evidence"]["dispatched"], false);
+            }
+        }
+        assert_eq!(calls.get(), 4);
     }
 
     #[test]
