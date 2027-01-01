@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use wcm_smoke::charmap_suite::{CharmapScenario, run_charmap_scenario};
 use wcm_smoke::fixture_window::run_fixture_window;
+use wcm_smoke::handshake::run_handshake_smoke;
 use wcm_smoke::suites::{
     CoreSmokeOptions, SmokeReport, run_agent_lifecycle_smoke, run_core_smoke,
     run_install_rollback_smoke, run_win32_fixture_smoke, run_win32_fixture_with_budget,
@@ -49,12 +50,13 @@ fn parse_options(
         };
         match (command, flag.as_str()) {
             (
-                "core" | "install-rollback" | "win32-fixture" | "charmap" | "agent-lifecycle",
+                "core" | "handshake" | "install-rollback" | "win32-fixture" | "charmap"
+                | "agent-lifecycle",
                 "--root",
             ) if opts.core.root.is_none() => {
                 opts.core.root = Some(PathBuf::from(value()?));
             }
-            ("core" | "win32-fixture" | "charmap", "--server-bin")
+            ("core" | "handshake" | "win32-fixture" | "charmap", "--server-bin")
                 if opts.core.server_bin.is_none() =>
             {
                 opts.core.server_bin = Some(PathBuf::from(value()?));
@@ -81,12 +83,16 @@ fn parse_options(
     if command == "charmap" && opts.core.server_bin.is_none() {
         return Err("charmap requires --server-bin pointing to an already built server".into());
     }
+    if command == "handshake" && opts.core.server_bin.is_none() {
+        return Err("handshake requires --server-bin pointing to an already built server".into());
+    }
     Ok(opts)
 }
 
 fn print_usage() {
     eprintln!("usage:");
     eprintln!("  windows-control-smoke core [--root <dir>] [--server-bin <path>]");
+    eprintln!("  windows-control-smoke handshake [--root <dir>] --server-bin <path>");
     eprintln!("  windows-control-smoke install-rollback [--root <dir>]");
     eprintln!(
         "  windows-control-smoke win32-fixture [--root <dir>] [--server-bin <path>] [--uia-search-ms <50..5000>]"
@@ -118,6 +124,7 @@ fn run() -> ExitCode {
     };
     let result = match command {
         "core" => run_core_smoke(opts.core),
+        "handshake" => run_handshake_smoke(opts.core),
         "install-rollback" => run_install_rollback_smoke(opts.core.root.as_deref()),
         "agent-lifecycle" => run_agent_lifecycle_smoke(opts.core.root.as_deref()),
         "win32-fixture" => match opts.budget_ms {
@@ -164,6 +171,29 @@ mod tests {
 
     fn parse(command: &str, args: &[&str]) -> Result<SmokeOptions, String> {
         parse_options(command, args.iter().copied().map(String::from))
+    }
+
+    #[test]
+    fn handshake_cli_requires_one_explicit_binary_without_other_suite_options() {
+        assert!(
+            parse("handshake", &[])
+                .unwrap_err()
+                .contains("--server-bin")
+        );
+        let options = parse("handshake", &["--server-bin", "C:/a server/native.exe"]).unwrap();
+        assert_eq!(
+            options.core.server_bin,
+            Some(PathBuf::from("C:/a server/native.exe"))
+        );
+        for args in [
+            vec!["--server-bin"],
+            vec!["--server-bin", " "],
+            vec!["--server-bin", "a.exe", "--server-bin", "b.exe"],
+            vec!["--server-bin", "a.exe", "--scenario", "full"],
+            vec!["--server-bin", "a.exe", "--uia-search-ms", "100"],
+        ] {
+            assert!(parse("handshake", &args).is_err());
+        }
     }
 
     #[test]

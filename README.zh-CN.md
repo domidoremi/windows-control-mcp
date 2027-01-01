@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.60.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.61.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -79,6 +79,18 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 通过 Cargo 启动时，`client-config-check` 和 `install-client` 要求项目根目录下存在 `native/rust/Cargo.toml` 文件。遇到 `cargo_workspace_missing` 时请检查 `--root`，或用 `--entrypoint-path` 指向独立的服务端可执行文件。
 
 `install-client` 还要求其进程的 PATH 能解析 Cargo；否则预览和 `--apply` 均在创建备份或修改客户端配置前返回 `cargo_command_unresolved`。须让客户端进程能找到 Cargo，或用 `--entrypoint-path` 选择独立服务端 EXE；EXE 安装不依赖 Cargo。PATH 解析通过不表示 Cargo 编译或服务启动已验证。
+
+### 验证 stdio 连接
+
+构建完成后，独立于客户端配置检查服务程序：
+
+~~~powershell
+./native/rust/target/debug/windows-control-dev.exe smoke-run handshake --server-bin (Resolve-Path ./native/rust/target/debug/windows-control-mcp-native.exe).Path
+~~~
+
+握手必须显式指定已构建的 `--server-bin`，不会通过 Cargo 构建。检查以 `manual` 配置及禁用审计启动子进程，依次执行 `initialize`、`notifications/initialized`、`ping`、`tools/list`，然后关闭 stdin。成功要求报告中的四个步骤通过，且服务以退出码 0 正常结束、未被强制终止。报告包含服务版本、协商协议、工具数量及清理状态。每次协议请求期限为五秒，不代表总运行时间限制为五秒。
+
+此检查不调用工具、不检查窗口、不创建观察会话、不修改客户端配置，也不验证第三方客户端能否启动该程序或应用操作是否成功。也可直接运行 `windows-control-smoke.exe handshake --server-bin <path-to-exe>`。
 
 ## 捕获与观察
 
