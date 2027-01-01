@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.85.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.86.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -284,7 +284,9 @@ Each reusable locator is an exact structural CSS path, bounded to 128 levels and
 
 ### Read DOM state and text
 
-For a `targetId` returned by `target.resolve(kind="dom")`, `target.read` samples live form properties: `isEnabled`, `isReadOnly`, `isSelected` and `toggleState`. Unsupported properties are null; `isOffscreen` and `expansionState` remain null. Each read re-queries the cached page WebSocket endpoint and selector/text/role locator. `identitySemantics="locator_requery"` does not assert that the same DOM node survived between calls. A missing target, failed page connection or script exception stops the read without selecting another page or using cached state.
+For a `targetId` returned by `target.resolve(kind="dom")`, `target.read` samples live form properties: `isEnabled`, `isReadOnly`, `isSelected` and `toggleState`. Unsupported properties are null; `isOffscreen` remains null. Each read re-queries the cached page WebSocket endpoint and selector/text/role locator. `identitySemantics="locator_requery"` does not assert that the same DOM node survived between calls. A missing target, failed page connection or script exception stops the read without selecting another page or using cached state.
+
+`expansionState` is sampled in the same live page evaluation. For a native `HTMLDetailsElement`, `open=true` returns `expanded` and `open=false` returns `collapsed`, taking priority over `aria-expanded`. Other HTMLElements accept only exact `aria-expanded="true"` or `"false"`, returning `expanded` or `collapsed`. Missing, empty, differently cased, whitespace-padded or other tokens and non-HTML elements return null. DOM does not infer expansion from CSS or descendant visibility and never reports `leafNode` or `partiallyExpanded`. The read does not expand, collapse, focus, input or fall back to another method. Only the normalized scalar is returned, not the raw ARIA token; it may appear in evidence, summaries and the original workflow receipts. Replay does not reread the page or return expansion samples.
 
 ```json
 {"targetId":"<domTargetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}

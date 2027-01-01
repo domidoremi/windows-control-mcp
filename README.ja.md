@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.85.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.86.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -284,7 +284,9 @@ DOM の `data.scrollValues[0]` は代わりに、生の `scrollLeft`、`scrollTo
 
 ### DOM 状態と本文を読み取る
 
-`target.resolve(kind="dom")` が返す `targetId` に対して、`target.read` は現在の `isEnabled`、`isReadOnly`、`isSelected`、`toggleState` を読み取ります。未対応属性は null、`isOffscreen` と `expansionState` は常に null です。各読み取りはキャッシュされたページの WebSocket エンドポイントと selector/text/role を再検索します。`identitySemantics="locator_requery"` は呼び出し間で同じ DOM ノードが保持されたことを保証しません。対象消失、接続失敗、スクリプト例外では停止し、別ページやキャッシュ状態へフォールバックしません。
+`target.resolve(kind="dom")` が返す `targetId` に対して、`target.read` は現在の `isEnabled`、`isReadOnly`、`isSelected`、`toggleState` を読み取ります。未対応属性は null、`isOffscreen` は常に null です。各読み取りはキャッシュされたページの WebSocket エンドポイントと selector/text/role を再検索します。`identitySemantics="locator_requery"` は呼び出し間で同じ DOM ノードが保持されたことを保証しません。対象消失、接続失敗、スクリプト例外では停止し、別ページやキャッシュ状態へフォールバックしません。
+
+`expansionState` は同じライブページ評価内で採取します。ネイティブ `HTMLDetailsElement` は `open=true` を `expanded`、`open=false` を `collapsed` として返し、`aria-expanded` より優先します。他の HTMLElement は厳密に一致する `aria-expanded="true"` または `"false"` のみを受け付け、それぞれ `expanded`、`collapsed` を返します。属性なし、空値、大文字小文字の違い、前後の空白、その他のトークン、非 HTML 要素は null です。DOM は CSS や子孫の可視性から展開状態を推測せず、`leafNode` や `partiallyExpanded` を返しません。展開、折りたたみ、フォーカス、入力、別方式へのフォールバックは行いません。生の ARIA トークンではなく正規化したスカラーのみを返し、evidence、要約、初回実行のワークフローレシートに含む場合があります。再生ではページを読み直さず、展開状態の標本も返しません。
 
 ```json
 {"targetId":"<domTargetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}

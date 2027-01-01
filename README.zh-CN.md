@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.85.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.86.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -284,7 +284,9 @@ DOM 的 `data.scrollValues[0]` 则返回原始 `scrollLeft`、`scrollTop`、`scr
 
 ### 读取 DOM 状态与正文
 
-对 `target.resolve(kind="dom")` 返回的 `targetId`，`target.read` 实时读取表单属性 `isEnabled`、`isReadOnly`、`isSelected` 和 `toggleState`。不支持的属性为 null；`isOffscreen` 和 `expansionState` 保持 null。每次读取在缓存的页面 WebSocket 端点按 selector/text/role 定位器重新查询。`identitySemantics="locator_requery"` 不证明多次调用间仍为同一 DOM 节点。目标缺失、连接失败或脚本异常会停止读取，不改选其他页面，不使用缓存状态。
+对 `target.resolve(kind="dom")` 返回的 `targetId`，`target.read` 实时读取表单属性 `isEnabled`、`isReadOnly`、`isSelected` 和 `toggleState`。不支持的属性为 null；`isOffscreen` 保持 null。每次读取在缓存的页面 WebSocket 端点按 selector/text/role 定位器重新查询。`identitySemantics="locator_requery"` 不证明多次调用间仍为同一 DOM 节点。目标缺失、连接失败或脚本异常会停止读取，不改选其他页面，不使用缓存状态。
+
+`expansionState` 在同一次实时页面求值中采样。原生 `HTMLDetailsElement` 的 `open=true` 返回 `expanded`、`open=false` 返回 `collapsed`，优先于 `aria-expanded`。其他 HTMLElement 只接受精确的 `aria-expanded="true"` 或 `"false"`，分别返回 `expanded` 或 `collapsed`。属性缺失、空值、大小写变化、前后空白、其他 token 及非 HTML 元素均返回 null。DOM 不根据 CSS 或后代可见性推断展开状态，不返回 `leafNode` 或 `partiallyExpanded`。读取不展开、折叠、聚焦、派发输入或使用其他方法回退。只返回归一化状态，不返回原始 ARIA token；该标量可进入 evidence、摘要及首次执行的工作流回执。重放不重新读取页面，也不返回展开状态样本。
 
 ```json
 {"targetId":"<domTargetId>","includeValue":true,"maxChars":4096,"evidenceLevel":"standard"}
