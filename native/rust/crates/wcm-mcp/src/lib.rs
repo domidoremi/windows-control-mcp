@@ -684,11 +684,18 @@ mod tests {
     fn target_read_stdio_validates_before_live_reads_and_previews_in_workflows() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);
+        let list = server.handle(json!(0), "tools/list", &json!({}));
+        let read_tool = list["result"]["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["name"] == "target.read").unwrap();
+        assert_eq!(read_tool["inputSchema"]["properties"]["includeText"]["type"], "boolean");
+        assert_eq!(read_tool["inputSchema"]["properties"]["includeText"]["default"], false);
         for (args, code) in [(json!({}), "validation_failed"),
             (json!({"targetId":" "}), "validation_failed"),
             (json!({"targetId":"missing","includeValue":null}), "validation_failed"),
+            (json!({"targetId":"missing","includeText":null}), "validation_failed"),
             (json!({"targetId":"missing","maxChars":0}), "validation_failed"),
             (json!({"targetId":"missing","timeoutMs":5001}), "validation_failed"),
+            (json!({"targetId":"missing","includeText":true}), "target_not_found"),
             (json!({"targetId":"missing"}), "target_not_found")] {
             let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
                 "params":{"name":"target.read","arguments":args}});
@@ -697,7 +704,7 @@ mod tests {
             let response: Value = serde_json::from_slice(&output).unwrap();
             let result = &response["result"]["structuredContent"];
             assert_eq!(result["error"]["code"], code, "{result}");
-            for key in ["liveReadAttempted","valueReadAttempted","captureAttempted","dispatched","verified"] {
+            for key in ["liveReadAttempted","valueReadAttempted","textReadAttempted","captureAttempted","dispatched","verified"] {
                 assert_eq!(result["evidence"][key], false, "{result}");
             }
         }
@@ -707,7 +714,7 @@ mod tests {
         for (max, valid) in [(json!(16384.0),true), (json!(16385),false)] {
             let response = server.handle(json!(2), "tools/call", &json!({"name":"workflow.run",
                 "arguments":{"dryRun":true,"steps":[{"tool":"target.read",
-                    "arguments":{"targetId":"fixture","maxChars":max,"includeValue":true}}]}}));
+                    "arguments":{"targetId":"fixture","maxChars":max,"includeValue":true,"includeText":true}}]}}));
             let result = &response["result"]["structuredContent"];
             assert_eq!(result["ok"], valid, "{result}");
             assert_eq!(result["evidence"]["stepsRun"], 0);
