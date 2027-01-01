@@ -2263,7 +2263,9 @@ $window.Add_ContentRendered({
             let runtime = Runtime::new(env);
             let resolve = |control_id: i32| {
                 let result = runtime.run_tool("target.resolve", &json!({
-                    "kind":"uia", "query":{"windowHandleHash":hash,
+                    // This fixture verifies readback, not search latency. WPF's
+                    // first UIA traversal can exceed the default on ARM runners.
+                    "kind":"uia", "timeoutMs":5000, "query":{"windowHandleHash":hash,
                         "automationId":control_id.to_string()}
                 }));
                 assert_eq!(result["ok"], true, "{result:?}");
@@ -2385,7 +2387,7 @@ $window.Add_ContentRendered({
                 assert!(eof["data"]["textNextOffset"].is_null());
             }
             let page_workflow = json!({"idempotencyKey":"owned-document-page","steps":[
-                {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":hash,"query":{"automationId":"90"}}},
+                {"tool":"target.resolve","arguments":{"kind":"uia","timeoutMs":5000,"windowHandleHash":hash,"query":{"automationId":"90"}}},
                 {"tool":"target.read","targetFromStep":0,"arguments":{"includeText":true,"textOffset":16384,"maxChars":8}}
             ]});
             for replayed in [false,true] {
@@ -2400,7 +2402,7 @@ $window.Add_ContentRendered({
             }
             assert_read_probe_unchanged("after_document_page_workflow_and_replay");
             let selection_workflow = json!({"idempotencyKey":"owned-text-selection-read","steps":[
-                {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":hash,"query":{"automationId":"83"}}},
+                {"tool":"target.resolve","arguments":{"kind":"uia","timeoutMs":5000,"windowHandleHash":hash,"query":{"automationId":"83"}}},
                 {"tool":"target.read","targetFromStep":0,"arguments":{"includeText":true,"textScope":"selection","maxChars":8}}
             ]});
             let selected_workflow = runtime.run_tool("workflow.run", &selection_workflow);
@@ -2608,7 +2610,7 @@ $window.Add_ContentRendered({
                 assert_eq!(range_read(target), expected);
             }
             let workflow = json!({"idempotencyKey":"owned-range-workflow","steps":[
-                {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":hash,"query":{"automationId":"85"}}},
+                {"tool":"target.resolve","arguments":{"kind":"uia","timeoutMs":5000,"windowHandleHash":hash,"query":{"automationId":"85"}}},
                 {"tool":"action.interact","targetFromStep":0,"arguments":{"action":"setRangeValue","rangeValue":-12.5}},
                 {"tool":"target.read","targetFromStep":0,"arguments":{"includeRangeValue":true}}
             ]});
