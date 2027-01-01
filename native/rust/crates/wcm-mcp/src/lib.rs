@@ -956,9 +956,11 @@ mod tests {
         for (name, path) in [
             ("target.resolve", "/then/properties/query"),
             ("automation.step", "/properties/resolve/then/properties/query"),
-            ("observe.waitFor", "/then/properties/query"),
+            ("observe.waitFor", "/then/then/properties/query"),
+            ("observe.waitFor", "/then/else/properties/query"),
             ("observe.waitFor", "/else/then/properties/query"),
-            ("observe.waitFor", "/else/else/else/then/properties/query"),
+            ("observe.waitFor", "/else/else/then/properties/query"),
+            ("observe.waitFor", "/else/else/else/else/then/properties/query"),
         ] {
             let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
             let query = tool["inputSchema"].pointer(path).unwrap();
