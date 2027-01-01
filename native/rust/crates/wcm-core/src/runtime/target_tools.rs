@@ -119,6 +119,7 @@ impl Runtime {
             exact_name: args.get("nameExact").is_some(),
             is_enabled: args["isEnabled"].as_bool(),
             is_offscreen: args["isOffscreen"].as_bool(),
+            is_selected: args["isSelected"].as_bool(),
         };
         let offset = args["offset"].as_f64().unwrap_or(0.0) as usize;
         let limit = args["limit"].as_f64().unwrap_or(20.0) as usize;
@@ -3094,6 +3095,8 @@ mod tests {
             (json!({"windowHandleHash":"fixture", "limit":50, "timeoutMs":5000.0,
                 "controlType":" Button ", "isEnabled":true, "isOffscreen":false}), (Some("Button"), 0, 50, 5000)),
             (json!({"windowHandleHash":"fixture", "isEnabled":false}), (None, 0, 20, 1000)),
+            (json!({"windowHandleHash":"fixture", "isSelected":true}), (None, 0, 20, 1000)),
+            (json!({"windowHandleHash":"fixture", "isSelected":false}), (None, 0, 20, 1000)),
             (json!({"windowHandleHash":"fixture", "name":" Fix "}), (None, 0, 20, 1000)),
             (json!({"windowHandleHash":"fixture", "nameExact":" Fixture label "}), (None, 0, 20, 1000)),
             (json!({"windowHandleHash":"fixture", "automationId":" sAvE "}), (None, 0, 20, 1000)),
@@ -3108,6 +3111,7 @@ mod tests {
                 assert_eq!(filter.name, args["nameExact"].as_str().or(args["name"].as_str().map(|_| "Fix")));
                 assert_eq!(json!(filter.is_enabled), args["isEnabled"]);
                 assert_eq!(json!(filter.is_offscreen), args["isOffscreen"]);
+                assert_eq!(json!(filter.is_selected), args["isSelected"]);
                 let controls = vec![json!({"name":"Fixture label", "runtimeIdHash":"abc"})];
                 let evidence = json!({"searchComplete":false, "truncated":true, "truncationReason":"timeout",
                     "dispatched":false, "captureAttempted":false});
@@ -3225,6 +3229,36 @@ mod tests {
         assert_eq!(result["data"]["truncationReason"], "class_name_unavailable");
         assert!(result["data"].get("nextOffset").is_none());
         assert_eq!(result["evidence"]["targetStored"], false);
+    }
+
+    #[test]
+    fn target_list_selected_filter_validates_before_provider_and_workflow_execution() {
+        let mut env = crate::types::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+        let runtime = Runtime::new(env);
+        let tool = crate::catalog::tool_by_name("target.list").unwrap();
+        for selected in [Value::Null, json!("true"), json!(0), json!([])] {
+            let args = json!({"windowHandleHash":"fixture","isSelected":selected});
+            let result = runtime.target_list(&tool, crate::result::now_ms(), &args, |_, _, _, _, _| {
+                panic!("invalid selection filter reached provider");
+            });
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["evidence"]["inputPath"], "$.isSelected");
+            assert_eq!(result["evidence"]["uiaSearchAttempted"], false);
+            let workflow = runtime.run_tool("workflow.run", &json!({"dryRun":true,"steps":[
+                {"tool":"target.list","arguments":args}
+            ]}));
+            assert_eq!(workflow["error"]["code"], "validation_failed", "{workflow:?}");
+            assert_eq!(workflow["evidence"]["inputPath"], "$.steps[0].arguments.isSelected");
+            assert_eq!(workflow["evidence"]["stepsRun"], 0);
+        }
+        for selected in [false, true] {
+            let workflow = runtime.run_tool("workflow.run", &json!({"dryRun":true,"steps":[
+                {"tool":"target.list","arguments":{"windowHandleHash":"fixture","isSelected":selected}}
+            ]}));
+            assert_eq!(workflow["ok"], true, "{workflow:?}");
+            assert_eq!(workflow["evidence"]["stepsRun"], 0);
+        }
     }
 
     #[test]

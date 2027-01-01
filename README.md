@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.81.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.82.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -190,6 +190,8 @@ Filter by `isEnabled`, `isOffscreen`, or both. For example, `{"windowHandleHash"
 Each call rescans the live UIA tree, so rows can repeat or be missed if the UI changes. Skipped controls still count toward time and traversal limits. `data.searchComplete` describes this scan, not the skipped rows. If it is false, a missing row does not establish absence, even when there is no `nextOffset`.
 
 For protected controls or unknown protection status, `labelsOmitted` explains why `name` and `automationId` are absent. Labels longer than 128 characters appear as `namePreview` or `automationIdPreview`; do not use these prefixes as exact selectors.
+
+`target.list` also returns `isSelected` from `SelectionItem.IsSelected`, without selecting an item. Use `{"windowHandleHash":"<windowHandleHash>","controlType":"TabItem","isSelected":true,"evidenceLevel":"standard"}` to discover selected tabs. `false` requests known unselected items; unsupported or unreadable states remain `null`, not false. Combine selection, enabled and offscreen filters before pagination. A possible match with an unknown requested state stops the page with `state_unknown` and no continuation.
 
 ## Set window position and size
 

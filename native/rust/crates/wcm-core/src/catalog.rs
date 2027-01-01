@@ -917,7 +917,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "target.list",
             title: "List UIA Controls",
-            description: "List UIA descendants of a specific window without reading Value, caching targets or performing actions. Use evidenceLevel=standard for data.controls. isEnabled and isOffscreen are snapshots; null means unknown. Neither proves an action can succeed. Pass nextOffset as offset for the next page. Each call scans the live tree again; positions can change. searchComplete describes the scan, not skipped rows. Call target.resolve with kind=uia, the same windowHandleHash and the selected control's runtimeIdHash in query.runtimeIdHash.",
+            description: "List UIA descendants of a specific window without reading Value, caching targets or performing actions. Use evidenceLevel=standard for data.controls. isEnabled, isOffscreen and isSelected are snapshots; null means unknown or unsupported. They do not prove an action can succeed. isSelected reads SelectionItem.IsSelected without selecting an item. Pass nextOffset as offset for the next page. Each call scans the live tree again; positions can change. searchComplete describes the scan, not skipped rows. Call target.resolve with kind=uia, the same windowHandleHash and the selected control's runtimeIdHash in query.runtimeIdHash.",
             capability: "target.list",
             provider: "windows-rust",
             risk: ToolRisk::Read,
@@ -946,6 +946,9 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     },
                     "isOffscreen": {
                         "type": "boolean", "description": "Match the observed UIA offscreen state. False does not guarantee visibility or clickability."
+                    },
+                    "isSelected": {
+                        "type": "boolean", "description": "Match the observed SelectionItem.IsSelected state without selecting an item. Unknown or unsupported is not false. Combine with controlType to exclude unrelated controls before state filtering."
                     },
                     "offset": {
                         "type": "integer", "minimum": 0, "maximum": crate::providers::uia::MAX_LIST_OFFSET, "default": 0,
