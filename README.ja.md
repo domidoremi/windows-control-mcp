@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.68.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.68.1](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -73,6 +73,8 @@ Claude Desktop などの mcpServers クライアントは JSON で同じ実行�
 `--client` は `auto`（既定）または `codex` のみを受け付け、ASCII の大文字と小文字を区別しません。不正な値は `--config-path` 指定時も設定を読む前に終了コード 2 を返します。明示した設定パスが優先され、既存の JSON/TOML 形式判定は変わりません。Rust 呼び出し側は `ClientConfigOptions.client` の文字列を `ConfigClient::Auto` または `ConfigClient::Codex` に移行する必要があります。
 
 このチェックでは、プロジェクト内の `native/rust/target/debug` または `native/rust/target/release` にある `windows-control-mcp-native.exe` を自動認識します。別の場所にある場合は、`--entrypoint-path '<path-to-exe>'` を追加し、サーバーの実行ファイルのフルパスを指定します。`--strict` を指定すると、問題が見つかった場合に終了コード 1 を返します。
+
+JSON/TOML の `env` は、カスタムキーを含め、すべて文字列である必要があります。カスタム値が文字列でない場合は `configStatus="entry-invalid"` を返し、診断にはキーと型のみを含め、値は含めません。空文字列や `"42"` などの文字列は有効です。チェックは設定を書き換えず、サーバーも起動しません。
 
 `hasWindowsControlMcp=true` はコマンドと引数の一致のみを示し、起動可能な保証ではありません。Codex TOML の `enabled=false` は `configStatus="entry-disabled"`、真偽値以外は `entry-invalid` を返します。チェックは編集とクライアント再起動の手順だけを返し、設定の変更や有効化を行いません。有効な Cargo 設定でも Cargo を解決できない場合は `runtime-unavailable` を返します。クライアントの PATH から Cargo を利用可能にするか独立 EXE を設定し、クライアントを再起動してください。不正、無効、エントリーポイント欠落の状態を優先します。
 

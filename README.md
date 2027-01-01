@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.68.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.68.1](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -73,6 +73,8 @@ For a read-only check, replace `<client-config-path>` with the path to your clie
 `--client` accepts only `auto` (the default) or `codex`, ignoring ASCII case. Invalid values return exit code 2 before reading any configuration, including with `--config-path`. An explicit configuration path takes precedence; its existing JSON/TOML format detection is unchanged. Rust callers must set `ClientConfigOptions.client` with `ConfigClient::Auto` or `ConfigClient::Codex` instead of a string.
 
 The check recognizes `windows-control-mcp-native.exe` in this project’s `native/rust/target/debug` or `native/rust/target/release` directory. For a custom location, append `--entrypoint-path '<path-to-exe>'` with the full path to the server executable. `--strict` returns exit code 1 if the check finds issues.
+
+Every JSON/TOML `env` member must be a string, including custom keys. A non-string custom value returns `configStatus="entry-invalid"`; diagnostics identify only its key and type, not the value. Empty strings and strings such as `"42"` remain valid. The check never rewrites the configuration or starts the server.
 
 `hasWindowsControlMcp=true` means only that command and arguments match, not that the server can start. In Codex TOML, `enabled=false` returns `configStatus="entry-disabled"`; a non-boolean returns `entry-invalid`. The check suggests editing the field and restarting the client; it never changes the config or enables the server. A valid Cargo entry with no resolvable Cargo returns `runtime-unavailable`: make Cargo visible to the client process through PATH or configure a standalone EXE, then restart the client. Invalid, disabled or missing-entrypoint states take precedence.
 

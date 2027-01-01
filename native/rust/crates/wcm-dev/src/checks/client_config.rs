@@ -35,15 +35,29 @@ fn client_profile_env(entry: &Map<String, Value>, issues: &mut Vec<Issue>) -> Ru
         issues.push(Issue::new("profile_invalid", "Client env must be an object.", None));
         return settings;
     };
-    for key in [PROFILE_KEY, TRUSTED_KEY] {
-        let Some(value) = env.get(key) else { continue };
+    for (key, value) in env {
+        let automation_setting = matches!(key.as_str(), PROFILE_KEY | TRUSTED_KEY);
         if let Some(text) = value.as_str() {
-            settings.insert(key.to_owned(), text.to_owned());
+            if automation_setting {
+                settings.insert(key.to_owned(), text.to_owned());
+            }
         } else {
+            let kind = match value {
+                Value::Null => "null",
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
+            };
             issues.push(Issue::new(
-                "profile_invalid",
-                "Client automation settings must be strings.",
-                Some(json!({ "key": key })),
+                if automation_setting { "profile_invalid" } else { "entry_invalid" },
+                if automation_setting {
+                    "Client automation settings must be strings."
+                } else {
+                    "Client environment values must be strings."
+                },
+                Some(json!({ "key": key, "type": kind })),
             ));
         }
     }
@@ -430,6 +444,94 @@ fn check_client_config_with_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_config_validates_all_env_value_types_in_json_and_toml_without_exposing_values() -> Result<(), String> {
+        let root = std::env::temp_dir().join(format!("wcm-dev-env-types-{}", wcm_core::trace_id()));
+        fs::create_dir(&root).map_err(|e| e.to_string())?;
+        let binary = root.join("server.exe");
+        fs::write(&binary, b"fixture").map_err(|e| e.to_string())?;
+        let private_value = "synthetic-private-custom-env-value";
+        let cases = [
+            (Value::Null, None, Some("null")),
+            (json!(true), Some("true"), Some("boolean")),
+            (json!(42), Some("42"), Some("number")),
+            (json!(42.5), Some("42.5"), Some("number")),
+            (json!([private_value]), Some("['synthetic-private-custom-env-value']"), Some("array")),
+            (json!({"nested":private_value}), Some("{ nested = 'synthetic-private-custom-env-value' }"), Some("object")),
+            (json!(private_value), Some("'synthetic-private-custom-env-value'"), None),
+            (json!(""), Some("''"), None),
+            (json!("  "), Some("'  '"), None),
+            (json!("true"), Some("'true'"), None),
+            (json!("42"), Some("'42'"), None),
+        ];
+        for (value, toml_value, invalid_type) in cases {
+            let json = json!({"mcpServers":{SERVER_NAME:{
+                "command":binary, "args":[], "env":{
+                    PROFILE_KEY:"INPUT-AUTO", TRUSTED_KEY:"0", "EXTRA":value
+                }
+            }}}).to_string();
+            let mut configs = vec![("client.json", json)];
+            if let Some(value) = toml_value {
+                let header = format!(
+                    "[mcp_servers.windows-control-mcp]\ncommand = {}\nargs = []\n", json!(binary),
+                );
+                configs.push(("inline.toml", format!(
+                    "{header}env = {{ {PROFILE_KEY} = 'INPUT-AUTO', {TRUSTED_KEY} = '0', EXTRA = {value} }}\n",
+                )));
+                configs.push(("table.toml", format!(
+                    "{header}[mcp_servers.windows-control-mcp.env]\n{PROFILE_KEY} = 'INPUT-AUTO'\n{TRUSTED_KEY} = '0'\nEXTRA = {value}\n",
+                )));
+            }
+            for (name, text) in configs {
+                let config = root.join(name);
+                fs::write(&config, &text).map_err(|e| e.to_string())?;
+                let checked = check_client_config(ClientConfigOptions {
+                    root: Some(root.clone()), config_path: Some(config.clone()),
+                    entrypoint_path: Some(binary.clone()), expected_profile: Some("input-auto".into()),
+                    strict: true, ..Default::default()
+                });
+                assert!(checked.has_windows_control_mcp && checked.strict, "{name}: {checked:?}");
+                assert_eq!(checked.automation_profile.as_deref(), Some("input-auto"));
+                if let Some(kind) = invalid_type {
+                    assert!(!checked.ok, "{name} accepted {kind}");
+                    assert_eq!(checked.config_status, "entry-invalid");
+                    assert_eq!(checked.issue_count, 1, "{name}: {:?}", checked.issues);
+                    let issue = &checked.issues[0];
+                    assert_eq!(issue.code, "entry_invalid");
+                    assert_eq!(issue.details, Some(json!({"key":"EXTRA","type":kind})));
+                } else {
+                    assert!(checked.ok, "{name}: {:?}", checked.issues);
+                    assert_eq!(checked.config_status, "configured");
+                    assert!(checked.issues.is_empty() && checked.next_actions.is_empty());
+                }
+                assert!(!serde_json::to_string(&checked).map_err(|e| e.to_string())?.contains(private_value));
+                assert_eq!(fs::read_to_string(&config).map_err(|e| e.to_string())?, text);
+            }
+        }
+        fs::remove_dir_all(root).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn client_profile_env_reports_every_invalid_member_and_keeps_profile_type_diagnostics() {
+        let entry = json!({"env":{
+            "CUSTOM_A":42, "CUSTOM_Z":false, "VALID_CUSTOM":"synthetic-private-custom-env-value",
+            PROFILE_KEY:[], TRUSTED_KEY:{}
+        }});
+        let mut issues = Vec::new();
+        let settings = client_profile_env(entry.as_object().unwrap(), &mut issues);
+        assert!(settings.is_empty());
+        assert_eq!(issues.len(), 4);
+        for (key, kind, code) in [
+            ("CUSTOM_A", "number", "entry_invalid"), ("CUSTOM_Z", "boolean", "entry_invalid"),
+            (PROFILE_KEY, "array", "profile_invalid"), (TRUSTED_KEY, "object", "profile_invalid"),
+        ] {
+            let issue = issues.iter().find(|issue| issue.details.as_ref().unwrap()["key"] == key).unwrap();
+            assert_eq!(issue.code, code);
+            assert_eq!(issue.details, Some(json!({"key":key,"type":kind})));
+        }
+        assert!(!serde_json::to_string(&issues).unwrap().contains("synthetic-private-custom-env-value"));
+    }
 
     #[test]
     fn client_config_reports_unavailable_cargo_without_changing_path_or_launching_programs() -> Result<(), String> {
