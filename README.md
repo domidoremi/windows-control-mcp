@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.76.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.77.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -191,6 +191,22 @@ Each call rescans the live UIA tree, so rows can repeat or be missed if the UI c
 
 For protected controls or unknown protection status, `labelsOmitted` explains why `name` and `automationId` are absent. Labels longer than 128 characters appear as `namePreview` or `automationIdPreview`; do not use these prefixes as exact selectors.
 
+## Set window position and size
+
+`window.setBounds` is visible by default and accepts a currently visible, non-minimized, non-maximized top-level window. Obtain its hash from `window.list`, then call:
+
+```json
+{"windowHandleHash":"<windowHandleHash>","left":-100,"top":40,"width":800,"height":600,"evidenceLevel":"standard"}
+```
+
+All four geometry parameters are required. Coordinates are `physical_screen` pixels and `GetWindowRect` outer bounds, including invisible resize borders, **not** the DWM visible `bounds` or `clientBounds` in `window.list`. Negative origins are valid; dimensions must be positive i32 values and right/bottom coordinates must fit i32. No clipping, centering or automatic restoration occurs.
+
+The provider calls `SetWindowPos` at most once with `NOACTIVATE | NOZORDER | NOOWNERZORDER`, without input or another fallback. Layout changes are visible and the receipt keeps `backgroundSafe=false`. These flags do not guarantee that an application's window procedure preserves focus. The synchronous call has no hard cancellation guarantee.
+
+`boundsSetAcknowledged` records API acknowledgement; `boundsMatched` records exact independent readback. `boundsVerified` also requires acknowledgement, eligible window state, matching identity and successful DPI-context restoration. An initial match still receives independent readback: a stable match returns `boundsAlreadyMatched=true`, `dispatched=false`, `boundsVerified=false`. Application size constraints or asynchronous layout can produce `verification_failed` after dispatch. Inspect `requestedBounds`, `boundsBefore` and `boundsAfter`; do not blindly retry.
+
+Failure to enter PMV2 dispatches nothing. Restoration failure returns `dpiContextRestored=false` while preserving dispatch progress. HWND/thread/process checks and dispatch are non-atomic and cannot fully detect HWND reuse within the same thread/process. Workflow preflight, recovery-argument validation and same-connection idempotent replay are supported; `windowFromStep` is not supported. Third-party applications and cross-monitor DPI compatibility require separate acceptance.
+
 ## Bring a resolved UIA item into view
 
 Call `action.interact` with `{"action":"scrollIntoView","targetId":"<targetId>","executionMode":"semantic"}` for an already resolved item that exposes ScrollItemPattern. `auto` also supports this action. The item itself need not expose ScrollPattern; existing `action.scroll` still scrolls a container by direction and amount.
@@ -297,7 +313,9 @@ For a resolved window-scoped UIA target exposing TogglePattern, call `action.int
 
 Strict VT_I4 reads with UIA defaults disabled must establish an initial on/off state. Unknown or indeterminate states stop without cycling. A matching initial state skips Toggle and reports `noOp=true` with zero dispatch attempts; otherwise at most one Toggle call is attempted, even if a three-state control subsequently reports indeterminate. An independent second sample determines `toggleAlreadySatisfied` for a no-op. `toggleStateVerified` requires an acknowledged mutation, matching window/runtime identity and the requested after-state. `toggleSetAcknowledged` records acknowledgement separately. Overall `verified` remains false.
 
-Samples and identity checks are sequential, not atomic. Identity loss discards state samples while retaining dispatch progress; failed acknowledgement is not upgraded by matching readback. Lookup timeout does not bound synchronous COM calls. Inspect uncertain dispatch before retrying. Matching control state does not prove application-level completion. Workflow replay returns the previous receipt without another Toggle.
+After an acknowledged Toggle, a known opposite state receives read-only convergence checks at 10 ms intervals, with a 250 ms scheduling budget and at most 26 total after-samples. No-op, failed acknowledgement, unknown and indeterminate states do not poll. Identity is checked before and after each additional sample; Toggle is never repeated. Inspect `toggleReadbackSamples`, `toggleReadbackMaxSamples` and `toggleReadbackBudgetMs`.
+
+Samples and identity checks are sequential, not atomic. Identity loss discards state samples while retaining dispatch progress; failed acknowledgement is not upgraded by matching readback. Lookup timeout and the convergence budget do not bound synchronous COM calls. Inspect uncertain dispatch before retrying. Matching control state does not prove application-level completion. Workflow replay returns the previous receipt without another Toggle.
 
 ### Expand or collapse a control
 

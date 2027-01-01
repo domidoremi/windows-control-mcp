@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.76.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.77.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -191,6 +191,22 @@ UIA 客户端在访问控件前禁用并确认 `AutoSetFocus`。客户端创建�
 
 控件受保护或保护状态未知时，`labelsOmitted` 说明省略 `name` 和 `automationId` 的原因。超过 128 个字符的标签只返回 `namePreview` 或 `automationIdPreview`，不能将预览前缀用作精确选择器。
 
+## 设置窗口位置和尺寸
+
+`window.setBounds` 默认可见，只修改当前可见、非最小化且非最大化的顶层窗口。先从 `window.list` 取得哈希，再调用：
+
+```json
+{"windowHandleHash":"<windowHandleHash>","left":-100,"top":40,"width":800,"height":600,"evidenceLevel":"standard"}
+```
+
+四项几何参数均必填。坐标使用 `physical_screen` 物理像素和 `GetWindowRect` 外框，包含不可见缩放边框，**不同于** `window.list` 的 DWM 可见 `bounds` 和 `clientBounds`。原点允许负数；尺寸必须为正 i32，右/下坐标也必须在 i32 范围内。不裁剪、不居中、不自动恢复窗口。
+
+最多调用一次 `SetWindowPos`，设置 `NOACTIVATE | NOZORDER | NOOWNERZORDER`，不派发输入，也不使用其他回退。布局变化可见，回执保持 `backgroundSafe=false`。这些标志不保证应用自身的窗口过程不改变焦点。同步调用没有硬取消保证。
+
+`boundsSetAcknowledged` 只表示调用确认；`boundsMatched` 表示独立读回精确匹配；`boundsVerified` 还要求调用已确认、窗口状态和身份有效、DPI 上下文恢复成功。初始已匹配时仍独立复读，稳定匹配返回 `boundsAlreadyMatched=true`、`dispatched=false`、`boundsVerified=false`。应用尺寸约束或异步布局可能导致已派发但 `verification_failed`。检查 `requestedBounds`、`boundsBefore`、`boundsAfter`，不要盲目重试。
+
+进入 PMV2 失败时零派发；恢复失败返回 `dpiContextRestored=false` 并保留实际进度。HWND/线程/进程检查与派发不是原子操作，不能完全识别同线程同进程的 HWND 重用。支持工作流预检、恢复参数校验及同连接幂等重放；暂不支持 `windowFromStep`。第三方应用及跨显示器 DPI 兼容性须单独验收。
+
 ## 将已定位的 UIA 项滚动入视口
 
 对已定位且提供 ScrollItemPattern 的项目调用 `action.interact`：`{"action":"scrollIntoView","targetId":"<targetId>","executionMode":"semantic"}`，也支持 `auto`。项目本身无需提供 ScrollPattern；已有 `action.scroll` 仍按方向和数量滚动容器。
@@ -297,7 +313,9 @@ UIA 客户端在访问控件前禁用并确认 `AutoSetFocus`。客户端创建�
 
 初态必须通过禁用 UIA 默认值替代的严格 VT_I4 读取确认为 on/off；未知或 indeterminate 初态不循环切换。初态已匹配时跳过 Toggle，返回 `noOp=true` 和零派发尝试；否则最多调用一次 Toggle，三态控件随后进入 indeterminate 时也不再次切换。无操作分支的 `toggleAlreadySatisfied` 要求独立复读仍匹配。`toggleStateVerified` 要求变更得到确认、窗口及 runtime 身份匹配且后态符合请求；`toggleSetAcknowledged` 单独记录确认。整体 `verified` 保持 false。
 
-采样及身份检查按顺序执行，不是原子操作。身份失效时丢弃状态样本，保留派发进度；读回匹配不弥补失败的调用确认。查找超时不限制同步 COM 调用。派发不确定时先检查再重试。控件状态匹配不证明应用层任务完成。工作流重放只返回历史回执，不重复 Toggle。
+Toggle 已确认但读到明确相反状态时，按 10 ms 间隔进行只读复查，调度预算为 250 ms，事后采样总数最多 26 次。无操作、调用确认失败、未知或 indeterminate 状态不轮询。每次额外采样前后检查身份，绝不再次 Toggle。通过 `toggleReadbackSamples`、`toggleReadbackMaxSamples` 和 `toggleReadbackBudgetMs` 查看复查进度。
+
+采样及身份检查按顺序执行，不是原子操作。身份失效时丢弃状态样本，保留派发进度；读回匹配不弥补失败的调用确认。查找超时和复查预算均不限制同步 COM 调用。派发不确定时先检查再重试。控件状态匹配不证明应用层任务完成。工作流重放只返回历史回执，不重复 Toggle。
 
 ### 展开或折叠控件
 

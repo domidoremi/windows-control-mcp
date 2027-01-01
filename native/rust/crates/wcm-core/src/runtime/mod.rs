@@ -792,6 +792,7 @@ impl Runtime {
             "observe.waitFor" => self.observe_wait_for(tool, started_at, &args),
             "window.list" => self.window_list(tool, started_at, &args),
             "window.active" => self.window_active(tool, started_at),
+            "window.setBounds" => self.window_set_bounds(tool, started_at, &args),
             "window.isolation" => self.window_isolation(tool, started_at, &args),
             "isolation.session" => self.isolation_session(tool, started_at, &args),
             "window.focus" => self.window_focus(tool, started_at, &args),
@@ -946,8 +947,9 @@ impl Runtime {
             isolation_tools::replay_warning(&ev)
         } else if ev.get("dispatched") == Some(&Value::Bool(false)) {
             None
-        } else if matches!(tool.name, "window.focus" | "window.restore")
-            && ev.get("dispatched") == Some(&Value::Bool(true))
+        } else if tool.name == "window.setBounds"
+            || (matches!(tool.name, "window.focus" | "window.restore")
+                && ev.get("dispatched") == Some(&Value::Bool(true)))
         {
             Some("Do not repeat the window action. Use window.list to inspect the target and foreground state first.")
         } else {
@@ -1276,6 +1278,7 @@ fn mark_tool_not_dispatched(tool: &ToolDefinition, evidence: &mut JsonObject) {
         }
         "window.focus" => &["foregroundChanged"],
         "window.restore" => &["restoreApplied"],
+        "window.setBounds" => &["boundsSetAcknowledged", "boundsAlreadyMatched", "boundsVerified"],
         "input.type" | "input.key" => &["keyboardInput"],
         "pointer.move" => &["pointerMoved"],
         "pointer.click" => &["pointerClicked"],

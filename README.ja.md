@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.76.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.77.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -191,6 +191,22 @@ UIA クライアントはコントロールへのアクセス前に `AutoSetFocu
 
 保護されたコントロールや保護状態が不明な場合は、`labelsOmitted` に `name` と `automationId` を省略した理由が入ります。128 文字を超えるラベルは `namePreview` または `automationIdPreview` として先頭部分だけを返すため、完全一致のセレクターには使えません。
 
+## ウィンドウの位置とサイズを設定する
+
+`window.setBounds` は既定で公開され、現在表示中で最小化・最大化されていないトップレベルウィンドウを対象にします。`window.list` からハッシュを取得して呼び出します。
+
+```json
+{"windowHandleHash":"<windowHandleHash>","left":-100,"top":40,"width":800,"height":600,"evidenceLevel":"standard"}
+```
+
+4 つの幾何パラメーターは必須です。座標は `physical_screen` の物理ピクセルで、不可視のリサイズ境界を含む `GetWindowRect` 外枠を表します。`window.list` の DWM 可視 `bounds` や `clientBounds` とは異なります。負の原点を許可し、サイズは正の i32、右端・下端も i32 範囲内を要求します。切り詰め、中央配置、自動復元は行いません。
+
+`NOACTIVATE | NOZORDER | NOOWNERZORDER` を指定した `SetWindowPos` を最大 1 回だけ呼び出します。入力や別のフォールバックは使いません。配置変更は可視のため `backgroundSafe=false` を保持します。アプリ自身のウィンドウプロシージャによるフォーカス変更は防げません。同期呼び出しのハードキャンセルは保証しません。
+
+`boundsSetAcknowledged` は API 確認、`boundsMatched` は独立した正確な読み戻し一致です。`boundsVerified` は API 確認、有効な状態と同一性、DPI コンテキストの復元成功も要求します。初期一致でも再読し、安定した一致は `boundsAlreadyMatched=true`、`dispatched=false`、`boundsVerified=false` を返します。アプリのサイズ制約や非同期レイアウトでは送信後に `verification_failed` となる場合があります。`requestedBounds`、`boundsBefore`、`boundsAfter` を確認し、無条件に再試行しないでください。
+
+PMV2 に入れない場合は送信しません。復元失敗は `dpiContextRestored=false` と実際の進行を保持します。HWND・スレッド・プロセス確認と送信は非原子的で、同一スレッド・プロセス内の HWND 再利用を完全には検知できません。ワークフローの事前検証、復旧引数検証、同一接続での冪等リプレイに対応し、`windowFromStep` は未対応です。第三者アプリとモニター間 DPI 互換性は個別の受入検証が必要です。
+
 ## 解決済みの UIA 項目を表示範囲へスクロールする
 
 ScrollItemPattern を公開する解決済み項目には、`action.interact` へ `{"action":"scrollIntoView","targetId":"<targetId>","executionMode":"semantic"}` を指定します。`auto` も対応します。項目自身の ScrollPattern は不要です。既存の `action.scroll` は引き続き方向と量でコンテナーをスクロールします。
@@ -297,7 +313,9 @@ TogglePattern を公開する解決済みのウィンドウ限定 UIA ターゲ�
 
 UIA の既定値への置換を無効にした厳密な VT_I4 読み取りで、初期状態を on/off と確認する必要があります。不明または indeterminate では循環しません。初期状態が一致すれば Toggle を省略し、`noOp=true` と試行数 0 を返します。それ以外は最大 1 回だけ Toggle を試行し、三状態コントロールが indeterminate になっても繰り返しません。無操作時の `toggleAlreadySatisfied` は独立した再読み取りでの一致を要求します。`toggleStateVerified` は変更の応答確認、ウィンドウ／runtime 同一性、一致する事後状態を要求します。`toggleSetAcknowledged` は応答確認を別に記録し、全体の `verified` は false のままです。
 
-読み取りと同一性チェックは逐次実行で、アトミックではありません。同一性を失うと状態サンプルを破棄し、派発の進捗は保持します。事後状態が一致しても失敗した応答確認を成功に変更しません。検索タイムアウトは同期 COM 呼び出しを制限しません。派発が不確実な場合は状態を確認してから再試行してください。状態一致はアプリケーション処理の完了を証明しません。ワークフロー再実行は過去の結果を返し、Toggle を繰り返しません。
+Toggle の応答確認後に明確な反対状態を読んだ場合、10 ms 間隔で読み取りのみを再実行します。スケジューリング予算は 250 ms、事後サンプルは合計最大 26 回です。無操作、応答確認失敗、不明、indeterminate ではポーリングしません。追加の読み取り前後に同一性を確認し、Toggle は繰り返しません。`toggleReadbackSamples`、`toggleReadbackMaxSamples`、`toggleReadbackBudgetMs` で進捗を確認できます。
+
+読み取りと同一性チェックは逐次実行で、アトミックではありません。同一性を失うと状態サンプルを破棄し、派発の進捗は保持します。事後状態が一致しても失敗した応答確認を成功に変更しません。検索タイムアウトと再読み取り予算は同期 COM 呼び出しを制限しません。派発が不確実な場合は状態を確認してから再試行してください。状態一致はアプリケーション処理の完了を証明しません。ワークフロー再実行は過去の結果を返し、Toggle を繰り返しません。
 
 ### コントロールを展開・折りたたみする
 

@@ -2,6 +2,20 @@ use serde_json::json;
 
 use crate::types::JsonObject;
 
+#[cfg(windows)]
+mod set_bounds;
+#[cfg(windows)]
+pub use set_bounds::window_set_bounds;
+
+#[cfg(not(windows))]
+pub fn window_set_bounds(
+    _window_handle_hash: &str, _left: i32, _top: i32, _width: i32, _height: i32,
+) -> Result<JsonObject, crate::providers::ProviderError> {
+    Err(crate::providers::ProviderError::unavailable(
+        "Win32 window bounds provider is only available on Windows.",
+    ))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TitleFilter {
     Contains(String),

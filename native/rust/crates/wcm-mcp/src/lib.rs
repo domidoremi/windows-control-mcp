@@ -126,7 +126,7 @@ mod tests {
     fn mcp_default_annotations_cover_background_wake_and_session_mutations() {
         let definitions = wcm_core::list_mcp_tool_definitions(&RuntimeEnv::new());
         let tools: Vec<Value> = definitions.iter().map(to_mcp_tool).collect();
-        assert_eq!(tools.len(), 23);
+        assert_eq!(tools.len(), 24);
         for (name, risk, read_only, destructive) in [
             ("health", "read", true, false),
             ("capabilities.list", "read", true, false),
@@ -149,6 +149,7 @@ mod tests {
             ("ocr.read", "read", true, false),
             ("window.list", "read", true, false),
             ("window.active", "read", true, false),
+            ("window.setBounds", "low-impact", false, true),
             ("window.isolation", "low-impact", false, true),
             ("clipboard.get", "read", true, false),
         ] {
@@ -257,9 +258,9 @@ mod tests {
             json!(wcm_core::SERVER_VERSION)
         );
 
-        // tools/list uses injected RuntimeEnv (desktop-auto => 30 tools)
+        // tools/list uses injected RuntimeEnv (desktop-auto => 31 tools)
         let tools = lines[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 30);
+        assert_eq!(tools.len(), 31);
         assert!(tools[0].get("outputSchema").is_some());
         assert!(tools[0].get("annotations").is_some());
         let isolation = tools.iter().find(|tool| tool["name"] == "window.isolation").unwrap();
@@ -471,7 +472,7 @@ mod tests {
         let responses: Vec<Value> = String::from_utf8(output).unwrap().lines()
             .map(|line| serde_json::from_str(line).unwrap()).collect();
         let tools = responses[0]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 24);
+        assert_eq!(tools.len(), 25);
         let tool = tools.iter().find(|tool| tool["name"] == "isolation.session").unwrap();
         assert_eq!(tool["_meta"]["windows-control-mcp/risk"], json!("exec"));
         assert_eq!(tool["annotations"]["readOnlyHint"], json!(false));
@@ -733,6 +734,89 @@ mod tests {
             let result = &response["result"]["structuredContent"];
             assert_eq!(result["ok"], true, "{result}");
             assert_eq!(result["evidence"]["stepsRun"], 0);
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
+    fn window_set_bounds_stdio_schema_and_preflight_reject_invalid_rectangles_without_dispatch() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let list = server.handle(json!(0), "tools/list", &json!({}));
+        let tool = list["result"]["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["name"] == "window.setBounds").unwrap();
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["required"], json!(["windowHandleHash","left","top","width","height"]));
+        for field in ["left", "top", "width", "height"] {
+            assert_eq!(schema["properties"][field]["type"], "integer");
+            assert_eq!(schema["properties"][field]["maximum"], i32::MAX);
+            assert_eq!(schema["properties"][field]["minimum"], if matches!(field, "width" | "height") { 1 } else { i32::MIN });
+        }
+        let call = |name: &str, arguments: Value| {
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":name,"arguments":arguments}});
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            response["result"]["structuredContent"].clone()
+        };
+        let valid = json!({"windowHandleHash":"fixture","left":-100,"top":40,"width":800,"height":600});
+        let mut invalid = Vec::new();
+        for field in ["windowHandleHash","left","top","width","height"] {
+            let mut args = valid.clone();
+            args.as_object_mut().unwrap().remove(field);
+            invalid.push(args);
+        }
+        for (field, value) in [
+            ("windowHandleHash", json!(1)), ("windowHandleHash", json!(" \t")),
+            ("left", json!(1.5)), ("top", json!("40")),
+            ("width", Value::Null), ("height", json!(false)),
+            ("left", json!(-2147483649_i64)), ("top", json!(2147483648_i64)),
+            ("width", json!(0)), ("height", json!(-1)),
+            ("width", json!(2147483648_i64)), ("height", json!(2147483648_i64)),
+            ("left", json!(i32::MAX)), ("top", json!(i32::MAX)),
+        ] {
+            let mut args = valid.clone();
+            args[field] = value;
+            invalid.push(args);
+        }
+        for arguments in invalid {
+            let result = call("window.setBounds", arguments.clone());
+            assert_eq!(result["error"]["code"], "validation_failed", "{arguments}: {result}");
+            for flag in ["dispatched","boundsSetAcknowledged","boundsVerified","verified"] {
+                assert_eq!(result["evidence"][flag], false, "{flag}: {result}");
+            }
+            for dry_run in [false, true] {
+                let workflow = call("workflow.run", json!({"dryRun":dry_run,"steps":[
+                    {"tool":"health"},{"tool":"window.setBounds","arguments":arguments}
+                ]}));
+                assert_eq!(workflow["error"]["code"], "validation_failed", "{workflow}");
+                assert_eq!(workflow["evidence"]["stepsRun"], 0);
+                assert_eq!(workflow["evidence"]["dispatched"], false);
+            }
+        }
+        let preview = call("workflow.run", json!({"dryRun":true,"steps":[
+            {"tool":"window.setBounds","arguments":valid}
+        ]}));
+        assert_eq!(preview["ok"], true, "{preview}");
+        assert_eq!(preview["evidence"]["stepsRun"], 0);
+        assert_eq!(preview["evidence"]["dispatched"], false);
+        for dry_run in [false, true] {
+            for patch in [json!({"width":0}), json!({"height":null}), json!({"left":i32::MAX}), json!({"windowHandleHash":" "})] {
+                let result = call("workflow.run", json!({"dryRun":dry_run,"steps":[
+                    {"tool":"health"},{"tool":"window.setBounds","arguments":valid}
+                ],"recoveryPatches":[{"stepIndex":1,"arguments":patch}]}));
+                assert_eq!(result["error"]["code"], "validation_failed", "{result}");
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert_eq!(result["evidence"]["dispatched"], false);
+            }
+            let unsupported_binding = call("workflow.run", json!({"dryRun":dry_run,"steps":[
+                {"tool":"window.list","arguments":{"titleExact":"fixture"}},
+                {"tool":"window.setBounds","windowFromStep":0,"arguments":valid}
+            ]}));
+            assert_eq!(unsupported_binding["error"]["code"], "validation_failed", "{unsupported_binding}");
+            assert_eq!(unsupported_binding["evidence"]["stepsRun"], 0);
         }
         assert!(!audit_dir.path.join("audit.jsonl").exists());
     }
