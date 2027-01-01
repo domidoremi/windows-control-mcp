@@ -3239,10 +3239,16 @@ mod tests {
     #[test]
     fn workflow_target_binding_preflights_effective_arguments_without_desktop_access() {
         let dir = WorkflowAuditDir::new();
-        let runtime = Runtime::new(dir.runtime_env());
+        let mut env = dir.runtime_env();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS".into(), "1".into());
+        let runtime = Runtime::new(env);
         let server = Server::new(&runtime);
         let check = |args: &Value| {
-            let mut response = server.handle(json!(1), "tools/call", &json!({"name":"workflow.run","arguments":args}));
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"workflow.run","arguments":args}});
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let mut response: Value = serde_json::from_slice(&output).unwrap();
             let result = response["result"]["structuredContent"].take();
             assert_eq!(result["evidence"]["stepsRun"], 0, "{result}");
             assert_eq!(result["evidence"]["dispatched"], false);
@@ -3253,9 +3259,11 @@ mod tests {
             {"tool":"target.read","targetFromStep":0,"arguments":{"includeValue":true}},
             {"tool":"target.preview","targetFromStep":0},
             {"tool":"screenshot.capture","targetFromStep":0},
-            {"tool":"action.interact","targetFromStep":0,"arguments":{"action":"scrollIntoView","executionMode":"semantic"}}
+            {"tool":"action.interact","targetFromStep":0,"arguments":{"action":"scrollIntoView","executionMode":"semantic"}},
+            {"tool":"action.setValue","targetFromStep":0,"arguments":{"value":""}},
+            {"tool":"action.select","targetFromStep":0,"arguments":{"value":"choice"}}
         ]});
-        assert_eq!(check(&args)["data"]["targetBindings"], json!({"1":0,"2":0,"3":0,"4":0}));
+        assert_eq!(check(&args)["data"]["targetBindings"], json!({"1":0,"2":0,"3":0,"4":0,"5":0,"6":0}));
         for patch in [
             json!({"stepIndex":1,"arguments":{"targetId":"other"}}),
             json!({"stepIndex":3,"arguments":{"windowHandleHash":"other"}}),
@@ -3280,6 +3288,63 @@ mod tests {
             {"tool":"target.read","targetFromStep":2}
         ]});
         assert_eq!(check(&scoped)["data"]["targetBindings"], json!({"3":2}));
+        let mut disabled_env = dir.runtime_env();
+        disabled_env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "manual".into());
+        disabled_env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+        disabled_env.insert("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER".into(), "1".into());
+        disabled_env.insert("WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS".into(), "0".into());
+        let disabled_runtime = Runtime::new(disabled_env);
+        let disabled_server = Server::new(&disabled_runtime);
+        for tool in ["action.setValue", "action.select"] {
+            for source in [
+                json!({"kind":"uia","windowHandleHash":"fixture"}),
+                json!({"kind":"dom","query":{"selector":"#entry"}}),
+            ] {
+                let form = json!({"dryRun":true,"evidenceLevel":"standard","steps":[
+                    {"tool":"target.resolve","arguments":source},
+                    {"tool":tool,"targetFromStep":0,"arguments":{"value":""}}
+                ]});
+                assert_eq!(check(&form)["data"]["targetBindings"], json!({"1":0}));
+                // Validate the final patched arguments, not an invalid initial value.
+                let mut corrected = form.clone();
+                corrected["steps"][1]["arguments"]["value"] = Value::Null;
+                corrected["recoveryPatches"] = json!([{"stepIndex":1,"arguments":{"value":""}}]);
+                assert_eq!(check(&corrected)["ok"], true);
+                for dry_run in [false, true] {
+                    let mut disabled = form.clone();
+                    disabled["dryRun"] = json!(dry_run);
+                    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                        "params":{"name":"workflow.run","arguments":disabled}});
+                    let mut output = Vec::new();
+                    disabled_server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+                    let response: Value = serde_json::from_slice(&output).unwrap();
+                    let result = &response["result"]["structuredContent"];
+                    assert_eq!(result["error"]["code"], "capability_disabled", "{result}");
+                    assert_eq!(result["evidence"]["failedStepIndex"], 1);
+                    assert_eq!(result["evidence"]["stepsRun"], 0);
+                    assert_eq!(result["evidence"]["dispatched"], false);
+                    for patch in [
+                        json!({"value":null}), json!({"value":7}), json!({"value":false}),
+                        json!({"timeoutMs":49}), json!({"timeoutMs":5001}),
+                        json!({"targetId":"other"}), json!({"windowHandleHash":"other"}),
+                    ] {
+                        let field = patch.as_object().unwrap().keys().next().unwrap().clone();
+                        let mut invalid = form.clone();
+                        invalid["dryRun"] = json!(dry_run);
+                        invalid["recoveryPatches"] = json!([{"stepIndex":1,"arguments":patch}]);
+                        let result = check(&invalid);
+                        assert_eq!(result["error"]["code"], "validation_failed", "{result}");
+                        assert_eq!(result["evidence"]["inputPath"], format!("$.steps[1].arguments.{field}"));
+                    }
+                    let mut missing = form.clone();
+                    missing["dryRun"] = json!(dry_run);
+                    missing["steps"][1]["arguments"] = json!({});
+                    let result = check(&missing);
+                    assert_eq!(result["error"]["code"], "validation_failed", "{result}");
+                    assert_eq!(result["evidence"]["inputPath"], "$.steps[1].arguments.value");
+                }
+            }
+        }
         assert!(!dir.path.join("audit.jsonl").exists());
     }
 

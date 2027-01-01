@@ -2462,14 +2462,78 @@ mod tests {
     }
 
     #[test]
+    fn workflow_form_bindings_preflight_all_steps_without_resolving() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-form-binding");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let disabled = Runtime::new(env.clone());
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS".into(), "1".into());
+        let runtime = Runtime::new(env);
+        for tool in ["action.setValue", "action.select"] {
+            for source in [
+                json!({"kind":"uia","windowHandleHash":"fixture"}),
+                json!({"kind":"dom","query":{"selector":"#entry"}}),
+            ] {
+                let args = json!({"dryRun":true,"steps":[
+                    {"tool":"target.resolve","arguments":source},
+                    {"tool":"target.read","targetFromStep":0},
+                    {"tool":tool,"targetFromStep":0,"arguments":{"value":""}},
+                    {"tool":"target.read","targetFromStep":0}
+                ]});
+                let preview = runtime.run_tool("workflow.run", &args);
+                assert_eq!(preview["ok"], true, "{preview:?}");
+                assert_eq!(preview["data"]["targetBindings"], json!({"1":0,"2":0,"3":0}));
+                for dry_run in [false, true] {
+                    let mut invalid = args.clone();
+                    invalid["dryRun"] = json!(dry_run);
+                    let result = disabled.run_tool("workflow.run", &invalid);
+                    assert_eq!(result["error"]["code"], "capability_disabled", "{result:?}");
+                    assert_eq!(result["evidence"]["failedStepIndex"], 2);
+                    assert_eq!(result["evidence"]["stepsRun"], 0);
+                    assert_eq!(result["evidence"]["dispatched"], false);
+                    for patch in [
+                        json!({"value":null}), json!({"value":7}), json!({"value":false}),
+                        json!({"timeoutMs":49}), json!({"timeoutMs":5001}),
+                        json!({"targetId":"other"}), json!({"windowHandleHash":"other"}),
+                    ] {
+                        invalid["recoveryPatches"] = json!([{"stepIndex":2,"arguments":patch}]);
+                        let result = runtime.run_tool("workflow.run", &invalid);
+                        assert_eq!(result["error"]["code"], "validation_failed", "{result:?}");
+                        assert_eq!(result["evidence"]["stepsRun"], 0);
+                        assert_eq!(result["evidence"]["dispatched"], false);
+                    }
+                }
+                let mut missing = args;
+                missing["steps"][2]["arguments"] = json!({});
+                let result = runtime.run_tool("workflow.run", &missing);
+                assert_eq!(result["error"]["code"], "validation_failed");
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+            }
+        }
+        for tested in [&runtime, &disabled] {
+            let state = tested.state.read().unwrap();
+            assert!(state.targets.is_empty());
+            assert!(state.sessions.is_empty());
+            assert!(state.in_flight_plans.is_empty());
+            assert!(state.cached_plans.is_empty());
+        }
+        assert!(!dir.path().exists());
+    }
+
+    #[test]
     fn workflow_target_binding_requires_a_nonempty_source_id_and_updates_only_consumers() {
         let consumer = |source| WorkflowStep {
             tool:"target.preview".into(), arguments:JsonObject::new(), session_from_step:None,
             window_from_step:None, target_from_step:Some(source), always_run:false,
         };
-        let mut pending = [consumer(0),consumer(1),consumer(0)];
+        let mut pending = [consumer(0),consumer(1),consumer(0),consumer(0),consumer(0)];
         pending[2].tool = "action.interact".into();
         pending[2].arguments.insert("action".into(), json!("click"));
+        pending[3].tool = "action.setValue".into();
+        pending[3].arguments.insert("value".into(), json!(""));
+        pending[4].tool = "action.select".into();
+        pending[4].arguments.insert("value".into(), json!("choice"));
         assert_eq!(bind_workflow_targets(2, &json!({}), &mut pending), None);
         for data in [json!({}),json!({"targetId":null}),json!({"targetId":" "}),json!({"targetId":42})] {
             assert_eq!(bind_workflow_targets(0, &data, &mut pending), Some(false));
@@ -2479,6 +2543,8 @@ mod tests {
         assert_eq!(pending[0].arguments, json!({"targetId":"current"}).as_object().unwrap().clone());
         assert!(pending[1].arguments.is_empty());
         assert_eq!(pending[2].arguments, json!({"targetId":"current","action":"click"}).as_object().unwrap().clone());
+        assert_eq!(pending[3].arguments, json!({"targetId":"current","value":""}).as_object().unwrap().clone());
+        assert_eq!(pending[4].arguments, json!({"targetId":"current","value":"choice"}).as_object().unwrap().clone());
     }
 
     #[test]

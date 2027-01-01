@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.73.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.74.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -333,7 +333,7 @@ UIA の既定値への置換を無効にした厳密な VT_I4 読み取りで、
 
 ### 同じワークフローで解決・操作・読み取りを行う
 
-`workflow.run` を有効にした後、`targetFromStep` で先行する `target.resolve` の ID を `target.read`、`target.preview`、`screenshot.capture` または `action.interact` に渡せます。次の例をプレビューし、実行時は `dryRun` を `false` にします。ウィンドウハッシュと AutomationId は実際の値に置き換えてください。
+`workflow.run` を有効にした後、`targetFromStep` で先行する `target.resolve` の ID を `target.read`、`target.preview`、`screenshot.capture`、`action.interact`、`action.setValue` または `action.select` に渡せます。次の例をプレビューし、実行時は `dryRun` を `false` にします。ウィンドウハッシュと AutomationId は実際の値に置き換えてください。
 
 ```json
 {
@@ -348,6 +348,8 @@ UIA の既定値への置換を無効にした厳密な VT_I4 読み取りで、
 ```
 
 プレビューは `targetBindings: {"1":0,"2":0,"3":0}` を返し、コントロールの解決やキャッシュの読み取りを行いません。インデックスは 0 始まりで、待機や操作ではなく、前の `target.resolve` のみを参照できます。読み取り元は DOM またはウィンドウ範囲の UIA ターゲットとし、UIA は直接指定または既存のウィンドウ・セッションのステップ参照で範囲を指定します。DOM は実行前に `includeText=true` と `includeRangeValue=true` を拒否します。操作には既存のルート・識別・権限チェックが適用され、参照による権限やフォールバックの追加はありません。後続の読み取りは独立した観測で、操作の成功を自動検証しません。
+
+フォーム操作では `WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS=1` または対象操作を含むプロファイルを有効にします。`action.setValue` と `action.select` は DOM または UIA の解決元を参照する `targetFromStep` と文字列 `value` を受け付けます。setValue の空文字列は編集可能なコントロールを空にします。DOM は一意で完全一致する選択肢の値、UIA コンテナーは一意で完全一致する項目名を使います。無効／読み取り専用、識別確認、読み戻しの既存チェックは維持されます。未有効の操作やパッチ後の不正な引数は全ステップの実行前に計画を拒否します。
 
 参照ステップでは `arguments.targetId`、`arguments.windowHandleHash`、`windowFromStep`、`sessionFromStep` を省略します。パッチ適用後の競合は最初のステップ前に拒否されます。解決が成功しても ID がない場合は `targetBindingSatisfied=false` として解決元で停止し、中間・後続ステップを実行しません。レシートは `targetFromStep` を記録し、値の読み取りを指定しても本文を含みません。冪等リプレイは再解決・再読み取り・操作の再実行を行わず、履歴のレシートのみを返します。ステップ間の状態変化は防ぎません。
 

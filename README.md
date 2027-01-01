@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.73.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.74.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -333,7 +333,7 @@ Results return `valueMatches` (`true`, `false` or `null`) and `valueObservation`
 
 ### Resolve, act and read in one workflow
 
-After enabling `workflow.run`, use `targetFromStep` to pass an earlier `target.resolve` ID to `target.read`, `target.preview`, `screenshot.capture` or `action.interact` without a second client call. Preview this example, then set `dryRun` to `false` to execute. Replace the window hash and AutomationId with actual selectors.
+After enabling `workflow.run`, use `targetFromStep` to pass an earlier `target.resolve` ID to `target.read`, `target.preview`, `screenshot.capture`, `action.interact`, `action.setValue` or `action.select` without a second client call. Preview this example, then set `dryRun` to `false` to execute. Replace the window hash and AutomationId with actual selectors.
 
 ```json
 {
@@ -348,6 +348,8 @@ After enabling `workflow.run`, use `targetFromStep` to pass an earlier `target.r
 ```
 
 Preview returns `targetBindings: {"1":0,"2":0,"3":0}` without resolving controls or reading the cache. Indices are zero-based and must reference an earlier `target.resolve`, not a wait or action. A read requires a DOM source or a window-scoped UIA source, scoped directly or through existing window/session step bindings. DOM reads reject `includeText=true` and `includeRangeValue=true` before execution. Actions retain their normal route, identity and permission checks; binding grants no fallback or authorization. A later read is a separate observation, not automatic verification of the action.
+
+For form workflows, enable optional semantic actions with `WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS=1` or a profile that includes them. `action.setValue` and `action.select` accept `targetFromStep` with a DOM or UIA source and a string `value`; an empty string clears an editable control with setValue. DOM selection uses a unique exact option value; UIA containers use a unique exact item name. Existing disabled/read-only, identity and readback checks remain in force. Disabled actions or invalid patched arguments reject the entire plan before any step runs.
 
 Bound steps must omit `arguments.targetId`, `arguments.windowHandleHash`, `windowFromStep` and `sessionFromStep`. Patched conflicts are rejected before the first step. A successful source without an ID stops at the source with `targetBindingSatisfied=false`, before intermediate or later steps. Receipts record `targetFromStep` but omit value text even when requested. Idempotent replay returns historical receipts without resolving, reading or dispatching actions again; state can still change between steps.
 

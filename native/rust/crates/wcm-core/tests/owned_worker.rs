@@ -56,6 +56,10 @@ fn main() {
             assert_eq!(args.len(), 1);
             windows_test::set_toggle_state_fixture();
         }
+        Some("--workflow-form-binding-fixture") => {
+            assert_eq!(args.len(), 1);
+            windows_test::workflow_form_binding_fixture();
+        }
         Some("--physical-cursor-fixture") => windows_test::cursor_fixture(),
         Some("--frame-comparison-fixture") => {
             assert_eq!(args.len(), 1);
@@ -2911,6 +2915,150 @@ $window.Add_ContentRendered({
         println!("set-toggle-state={}", json!({"stateCasesPassed":4,"workflowReplaySkippedMutation":true,"cleanupVerified":true}));
     }
 
+    pub(super) fn workflow_form_binding_fixture() {
+        let before = SessionEndpoint::capture();
+        let OwnedFixture { runtime, id, hash, desktop, fixture_pid, hwnd, .. } = start_owned_fixture();
+        let session = owned_session_guard(&runtime, &id);
+        let raw_desktop = desktop.0.0 as isize;
+        // Resolve ownership before transferring only raw handles to the reader.
+        let raw_edit = desktop.child(hwnd, fixture_pid, EDIT_ID).0 as isize;
+        let raw_list = desktop.child(hwnd, fixture_pid, LIST_ID).0 as isize;
+        assert_eq!(desktop.text(hwnd, fixture_pid, EDIT_ID), EDIT_INITIAL);
+        assert_eq!(desktop.list_state(hwnd, fixture_pid).0, -1);
+        let reader = thread::spawn(move || {
+            let desk = HDESK(raw_desktop as *mut _);
+            unsafe { SetThreadDesktop(desk) }.unwrap();
+            assert_eq!(unsafe { GetThreadDesktop(GetCurrentThreadId()) }.unwrap(), desk);
+            let mut env = RuntimeEnv::new();
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS".into(), "1".into());
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT".into(), "0".into());
+            let runtime = Runtime::new(env);
+            // These bounded window messages do not use the UIA readback path.
+            let edit_text = || {
+                let mut buffer = [0u16; 256];
+                let length = read_message(HWND(raw_edit as *mut _), WM_GETTEXT,
+                    WPARAM(buffer.len()), LPARAM(buffer.as_mut_ptr() as isize));
+                assert!(length < buffer.len(), "Owned form text exceeds readback bound");
+                String::from_utf16(&buffer[..length]).unwrap()
+            };
+            let selected_index = || read_message(HWND(raw_list as *mut _),
+                LB_GETCURSEL, WPARAM(0), LPARAM(0)) as isize;
+            let assert_receipts_bounded = |result: &serde_json::Map<String, Value>| {
+                let summary = wcm_core::result::apply_evidence_level(result.clone(), None, None);
+                for view in [result, &summary] {
+                    let serialized = serde_json::to_string(view).unwrap();
+                    for text in [EDIT_INITIAL, EDIT_VALUE, "Later owned value", "Item 02", "Item 03"] {
+                        assert!(!serialized.contains(text), "Workflow leaked form text");
+                    }
+                }
+                if let Some(receipts) = result["evidence"]["stepReceipts"].as_object() {
+                    for receipt in receipts.values() {
+                        assert!(receipt["result"].get("data").is_none());
+                    }
+                }
+            };
+            for (case, value) in [EDIT_VALUE, ""].into_iter().enumerate() {
+                let action_before = SessionEndpoint::capture();
+                let workflow = json!({"idempotencyKey":format!("owned-form-value-{case}"),
+                    "evidenceLevel":"standard","steps":[
+                    {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":hash,"query":{"controlType":"Edit","automationId":EDIT_ID.to_string()}}},
+                    {"tool":"target.read","targetFromStep":0,"arguments":{"includeValue":true}},
+                    {"tool":"action.setValue","targetFromStep":0,"arguments":{"value":value}},
+                    {"tool":"target.read","targetFromStep":0,"arguments":{"includeValue":true}}
+                ]});
+                let fresh = runtime.run_tool("workflow.run", &workflow);
+                assert_eq!(fresh["ok"], true, "{fresh:?}");
+                assert_eq!(fresh["evidence"]["stepsRun"], 4);
+                assert_eq!(edit_text(), value);
+                assert_receipts_bounded(&fresh);
+                let receipts = &fresh["evidence"]["stepReceipts"];
+                assert_eq!(receipts["0"]["targetBindingSatisfied"], true);
+                for index in ["1", "2", "3"] {
+                    assert_eq!(receipts[index]["targetFromStep"], 0);
+                }
+                for index in ["1", "3"] {
+                    assert_eq!(receipts[index]["result"]["evidence"]["uiaReadIdentityMatched"], true);
+                }
+                let action = &receipts["2"]["result"]["evidence"];
+                assert_eq!(action["valueVerified"], true);
+                assert_eq!(action["expectedValueObserved"], true);
+                assert_eq!(action["dispatchPrimitiveAttempts"], 1);
+                assert_eq!(action["dispatched"], true);
+                assert_eq!(action["verified"], false);
+                assert_eq!(action["fallbackAttempted"], false);
+                assert_eq!(action["pattern"], "ValuePattern");
+                let action_after = SessionEndpoint::capture();
+                for (key, observed) in [
+                    ("foregroundPreserved", action_before.foreground.zip(action_after.foreground).map(|(a,b)| a == b)),
+                    ("cursorPreserved", action_before.cursor.zip(action_after.cursor).map(|(a,b)| a == b)),
+                ] {
+                    assert_eq!(action.get(key), Some(&json!(observed)), "{fresh:?}");
+                }
+                let target = fresh["data"]["targetIds"]["0"].as_str().unwrap();
+                let later = runtime.run_tool("action.setValue", &json!({
+                    "targetId":target,"value":"Later owned value"}));
+                assert_eq!(later["ok"], true, "{later:?}");
+                assert_eq!(edit_text(), "Later owned value");
+                let replay = runtime.run_tool("workflow.run", &workflow);
+                assert_eq!(replay["ok"], true, "{replay:?}");
+                assert_eq!(replay["data"]["replayed"], true);
+                assert_eq!(replay["evidence"]["stepsRun"], 0);
+                assert_eq!(edit_text(), "Later owned value");
+                assert_receipts_bounded(&replay);
+            }
+            for (case, value, expected, later_value, later_index) in [
+                (0, "Item 02", 2, "Item 03", 3),
+                (1, "Item 03", 3, "Item 02", 2),
+            ] {
+                let workflow = json!({"idempotencyKey":format!("owned-form-select-{case}"),
+                    "evidenceLevel":"standard","steps":[
+                    {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":hash,"query":{"controlType":"List","automationId":LIST_ID.to_string()}}},
+                    {"tool":"action.select","targetFromStep":0,"arguments":{"value":value}}
+                ]});
+                let fresh = runtime.run_tool("workflow.run", &workflow);
+                assert_eq!(fresh["ok"], true, "{fresh:?}");
+                assert_eq!(fresh["evidence"]["stepsRun"], 2);
+                assert_eq!(selected_index(), expected);
+                assert_receipts_bounded(&fresh);
+                let receipts = &fresh["evidence"]["stepReceipts"];
+                assert_eq!(receipts["0"]["targetBindingSatisfied"], true);
+                assert_eq!(receipts["1"]["targetFromStep"], 0);
+                let action = &receipts["1"]["result"]["evidence"];
+                assert_eq!(action["selectionVerified"], true);
+                assert_eq!(action["itemSelectedAfter"], true);
+                assert_eq!(action["selectionMatchMode"], "container-exact-name");
+                assert_eq!(action["dispatchPrimitiveAttempts"], 1);
+                assert_eq!(action["dispatched"], true);
+                assert_eq!(action["verified"], false);
+                assert_eq!(action["fallbackAttempted"], false);
+                assert_eq!(action["pattern"], "SelectionItemPattern");
+                let target = fresh["data"]["targetIds"]["0"].as_str().unwrap();
+                let later = runtime.run_tool("action.select", &json!({"targetId":target,"value":later_value}));
+                assert_eq!(later["ok"], true, "{later:?}");
+                assert_eq!(selected_index(), later_index);
+                let replay = runtime.run_tool("workflow.run", &workflow);
+                assert_eq!(replay["ok"], true, "{replay:?}");
+                assert_eq!(replay["data"]["replayed"], true);
+                assert_eq!(replay["evidence"]["stepsRun"], 0);
+                assert_eq!(selected_index(), later_index);
+                assert_receipts_bounded(&replay);
+            }
+        });
+        let outcome = reader.join();
+        desktop.close();
+        let closed = session.close();
+        let after = SessionEndpoint::capture();
+        outcome.unwrap();
+        assert_eq!(closed["data"]["processCleanupVerified"], true);
+        assert_eq!(closed["data"]["workerCleanup"]["workerExitObserved"], true);
+        assert_eq!(closed["data"]["workerCleanup"]["workerIoReleased"], true);
+        assert_eq!(before.foreground.zip(after.foreground).map(|(a,b)| a == b), Some(true));
+        assert_eq!(before.cursor.zip(after.cursor).map(|(a,b)| a == b), Some(true));
+        println!("workflow-form-binding={}", json!({"valueCasesPassed":2,"selectionCasesPassed":2,
+            "workflowReplaySkippedMutation":true,"independentNativeReadback":true,"cleanupVerified":true}));
+    }
+
     pub(super) fn toggle_readback_fixture() {
         let before = SessionEndpoint::capture();
         let OwnedFixture { runtime, id, hash, desktop, fixture_pid, hwnd, .. } =
@@ -3252,6 +3400,7 @@ $window.Add_ContentRendered({
     pub(super) fn acceptance() {
         document_readback_fixture();
         set_toggle_state_fixture();
+        workflow_form_binding_fixture();
         scroll_state_fixture();
         scroll_into_view_fixture();
         let foreground_before = unsafe { GetForegroundWindow() }.0 as isize;
