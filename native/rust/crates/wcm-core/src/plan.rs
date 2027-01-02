@@ -1308,6 +1308,12 @@ pub fn build_workflow_plan_checked(
     // Check the final arguments: patches must not redirect a bound step.
     let mut stopped = HashSet::new();
     for (index, step) in steps.iter().enumerate() {
+        if step.tool == "screenshot.capture" && step.arguments.get("saveFile") == Some(&Value::Bool(false)) {
+            return Err(WorkflowPlanError::new(
+                format!("$.steps[{index}].arguments.saveFile"),
+                "Workflow screenshot steps require saved-file output; use a direct screenshot.capture for saveFile=false.",
+            ));
+        }
         if step.tool == "observe.waitFor"
             && matches!(step.arguments.get("condition").and_then(Value::as_str),
                 Some("dom_present" | "dom_absent" | "dom_value_equals" | "dom_expansion_state"))

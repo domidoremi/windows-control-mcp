@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.91.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.92.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -127,9 +127,13 @@ client.entrypoint 步骤分别报告 configurationValid、stdioProbeAttempted、
 2. 将标识传给 screenshot.capture，通常先使用 minimizedStrategy: "report_only"。使用结果前检查 ok、error 和帧可靠性。默认摘要的 summary.path 保留已保存 PNG 的完整路径。保存后内联读取失败时，检查 evidence.path 和 pngReadError。
    默认情况下，同一服务进程中的窗口和 DOM 截图共用 1 秒冷却期，从捕获完成时起算。若收到 budget_exceeded，至少等待 evidence.retryAfterMs 指示的毫秒数，再单独重试截图。若 evidence.degradedReason 为 screenshot_in_progress，前一次截图仍在进行，暂时无法给出剩余时间。
 
-支持图片的 MCP 客户端可直接调用 `screenshot.capture`，传入选定的 `windowHandleHash` 或 `targetId` 和 `includeImage: true`。即使使用默认摘要，成功时也会先返回文本元数据，再返回一个 `image/png` 图片块。使用前检查 `summary.captureReliable` 和 `summary.pngPlaceholder`。JSON 输出预算不含图片，PNG 仍会保存到本地。
+支持图片的 MCP 客户端可直接调用 `screenshot.capture`，传入选定的 `windowHandleHash` 或 `targetId` 和 `includeImage: true`。即使使用默认摘要，成功时也会先返回文本元数据，再返回一个 `image/png` 图片块。使用前检查 `summary.captureReliable` 和 `summary.pngPlaceholder`。JSON 输出预算不含图片，PNG 默认仍会保存到本地。
 
 两种内联格式只能选一种。需要 JSON 中的 Base64 时，改用 `includePixels: true` 和 `evidenceLevel: "standard"`。两种格式的 PNG 编码前均不得超过 16 MiB。省略两项则只返回元数据。图片块仅支持 MCP 直接调用，工作流步骤不支持。
+
+反复读取画面而不需要截图文件时，在直接调用中同时设置 `saveFile: false` 和 `includeImage: true` 或 `includePixels: true`。原生窗口和 DOM 路由从有界内存返回已验证的 PNG，不创建截图目录、临时文件或保存路径。检查 `fileSaved=false`、`pngSource="memory"` 和 `pngInlinePrepared=true`；由于没有文件读回，`pngReadAttempted` 和 `pngReadCompleted` 保持 false。帧可靠性、占位图、选区、冷却及唤醒规则不变。默认 `saveFile: true` 保留现有保存行为。
+
+`saveFile: false` 未请求内联格式时在捕获前拒绝。工作流截图步骤必须保存文件，应用 recovery patches 后也会检查。`automation.step.verify` 不接受 `saveFile`。此选项不会删除历史截图，也不保证选定画面不含敏感信息。
 
 要截取原生窗口的局部区域，可向 `screenshot.capture` 传入 `region`，例如 `{"windowHandleHash":"<windowHandleHash>","region":{"left":20,"top":40,"width":320,"height":180}}`。以实际捕获帧的左上角为原点，单位为物理像素。偏移量必须是非负整数，宽高必须是正整数。DOM 目标不支持 `region`。未取得真实帧或矩形任何部分越界时，调用失败，不输出占位图或整图。
 

@@ -3435,6 +3435,60 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_memory_options_preflight_direct_and_patched_workflows() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let tool = wcm_core::tool_by_name("screenshot.capture").unwrap();
+        assert_eq!(tool.input_schema["properties"]["saveFile"]["default"], true);
+        for option in ["includeImage", "includePixels"] {
+            assert!(schema_validation::validate_mcp_tool_arguments(&tool,
+                &json!({"saveFile":false, (option):true, "windowHandleHash":"fixture"})).is_none());
+        }
+        let mut invalid = vec![];
+        for save in [json!(false), json!(null), json!("false")] {
+            invalid.push(("screenshot.capture", json!({"saveFile":save,"windowHandleHash":"fixture"}), "$.saveFile"));
+        }
+        for dry_run in [true, false] {
+            for patched in [false, true] {
+                let mut workflow = json!({"dryRun":dry_run,"steps":[
+                    {"tool":"health"},
+                    {"tool":"screenshot.capture","arguments":{"windowHandleHash":"fixture","saveFile":true,"includePixels":true}}
+                ]});
+                if patched {
+                    workflow["recoveryPatches"] = json!([{"stepIndex":1,"arguments":{"saveFile":false}}]);
+                } else {
+                    workflow["steps"][1]["arguments"]["saveFile"] = json!(false);
+                }
+                invalid.push(("workflow.run", workflow, "$.steps[1].arguments.saveFile"));
+            }
+        }
+        let automation = json!({"dryRun":true,"resolve":{"kind":"point"},
+            "verify":{"screenshot":true,"saveFile":false}});
+        invalid.push(("automation.step", automation.clone(), "$.verify.saveFile"));
+        invalid.push(("workflow.run", json!({"steps":[{"tool":"health"},
+            {"tool":"automation.step","arguments":automation}]}), "$.steps[1].arguments.verify.saveFile"));
+        for (name, arguments, path) in invalid {
+            let response = server.handle(json!(1), "tools/call", &json!({"name":name,"arguments":arguments}));
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["error"]["code"], "validation_failed", "{arguments}");
+            assert_eq!(result["evidence"]["inputPath"], path);
+            if name == "workflow.run" {
+                // Plan and nested-schema rejection share zero steps; capture telemetry is optional.
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert_eq!(result["evidence"]["dispatched"], false);
+                if let Some(attempted) = result["evidence"].get("captureAttempted") {
+                    assert_eq!(attempted, false);
+                }
+            } else {
+                assert_eq!(result["evidence"]["captureAttempted"], false, "{arguments}");
+            }
+            assert!(response["result"]["content"].as_array().unwrap().iter().all(|item| item["type"] != "image"));
+        }
+        assert!(std::fs::read_dir(&audit_dir.path).unwrap().next().is_none());
+    }
+
+    #[test]
     fn screenshot_region_schema_accepts_integral_pixels_with_each_inline_format() {
         let tool = wcm_core::tool_by_name("screenshot.capture").unwrap();
         for option in ["includeImage", "includePixels"] {
@@ -3531,17 +3585,25 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn stdio_unknown_window_capture_reports_no_frame_or_file_in_standard_and_summary() {
-        assert_unknown_window_capture_failure("includePixels");
+        assert_unknown_window_capture_failure("includePixels", None);
     }
 
     #[cfg(windows)]
     #[test]
     fn stdio_screenshot_image_unknown_window_returns_no_image_or_file() {
-        assert_unknown_window_capture_failure("includeImage");
+        assert_unknown_window_capture_failure("includeImage", None);
     }
 
     #[cfg(windows)]
-    fn assert_unknown_window_capture_failure(option: &str) {
+    #[test]
+    fn stdio_screenshot_memory_unknown_window_returns_no_inline_image_or_file() {
+        for option in ["includeImage", "includePixels"] {
+            assert_unknown_window_capture_failure(option, Some(false));
+        }
+    }
+
+    #[cfg(windows)]
+    fn assert_unknown_window_capture_failure(option: &str, save_file: Option<bool>) {
         let runtime_dir = WorkflowAuditDir::new();
         for level in ["standard", "summary"] {
             let mut env = runtime_dir.runtime_env();
@@ -3549,7 +3611,7 @@ mod tests {
             // Each request gets a new runtime; throttling must not replace the target error.
             let runtime = Runtime::new(env);
             let server = Server::new(&runtime);
-            let request = json!({
+            let mut request = json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {
                     "name": "screenshot.capture",
@@ -3559,6 +3621,9 @@ mod tests {
                     },
                 },
             });
+            if let Some(save_file) = save_file {
+                request["params"]["arguments"]["saveFile"] = json!(save_file);
+            }
             let mut output = Vec::new();
             server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
             let response: Value = serde_json::from_slice(&output).unwrap();
@@ -3573,6 +3638,8 @@ mod tests {
                 json!("windowHandleHash did not match a current top-level window."),
             );
             let evidence = result["evidence"].as_object().unwrap();
+            assert_eq!(evidence["saveFileRequested"], save_file.unwrap_or(true));
+            assert_eq!(evidence["fileSaved"], false);
             assert_eq!(evidence["route"], json!("none"));
             assert_eq!(evidence["captureRoute"], json!("none"));
             for key in [

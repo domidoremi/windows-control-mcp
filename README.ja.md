@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.91.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.92.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -127,9 +127,13 @@ client.entrypoint は configurationValid、stdioProbeAttempted、stdioProbePasse
 2. 識別子を screenshot.capture に渡し、通常は最初に minimizedStrategy: "report_only" を使用します。使用前に ok、error、フレームの信頼性を確認します。既定の要約では、保存した PNG のフルパスを summary.path に保持します。保存後にインライン読み取りが失敗した場合は、evidence.path と pngReadError を確認します。
    既定では同じランタイムのウィンドウと DOM の両方に、キャプチャ完了から 1 秒間の共通の待ち時間があります。budget_exceeded の場合は evidence.retryAfterMs ミリ秒以上待ってから、スクリーンショットだけを再試行します。evidence.degradedReason が screenshot_in_progress の場合、前の処理がまだ実行中のため残り時間は不明です。
 
-画像対応の MCP クライアントでは、選択した `windowHandleHash` または `targetId` と `includeImage: true` を指定して `screenshot.capture` を直接呼び出します。既定の要約レベルでも成功時はテキストのメタデータに続いて `image/png` ブロックを 1 件返します。使用前に `summary.captureReliable` と `summary.pngPlaceholder` を確認してください。JSON の出力予算に画像は含まれません。PNG はローカルにも保存されます。
+画像対応の MCP クライアントでは、選択した `windowHandleHash` または `targetId` と `includeImage: true` を指定して `screenshot.capture` を直接呼び出します。既定の要約レベルでも成功時はテキストのメタデータに続いて `image/png` ブロックを 1 件返します。使用前に `summary.captureReliable` と `summary.pngPlaceholder` を確認してください。JSON の出力予算に画像は含まれません。既定では PNG はローカルにも保存されます。
 
 インライン形式は 1 つだけ指定できます。JSON 内の Base64 が必要な場合は、代わりに `includePixels: true` と `evidenceLevel: "standard"` を指定します。いずれもエンコード前の PNG は最大 16 MiB です。両方を省略するとメタデータのみを返します。画像ブロックは MCP の直接呼び出し専用で、ワークフロー内では使用できません。
+
+画像ファイルを残さず繰り返し画面を読む場合、直接呼び出しで `saveFile: false` と `includeImage: true` または `includePixels: true` を指定します。ネイティブウィンドウと DOM は、検証済み PNG を有界メモリから返し、スクリーンショットのディレクトリ、一時ファイル、保存パスを作成しません。`fileSaved=false`、`pngSource="memory"`、`pngInlinePrepared=true` を確認します。ファイルを読み戻さないため `pngReadAttempted` と `pngReadCompleted` は false のままです。信頼性、プレースホルダー、領域、クールダウン、復元の規則は変わりません。既定の `saveFile: true` は従来の保存動作を維持します。
+
+インライン形式を指定しない `saveFile: false` はキャプチャ前に拒否されます。ワークフローのスクリーンショットは保存形式が必須で、recovery patches 適用後も検証します。`automation.step.verify` は `saveFile` を受け付けません。このオプションは過去の画像を削除せず、機密情報の除外も保証しません。
 
 ネイティブウィンドウの一部を切り抜くには、`screenshot.capture` に `region` を指定します。例：`{"windowHandleHash":"<windowHandleHash>","region":{"left":20,"top":40,"width":320,"height":180}}`。実際に取得したフレームの左上を原点とし、物理ピクセル単位で指定します。オフセットは 0 以上の整数、幅と高さは正の整数です。DOM 対象には指定できません。実フレームを取得できない場合や矩形の一部でもフレーム外に出る場合は、呼び出しが失敗し、代替画像も全体画像も出力しません。
 

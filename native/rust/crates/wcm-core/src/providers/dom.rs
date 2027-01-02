@@ -2609,6 +2609,15 @@ pub fn dom_screenshot(target: &JsonObject, output_path: &Path) -> Result<JsonObj
     )
 }
 
+pub(crate) fn dom_screenshot_in_memory(
+    target: &JsonObject,
+) -> Result<(JsonObject, Vec<u8>), ProviderError> {
+    dom_screenshot_capture(
+        target, None, super::vision::MAX_PNG_DECODED_PLANE_BYTES,
+        Some(super::capture_budget::MAX_PNG_BYTES),
+    )
+}
+
 struct PendingDomScreenshot {
     path: PathBuf,
     remove_on_drop: bool,
@@ -2745,13 +2754,22 @@ fn dom_screenshot_with_png_budget(
     output_path: &Path,
     byte_budget: usize,
 ) -> Result<JsonObject, ProviderError> {
+    dom_screenshot_capture(target, Some(output_path), byte_budget, None)
+        .map(|(metadata, _)| metadata)
+}
+
+fn dom_screenshot_capture(
+    target: &JsonObject,
+    output_path: Option<&Path>,
+    byte_budget: usize,
+    png_byte_budget: Option<usize>,
+) -> Result<(JsonObject, Vec<u8>), ProviderError> {
     let mut out = json!({
         "provider": "dom",
         "route": "dom",
         "captureMethod": "cdp-page-capture",
         "captureRoute": "none",
         "dispatched": false,
-        "path": output_path.display().to_string(),
         "captureAttempted": false,
         "cdpRequestWriteAttempted": false,
         "cdpCaptureAcknowledged": false,
@@ -2776,6 +2794,12 @@ fn dom_screenshot_with_png_budget(
     .as_object()
     .cloned()
     .unwrap_or_default();
+    if let Some(path) = output_path {
+        out.insert("path".into(), json!(path.display().to_string()));
+    } else {
+        out.insert("fileSaved".into(), json!(false));
+        out.insert("pngSource".into(), json!("memory"));
+    }
     let result = (|| {
         let ws_url = target
             .get("wsUrl")
@@ -2797,11 +2821,30 @@ fn dom_screenshot_with_png_budget(
             .and_then(Value::as_str)
             .ok_or_else(|| ProviderError::unavailable("CDP Page.captureScreenshot returned no data"))?;
         out.insert("pngDataReceived".to_string(), json!(true));
+        if let Some(budget) = png_byte_budget {
+            out.insert("pngByteBudget".into(), json!(budget));
+            out.insert("pngEncodedByteCount".into(), json!(b64.len()));
+            out.insert("captureStage".into(), json!("png_size_check"));
+            let encoded_budget = base64::encoded_len(budget, true)
+                .expect("PNG memory byte budget fits the encoded length");
+            if b64.len() > encoded_budget {
+                return Err(ProviderError::new("budget_exceeded",
+                    format!("CDP screenshot PNG exceeds the {budget} byte memory output budget."),
+                    json!({"degradedReason":"png_byte_budget_exceeded"}).as_object().unwrap().clone()));
+            }
+        }
         out.insert("captureStage".to_string(), json!("png_base64_decode"));
         let bytes = BASE64_STANDARD.decode(b64)
             .map_err(|error| ProviderError::unavailable(format!("Invalid base64 PNG from CDP: {error}")))?;
         out.insert("pngBase64Decoded".to_string(), json!(true));
         out.insert("capturePngByteCount".to_string(), json!(bytes.len()));
+        if let Some(budget) = png_byte_budget
+            && bytes.len() > budget
+        {
+            return Err(ProviderError::new("budget_exceeded",
+                format!("CDP screenshot PNG exceeds the {budget} byte memory output budget."),
+                json!({"degradedReason":"png_byte_budget_exceeded"}).as_object().unwrap().clone()));
+        }
         out.insert("captureStage".to_string(), json!("png_validation"));
         // Reuse the bounded decoder and release its pixels before file output.
         let (width, height) = {
@@ -2818,35 +2861,40 @@ fn dom_screenshot_with_png_budget(
         out.insert("pngValidationCompleted".to_string(), json!(true));
         out.insert("width".to_string(), json!(width));
         out.insert("height".to_string(), json!(height));
-        out.insert("captureStage".to_string(), json!("output_directory"));
-        if let Some(parent) = output_path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            out.insert("captureOutputDirectoryAttempted".to_string(), json!(true));
-            std::fs::create_dir_all(parent)
-                .map_err(|error| ProviderError::unavailable(format!("Failed creating DOM screenshot directory: {error}")))?;
-            out.insert("captureOutputDirectoryCompleted".to_string(), json!(true));
+        if let Some(output_path) = output_path {
+            out.insert("captureStage".to_string(), json!("output_directory"));
+            if let Some(parent) = output_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                out.insert("captureOutputDirectoryAttempted".to_string(), json!(true));
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| ProviderError::unavailable(format!("Failed creating DOM screenshot directory: {error}")))?;
+                out.insert("captureOutputDirectoryCompleted".to_string(), json!(true));
+            }
+            out.insert("captureStage".to_string(), json!("output_write"));
+            out.insert("captureOutputWriteAttempted".to_string(), json!(true));
+            write_dom_screenshot_atomically(output_path, &bytes, &mut out)?;
+        } else {
+            out.insert("captureOutputCompleted".into(), json!(true));
         }
-        out.insert("captureStage".to_string(), json!("output_write"));
-        out.insert("captureOutputWriteAttempted".to_string(), json!(true));
-        write_dom_screenshot_atomically(output_path, &bytes, &mut out)?;
         out.insert("bytes".to_string(), json!(bytes.len()));
         out.insert("pngSha256".into(), json!(format!("{:x}", Sha256::digest(&bytes))));
-        Ok::<(), ProviderError>(())
+        Ok::<Vec<u8>, ProviderError>(bytes)
     })();
     match result {
-        Ok(()) => {
+        Ok(bytes) => {
             out.insert("ok".to_string(), json!(true));
             out.insert("captureStage".to_string(), json!("complete"));
             out.insert("captureReliable".to_string(), json!(true));
-            Ok(out)
+            Ok((out, bytes))
         }
         Err(mut error) => {
             let reason = match out.get("captureStage").and_then(Value::as_str) {
                 Some("target_validation") => "dom_capture_target_invalid",
                 Some("cdp_capture") => "dom_capture_response_failed",
                 Some("png_response") => "dom_capture_png_missing",
+                Some("png_size_check") => "dom_capture_png_too_large",
                 Some("png_base64_decode") => "dom_capture_png_base64_failed",
                 Some("png_validation") => "dom_capture_png_invalid",
                 Some("output_directory") => "dom_capture_output_directory_failed",
@@ -5607,6 +5655,106 @@ mod tests {
             writer.finish().unwrap();
         }
         bytes
+    }
+
+    #[test]
+    fn dom_screenshot_memory_returns_validated_png_without_file_output() {
+        let png = screenshot_png_fixture();
+        let mock = MockCdp::start(vec![Some(json!({"data":BASE64_STANDARD.encode(&png)}))]);
+        let (metadata, bytes) = dom_screenshot_in_memory(&mock.target).unwrap();
+        let requests = mock.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["method"], "Page.captureScreenshot");
+        assert_eq!(requests[0]["params"], json!({"format":"png"}));
+        assert_eq!(bytes, png);
+        assert_eq!(metadata["fileSaved"], false);
+        assert_eq!(metadata["pngSource"], "memory");
+        assert_eq!(metadata["bytes"], png.len());
+        assert_eq!(metadata["pngSha256"], format!("{:x}", Sha256::digest(&png)));
+        assert_eq!(metadata["width"], 2);
+        assert_eq!(metadata["height"], 1);
+        assert_eq!(metadata["pngValidationCompleted"], true);
+        assert_eq!(metadata["captureReliable"], true);
+        assert_eq!(metadata["captureOutputCompleted"], true);
+        assert_eq!(metadata["captureStage"], "complete");
+        assert!(!metadata.contains_key("path"));
+        assert!(!metadata.contains_key("pngBase64"));
+        for key in ["captureOutputDirectoryAttempted", "captureOutputDirectoryCompleted", "captureOutputWriteAttempted"] {
+            assert_eq!(metadata[key], false, "{key}");
+        }
+        // The same validation path accepts an exact encoded-byte budget.
+        let mock = MockCdp::start(vec![Some(json!({"data":BASE64_STANDARD.encode(&png)}))]);
+        let (_, bounded_bytes) = dom_screenshot_capture(&mock.target, None,
+            super::super::vision::MAX_PNG_DECODED_PLANE_BYTES, Some(png.len())).unwrap();
+        assert_eq!(bounded_bytes, png);
+        assert_eq!(mock.finish().len(), 1);
+    }
+
+    #[test]
+    fn dom_screenshot_memory_rejects_invalid_png_without_filesystem_output() {
+        let png = screenshot_png_fixture();
+        for (response, stage, decoded) in [
+            (json!({}), "png_response", false),
+            (json!({"data":"!"}), "png_base64_decode", false),
+            (json!({"data":BASE64_STANDARD.encode(b"not a PNG")}), "png_validation", true),
+            (json!({"data":BASE64_STANDARD.encode(&png[..png.len()/2])}), "png_validation", true),
+            (json!({"data":BASE64_STANDARD.encode(&png[..png.len()-1])}), "png_validation", true),
+            (json!({"data":BASE64_STANDARD.encode(&png[..png.len()-12])}), "png_validation", true),
+        ] {
+            let mock = MockCdp::start(vec![Some(response)]);
+            let error = dom_screenshot_in_memory(&mock.target).unwrap_err();
+            assert_eq!(mock.finish().len(), 1);
+            assert_eq!(error.code, "provider_unavailable");
+            assert_eq!(error.payload["captureStage"], stage);
+            assert_eq!(error.payload["pngBase64Decoded"], decoded);
+            assert_eq!(error.payload["fileSaved"], false);
+            assert_eq!(error.payload["pngSource"], "memory");
+            assert_eq!(error.payload["pngValidationCompleted"], false);
+            assert_eq!(error.payload["captureReliable"], false);
+            assert_eq!(error.payload["captureOutputCompleted"], false);
+            assert!(!error.payload.contains_key("path"));
+            for key in ["captureOutputDirectoryAttempted", "captureOutputDirectoryCompleted", "captureOutputWriteAttempted"] {
+                assert_eq!(error.payload[key], false, "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn dom_screenshot_memory_checks_encoded_and_decoded_png_byte_budgets() {
+        for (bytes, stage, decoded) in [
+            (b"abcd".as_slice(), "png_size_check", false),
+            (b"ab".as_slice(), "png_base64_decode", true),
+        ] {
+            let mock = MockCdp::start(vec![Some(json!({"data":BASE64_STANDARD.encode(bytes)}))]);
+            let error = dom_screenshot_capture(&mock.target, None, 8, Some(1)).unwrap_err();
+            assert_eq!(mock.finish().len(), 1);
+            assert_eq!(error.code, "budget_exceeded");
+            assert_eq!(error.payload["degradedReason"], "png_byte_budget_exceeded");
+            assert_eq!(error.payload["captureStage"], stage);
+            assert_eq!(error.payload["pngBase64Decoded"], decoded);
+            assert_eq!(error.payload["pngByteBudget"], 1);
+            assert_eq!(error.payload["pngValidationCompleted"], false);
+            assert_eq!(error.payload["captureOutputWriteAttempted"], false);
+            assert_eq!(error.payload["captureOutputCompleted"], false);
+            assert_eq!(error.payload["fileSaved"], false);
+            assert!(!error.payload.contains_key("path"));
+            if decoded { assert_eq!(error.payload["capturePngByteCount"], bytes.len()); }
+        }
+    }
+
+    #[test]
+    fn dom_screenshot_memory_keeps_rgba_budget_before_output() {
+        let png = screenshot_png_fixture();
+        let mock = MockCdp::start(vec![Some(json!({"data":BASE64_STANDARD.encode(&png)}))]);
+        let error = dom_screenshot_capture(&mock.target, None, 7, Some(png.len())).unwrap_err();
+        assert_eq!(mock.finish().len(), 1);
+        assert_eq!(error.code, "budget_exceeded");
+        assert_eq!(error.payload["degradedReason"], "png_decoded_plane_budget_exceeded");
+        assert_eq!(error.payload["pngDecodeStage"], "decoded_buffer_budget");
+        assert_eq!(error.payload["pngOverBudgetPlaneAllocationAttempted"], false);
+        assert_eq!(error.payload["captureOutputCompleted"], false);
+        assert_eq!(error.payload["fileSaved"], false);
+        assert!(!error.payload.contains_key("path"));
     }
 
     #[test]
