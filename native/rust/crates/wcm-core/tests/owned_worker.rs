@@ -2604,7 +2604,35 @@ $window.Add_ContentRendered({
                 assert_eq!(eof["data"]["textContinuationLimitReached"], false);
                 assert!(eof["data"]["textNextOffset"].is_null());
             }
-            let page_workflow = json!({"idempotencyKey":"owned-document-page","steps":[
+            let assert_workflow_read_content_hidden = |result: &serde_json::Map<String, Value>, content: &str| {
+                for level in ["summary", "standard", "debug"] {
+                    let view = wcm_core::result::apply_evidence_level(result.clone(), Some(level), None);
+                    for section in ["summary", "evidence"] {
+                        let rendered = serde_json::to_string(&view[section]).unwrap();
+                        assert!(!rendered.contains(content), "level={level} section={section} {view:?}");
+                        for field in ["texts", "values", "rangeValues", "scrollValues", "textNextOffset"] {
+                            assert!(!rendered.contains(&format!("\"{field}\"")), "level={level} section={section} {view:?}");
+                        }
+                    }
+                    assert_eq!(view.get("data").is_some(), level != "summary");
+                    if level != "summary" {
+                        assert_eq!(view["data"]["targetReads"], result["data"]["targetReads"]);
+                    }
+                }
+            };
+            let assert_workflow_read_replay = |result: &serde_json::Map<String, Value>, index: &str| {
+                assert_eq!(result["ok"], true, "{result:?}");
+                assert_eq!(result["data"]["replayed"], true);
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert_eq!(result["evidence"]["dispatched"], false);
+                assert!(result["data"].get("targetReads").is_none());
+                let metadata = &result["data"]["targetReadSummaries"][index];
+                assert_eq!(metadata["readContentOmitted"], true, "{result:?}");
+                for field in ["texts", "values", "rangeValues", "scrollValues", "textNextOffset"] {
+                    assert!(metadata.get(field).is_none(), "{result:?}");
+                }
+            };
+            let page_workflow = json!({"idempotencyKey":"owned-document-page","evidenceLevel":"standard","steps":[
                 {"tool":"target.resolve","arguments":{"kind":"uia","timeoutMs":5000,"windowHandleHash":hash,"query":{"automationId":"90"}}},
                 {"tool":"target.read","targetFromStep":0,"arguments":{"includeText":true,"textOffset":16384,"maxChars":8}}
             ]});
@@ -2612,27 +2640,40 @@ $window.Add_ContentRendered({
                 let result = runtime.run_tool("workflow.run", &page_workflow);
                 assert_eq!(result["ok"], true, "{result:?}");
                 assert_eq!(result["evidence"]["stepsRun"], if replayed {0} else {2});
-                if replayed { assert_eq!(result["data"]["replayed"], true); }
-                let rendered = serde_json::to_string(&result).unwrap();
-                assert!(!rendered.contains("textNextOffset"));
-                assert!(!rendered.contains("段😀中文"));
-                assert!(!rendered.contains("\"texts\""));
+                let expected_page: String = expected_document.chars().skip(16384).take(8).collect();
+                if replayed {
+                    assert_workflow_read_replay(&result, "1");
+                    let rendered = serde_json::to_string(&result).unwrap();
+                    assert!(!rendered.contains("textNextOffset"));
+                    assert!(!rendered.contains("段😀中文"));
+                    assert!(!rendered.contains("\"texts\""));
+                } else {
+                    let page = &result["data"]["targetReads"]["1"];
+                    assert_eq!(page["texts"], json!([{"text":expected_page}]));
+                    assert_eq!(page["textOffset"], 16384);
+                    assert_eq!(page["textNextOffset"], 16392);
+                    assert_eq!(page["textReturnedChars"], 8);
+                    assert_eq!(page["textTruncated"], true);
+                    assert_eq!(page["textObservation"], "observed");
+                    assert_workflow_read_content_hidden(&result, &expected_page);
+                }
             }
             assert_read_probe_unchanged("after_document_page_workflow_and_replay");
-            let selection_workflow = json!({"idempotencyKey":"owned-text-selection-read","steps":[
+            let selection_workflow = json!({"idempotencyKey":"owned-text-selection-read","evidenceLevel":"standard","steps":[
                 {"tool":"target.resolve","arguments":{"kind":"uia","timeoutMs":5000,"windowHandleHash":hash,"query":{"automationId":"83"}}},
                 {"tool":"target.read","targetFromStep":0,"arguments":{"includeText":true,"textScope":"selection","maxChars":8}}
             ]});
             let selected_workflow = runtime.run_tool("workflow.run", &selection_workflow);
             assert_eq!(selected_workflow["ok"], true, "{selected_workflow:?}");
             assert_eq!(selected_workflow["evidence"]["stepsRun"], 2);
-            assert!(!serde_json::to_string(&selected_workflow).unwrap().contains(SELECTED_DOCUMENT_TEXT));
+            assert_eq!(selected_workflow["data"]["targetReads"]["1"]["texts"],
+                json!([{"rangeIndex":0,"text":SELECTED_DOCUMENT_TEXT}]));
+            assert_eq!(selected_workflow["data"]["targetReads"]["1"]["textTruncated"], false);
+            assert_workflow_read_content_hidden(&selected_workflow, SELECTED_DOCUMENT_TEXT);
             assert!(!serde_json::to_string(&selected_workflow["evidence"]["stepReceipts"]).unwrap().contains("\"texts\""));
             assert_read_probe_unchanged("after_selection_workflow");
             let selection_replay = runtime.run_tool("workflow.run", &selection_workflow);
-            assert_eq!(selection_replay["ok"], true, "{selection_replay:?}");
-            assert_eq!(selection_replay["data"]["replayed"], true);
-            assert_eq!(selection_replay["evidence"]["stepsRun"], 0);
+            assert_workflow_read_replay(&selection_replay, "1");
             assert!(!serde_json::to_string(&selection_replay).unwrap().contains(SELECTED_DOCUMENT_TEXT));
             assert_read_probe_unchanged("after_selection_workflow_replay");
             let slider = resolve(85);
@@ -2827,7 +2868,7 @@ $window.Add_ContentRendered({
                 assert_eq!(result["evidence"]["dispatchPrimitiveAttempts"], 0);
                 assert_eq!(range_read(target), expected);
             }
-            let workflow = json!({"idempotencyKey":"owned-range-workflow","steps":[
+            let workflow = json!({"idempotencyKey":"owned-range-workflow","evidenceLevel":"standard","steps":[
                 {"tool":"target.resolve","arguments":{"kind":"uia","timeoutMs":5000,"windowHandleHash":hash,"query":{"automationId":"85"}}},
                 {"tool":"action.interact","targetFromStep":0,"arguments":{"action":"setRangeValue","rangeValue":-12.5}},
                 {"tool":"target.read","targetFromStep":0,"arguments":{"includeRangeValue":true}}
@@ -2837,16 +2878,46 @@ $window.Add_ContentRendered({
             assert_eq!(result["evidence"]["stepsRun"], 3);
             assert_eq!(result["evidence"]["stepReceipts"]["1"]["result"]["evidence"]["rangeValueVerified"], true);
             assert!(!serde_json::to_string(&result["evidence"]["stepReceipts"]).unwrap().contains("rangeValues"));
+            let range_page = &result["data"]["targetReads"]["2"];
+            assert_eq!(range_page["rangeValueObservation"], "observed");
+            assert_eq!(range_page["rangeValues"][0]["value"].as_f64(), Some(-12.5));
+            assert_eq!(range_page["rangeValues"][0]["minimum"].as_f64(), Some(-40.0));
+            assert_eq!(range_page["rangeValues"][0]["maximum"].as_f64(), Some(100.0));
+            assert_workflow_read_content_hidden(&result, "-12.5");
+            // The existing slider provides a controlled state change without
+            // editing the read-only document or disturbing its selection.
+            let read_workflow = json!({"idempotencyKey":"owned-range-read-output","evidenceLevel":"standard","steps":[
+                {"tool":"target.resolve","arguments":{"kind":"uia","timeoutMs":5000,"windowHandleHash":hash,"query":{"automationId":"85"}}},
+                {"tool":"target.read","targetFromStep":0,"arguments":{"includeRangeValue":true}}
+            ]});
+            let read_before_change = runtime.run_tool("workflow.run", &read_workflow);
+            assert_eq!(read_before_change["ok"], true, "{read_before_change:?}");
+            assert_eq!(read_before_change["evidence"]["stepsRun"], 2);
+            assert_eq!(read_before_change["data"]["targetReads"]["1"]["rangeValues"][0]["value"].as_f64(), Some(-12.5));
+            assert_workflow_read_content_hidden(&read_before_change, "-12.5");
             let intervening = runtime.run_tool("action.interact", &json!({
                 "action":"setRangeValue","targetId":slider,"rangeValue":20.25
             }));
             assert_eq!(intervening["ok"], true, "{intervening:?}");
             assert_eq!(range_read(&slider), 20.25);
             let replay = runtime.run_tool("workflow.run", &workflow);
-            assert_eq!(replay["ok"], true, "{replay:?}");
-            assert_eq!(replay["data"]["replayed"], true);
-            assert_eq!(replay["evidence"]["stepsRun"], 0);
+            assert_workflow_read_replay(&replay, "2");
+            assert!(!serde_json::to_string(&replay).unwrap().contains("-12.5"));
             assert_eq!(range_read(&slider), 20.25);
+            let read_replay = runtime.run_tool("workflow.run", &read_workflow);
+            assert_workflow_read_replay(&read_replay, "1");
+            for content in ["-12.5", "20.25"] {
+                assert!(!serde_json::to_string(&read_replay).unwrap().contains(content));
+            }
+            let mut fresh_read_workflow = read_workflow.clone();
+            fresh_read_workflow["idempotencyKey"] = json!("owned-range-read-output-current");
+            let read_after_change = runtime.run_tool("workflow.run", &fresh_read_workflow);
+            assert_eq!(read_after_change["ok"], true, "{read_after_change:?}");
+            assert_eq!(read_after_change["data"]["replayed"], false);
+            assert_eq!(read_after_change["evidence"]["stepsRun"], 2);
+            assert_eq!(read_after_change["data"]["targetReads"]["1"]["rangeValues"][0]["value"].as_f64(), Some(20.25));
+            assert_workflow_read_content_hidden(&read_after_change, "20.25");
+            assert_read_probe_unchanged("after_workflow_target_read_outputs_and_replay");
             (cases, selection_cases)
         });
         let outcome = reader.join();
@@ -2862,6 +2933,9 @@ $window.Add_ContentRendered({
         println!("document-readback={}", json!({"documentCasesPassed":cases,"textSelectionCasesPassed":selection_cases,
             "textSelectionWorkflowReplaySkippedRead":true,"textSelectionPreserved":true,"textSelectionFocusPreserved":true,"rangeValueCasesPassed":3,
             "rangeValueWriteCasesPassed":9,"rangeValueWorkflowReplaySkippedDispatch":true,
+            "workflowTargetReadDocumentPageReturned":true,"workflowTargetReadSelectionReturned":true,
+            "workflowTargetReadRangeReturned":true,"workflowTargetReadSummaryOmittedContent":true,
+            "workflowTargetReadReplayOmittedContent":true,"workflowTargetReadNewKeyObservedChangedRange":true,
             "expansionCasesPassed":7,
             "expansionWaitCasesPassed":7,"expansionWaitWorkflowReplaySkippedRead":true,
             "cleanupVerified":true, "foregroundPreserved":true, "cursorPreserved":true}));
@@ -3138,8 +3212,16 @@ $window.Add_ContentRendered({
             let fresh = runtime.run_tool("workflow.run", &workflow);
             assert_eq!(fresh["ok"], true, "{fresh:?}");
             assert_eq!(fresh["evidence"]["stepsRun"], 2);
-            let serialized = serde_json::to_string(&fresh).unwrap();
-            for key in ["scrollValues","horizontalPercent","verticalPercent","verticalAtEnd"] { assert!(!serialized.contains(&format!("\"{key}\""))); }
+            let samples = fresh["data"]["targetReads"]["1"]["scrollValues"].as_array().unwrap();
+            assert_eq!(samples.len(), 1);
+            assert_eq!(samples[0]["horizontalPercent"].as_f64(), Some(0.0));
+            assert_eq!(samples[0]["verticalPercent"].as_f64(), Some(0.0));
+            assert_eq!(samples[0]["verticalAtEnd"], false);
+            let summary = wcm_core::result::apply_evidence_level(fresh.clone(), None, None);
+            for section in [&fresh["evidence"], &json!(summary)] {
+                let serialized = serde_json::to_string(section).unwrap();
+                for key in ["scrollValues","horizontalPercent","verticalPercent","verticalAtEnd"] { assert!(!serialized.contains(&format!("\"{key}\""))); }
+            }
             assert_eq!(probe_text(), "start;scroll=False;focus=False;selection=False");
             let moved = runtime.run_tool("action.interact", &json!({"targetId":end,"action":"click","executionMode":"semantic"}));
             assert_eq!(moved["ok"], true, "{moved:?}");
@@ -3157,6 +3239,8 @@ $window.Add_ContentRendered({
             assert_eq!(replay["evidence"]["stepsRun"], 0);
             let serialized = serde_json::to_string(&replay).unwrap();
             for key in ["scrollValues","horizontalPercent","verticalPercent","verticalAtEnd"] { assert!(!serialized.contains(&format!("\"{key}\""))); }
+            assert!(replay["data"].get("targetReads").is_none());
+            assert_eq!(replay["data"]["targetReadSummaries"]["1"]["readContentOmitted"], true);
             read(100.0, true);
             assert_eq!(probe_text(), "end;scroll=False;focus=False;selection=False");
         });
@@ -3519,7 +3603,7 @@ $window.Add_ContentRendered({
                 LB_GETCURSEL, WPARAM(0), LPARAM(0)) as isize;
             let assert_receipts_bounded = |result: &serde_json::Map<String, Value>| {
                 let summary = wcm_core::result::apply_evidence_level(result.clone(), None, None);
-                for view in [result, &summary] {
+                for view in [&result["evidence"], &json!(summary)] {
                     let serialized = serde_json::to_string(view).unwrap();
                     for text in [EDIT_INITIAL, EDIT_VALUE, "Later owned value", "Item 02", "Item 03"] {
                         assert!(!serialized.contains(text), "Workflow leaked form text");
@@ -3532,6 +3616,7 @@ $window.Add_ContentRendered({
                 }
             };
             for (case, value) in [EDIT_VALUE, ""].into_iter().enumerate() {
+                let before_value = edit_text();
                 let action_before = SessionEndpoint::capture();
                 let workflow = json!({"idempotencyKey":format!("owned-form-value-{case}"),
                     "evidenceLevel":"standard","steps":[
@@ -3544,6 +3629,8 @@ $window.Add_ContentRendered({
                 assert_eq!(fresh["ok"], true, "{fresh:?}");
                 assert_eq!(fresh["evidence"]["stepsRun"], 4);
                 assert_eq!(edit_text(), value);
+                assert_eq!(fresh["data"]["targetReads"]["1"]["values"], json!([{"text":before_value}]));
+                assert_eq!(fresh["data"]["targetReads"]["3"]["values"], json!([{"text":value}]));
                 assert_receipts_bounded(&fresh);
                 let receipts = &fresh["evidence"]["stepReceipts"];
                 assert_eq!(receipts["0"]["targetBindingSatisfied"], true);
@@ -3578,6 +3665,13 @@ $window.Add_ContentRendered({
                 assert_eq!(replay["data"]["replayed"], true);
                 assert_eq!(replay["evidence"]["stepsRun"], 0);
                 assert_eq!(edit_text(), "Later owned value");
+                assert!(replay["data"].get("targetReads").is_none());
+                for index in ["1", "3"] {
+                    assert_eq!(replay["data"]["targetReadSummaries"][index]["readContentOmitted"], true);
+                }
+                for text in [EDIT_INITIAL, EDIT_VALUE, "Later owned value", "Item 02", "Item 03"] {
+                    assert!(!serde_json::to_string(&replay).unwrap().contains(text), "Workflow replay leaked form text");
+                }
                 assert_receipts_bounded(&replay);
             }
             for (case, value, expected, later_value, later_index) in [

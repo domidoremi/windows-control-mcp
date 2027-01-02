@@ -1459,6 +1459,7 @@ impl Runtime {
         let mut target_ids = JsonObject::new();
         let mut control_lists = JsonObject::new();
         let mut ocr_reads = JsonObject::new();
+        let mut target_reads = JsonObject::new();
         let mut saved_screenshots = JsonObject::new();
         let mut exec_dispatched = false;
         let mut side_effect_observed = false;
@@ -1489,6 +1490,11 @@ impl Runtime {
                 && let Some(data) = step_res.get("data")
             {
                 ocr_reads.insert(idx.to_string(), data.clone());
+            }
+            if ok && step.tool == "target.read"
+                && let Some(data) = step_res.get("data")
+            {
+                target_reads.insert(idx.to_string(), data.clone());
             }
             // Return only the handle, never the target payload. Unlike cleanup IDs,
             // these process-local references do not belong in the persistent audit.
@@ -1636,6 +1642,9 @@ impl Runtime {
         if !ocr_reads.is_empty() {
             data.insert("ocrReads".into(), Value::Object(ocr_reads));
         }
+        if !target_reads.is_empty() {
+            data.insert("targetReads".into(), Value::Object(target_reads));
+        }
         if !saved_screenshots.is_empty() {
             data.insert("savedScreenshots".into(), Value::Object(saved_screenshots));
         }
@@ -1650,7 +1659,7 @@ impl Runtime {
     }
 }
 
-// A fresh workflow may return discovery rows or OCR text. Keep only page metadata
+// A fresh workflow may return discovery rows, OCR text or target samples. Keep only metadata
 // in its process-local replay record; read content is not a recovery resource.
 fn workflow_replay_data(tool: &str, data: &JsonObject) -> JsonObject {
     data.iter().map(|(key, value)| {
@@ -1666,6 +1675,11 @@ fn workflow_replay_data(tool: &str, data: &JsonObject) -> JsonObject {
                 (index.clone(), Value::Object(ocr_read_metadata(page)))
             }).collect();
             ("ocrReadSummaries".into(), Value::Object(pages))
+        } else if tool == "workflow.run" && key == "targetReads" {
+            let pages = value.as_object().into_iter().flatten().map(|(index, page)| {
+                (index.clone(), Value::Object(target_read_metadata(page)))
+            }).collect();
+            ("targetReadSummaries".into(), Value::Object(pages))
         } else { (key.clone(), value.clone()) }
     }).collect()
 }
@@ -1681,6 +1695,14 @@ fn ocr_read_metadata(data: &Value) -> JsonObject {
         .filter(|(key, _)| !matches!(key.as_str(), "lines" | "words"))
         .map(|(key, value)| (key.clone(), value.clone())).collect();
     metadata.insert("textOmitted".into(), json!(true));
+    metadata
+}
+
+fn target_read_metadata(data: &Value) -> JsonObject {
+    let mut metadata: JsonObject = data.as_object().into_iter().flatten()
+        .filter(|(key, _)| !matches!(key.as_str(), "values" | "texts" | "rangeValues" | "scrollValues" | "textNextOffset"))
+        .map(|(key, value)| (key.clone(), value.clone())).collect();
+    metadata.insert("readContentOmitted".into(), json!(true));
     metadata
 }
 
@@ -4595,7 +4617,7 @@ mod tests {
     fn workflow_document_receipts_and_idempotent_replay_omit_body() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let read = json!({"ok":true, "capability":"target.read",
-            "data":{"textScope":"selection","texts":[
+            "data":{"textScope":"selection","textNextOffset":8,"values":[{"value":"synthetic-private-value"}],"texts":[
                 {"rangeIndex":0,"text":"synthetic-private-document"},
                 {"rangeIndex":2,"text":"synthetic-second-selection"}],"rangeValues":[{"value":-23.75}],
                 "scrollValues":[{"horizontalPercent":37.625,"verticalViewSize":12.75}]},
@@ -4616,13 +4638,36 @@ mod tests {
         assert!(!text.contains("-23.75"));
         assert_eq!(evidence["stepReceipts"]["0"]["result"]["evidence"]["textTruncated"], true);
         let tool = crate::catalog::tool_by_name("workflow.run").unwrap();
+        let data = json!({"steps":[{"index":0,"tool":"target.read","ok":true}],
+            "targetReads":{"0":read["data"],"1":{"textObservation":"observed","texts":[{"text":""}]}}}).as_object().unwrap().clone();
         let result = runtime.run_idempotent_plan(&tool, 0, "document-key", "document-plan", false, || {
-            crate::result::success(&tool, 0, json!({"steps":[{"index":0,"tool":"target.read","ok":true}]}).as_object().unwrap().clone(), evidence)
+            crate::result::success(&tool, 0, data.clone(), evidence)
         });
         assert_eq!(result["ok"], true);
+        assert_eq!(result["data"]["targetReads"]["0"], read["data"]);
+        for level in ["summary", "standard", "debug"] {
+            let view = crate::result::apply_evidence_level(result.clone(), Some(level), Some(&json!(1)));
+            assert_eq!(view["outputBudget"]["status"], "over-budget");
+            assert_eq!(view["summary"]["targetReads"]["0"]["textsCount"], 2);
+            assert_eq!(view["summary"]["targetReads"]["1"]["textsCount"], 1);
+            assert!(view["summary"]["targetReads"]["0"].get("textNextOffset").is_none());
+            assert_eq!(view.get("data").is_some(), level != "summary");
+            for section in ["summary", "evidence"] {
+                let encoded = serde_json::to_string(&view[section]).unwrap();
+                for sentinel in ["synthetic-private-document", "synthetic-second-selection", "synthetic-private-value", "-23.75", "37.625"] {
+                    assert!(!encoded.contains(sentinel), "{level} {section}: {encoded}");
+                }
+            }
+            if level != "summary" {
+                assert_eq!(view["data"]["targetReads"]["0"], read["data"]);
+            }
+        }
         let replay = runtime.run_idempotent_plan(&tool, 0, "document-key", "document-plan", true, || panic!("replay read document"));
         assert_eq!(replay["ok"], true);
-        for result in [result, replay] {
+        assert!(replay["data"].get("targetReads").is_none());
+        assert_eq!(replay["data"]["targetReadSummaries"]["0"]["readContentOmitted"], true);
+        assert_eq!(replay["data"]["targetReadSummaries"]["0"]["textScope"], "selection");
+        for result in [replay] {
             assert!(!serde_json::to_string(&result).unwrap().contains("synthetic-private-document"));
             assert!(!serde_json::to_string(&result).unwrap().contains("synthetic-second-selection"));
             assert!(!serde_json::to_string(&result).unwrap().contains("-23.75"));
@@ -4630,10 +4675,83 @@ mod tests {
         }
         let state = runtime.state.read().unwrap();
         let CachedPlan::Completed { record, .. } = state.cached_plans.get("workflow.run:document-key").unwrap() else { panic!("missing completion") };
+        for key in ["values", "texts", "rangeValues", "scrollValues", "textNextOffset"] {
+            assert!(record.data["targetReadSummaries"]["0"].get(key).is_none());
+        }
+        assert_eq!(workflow_replay_data("automation.step", &data), data);
+        assert!(!serde_json::to_string(&record.data).unwrap().contains("synthetic-private-value"));
         assert!(!serde_json::to_string(&record.data).unwrap().contains("synthetic-private-document"));
         assert!(!serde_json::to_string(&record.data).unwrap().contains("synthetic-second-selection"));
         assert!(!serde_json::to_string(&record.data).unwrap().contains("-23.75"));
         assert!(!serde_json::to_string(&record.data).unwrap().contains("37.625"));
+    }
+
+    #[test]
+    fn workflow_target_reads_bind_and_return_content_only_after_overall_success() {
+        for outcome in ["success", "read-failure", "later-failure", "dispatch-failure"] {
+            let dir = TestWorkflowRuntimeDirectory::new("workflow-target-read-output");
+            let runtime = Runtime::new(crate::RuntimeEnv::from([
+                ("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string())]));
+            let workflow = crate::catalog::tool_by_name("workflow.run").unwrap();
+            let last_tool = if outcome == "dispatch-failure" { "action.interact" } else { "health" };
+            let last = if last_tool == "health" { json!({"tool":last_tool}) } else {
+                json!({"tool":last_tool,"targetFromStep":0,"arguments":{"action":"click"}})
+            };
+            let args = json!({"steps":[
+                {"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture","query":{"automationId":"document"}}},
+                {"tool":"target.read","targetFromStep":0,"arguments":{"includeText":true}},last]});
+            let plan = build_workflow_plan_checked(args.as_object().unwrap()).unwrap();
+            let mut reads = 0;
+            let result = runtime.run_idempotent_plan(&workflow, 0, "target-read-output", &plan.current_plan_id, false, || {
+                runtime.execute_workflow_plan_with(&workflow, 0, &plan.current_plan_id, plan.steps.clone(),
+                    "target-read-output", "", |name, args| {
+                        let tool = crate::catalog::tool_by_name(name).unwrap();
+                        match name {
+                            "target.resolve" => success(&tool, 0, json!({"targetId":"fixture-target"}).as_object().unwrap().clone(), JsonObject::new()),
+                            "target.read" => {
+                                reads += 1;
+                                assert_eq!(args["targetId"], "fixture-target");
+                                if outcome == "read-failure" {
+                                    failure(&tool, 0, "provider_unavailable", "Fixture unavailable.", "Inspect fixture.", JsonObject::new(), false)
+                                } else {
+                                    success(&tool, 0, json!({"targetId":"fixture-target","textObservation":"observed",
+                                        "texts":[{"text":"fixture-workflow-document-body"}],"textNextOffset":12}).as_object().unwrap().clone(),
+                                        json!({"textObservation":"observed","dispatched":false}).as_object().unwrap().clone())
+                                }
+                            },
+                            "health" | "action.interact" if outcome != "success" => failure(&tool, 0,
+                                "provider_unavailable", "Fixture later failure.", "Inspect fixture.",
+                                json!({"dispatched":outcome == "dispatch-failure"}).as_object().unwrap().clone(), false),
+                            "health" => success(&tool, 0, JsonObject::new(), JsonObject::new()),
+                            _ => panic!("Unexpected tool {name}"),
+                        }
+                    })
+            });
+            assert_eq!(reads, 1);
+            assert_eq!(result["ok"], outcome == "success", "{result:?}");
+            assert_eq!(result["evidence"]["auditRecorded"], true);
+            let audit = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+            assert!(!audit.contains("fixture-workflow-document-body"));
+            assert!(!serde_json::to_string(&result["evidence"]).unwrap().contains("fixture-workflow-document-body"));
+            if outcome == "success" {
+                assert_eq!(result["data"]["targetReads"]["1"]["texts"][0]["text"], "fixture-workflow-document-body");
+                let replay = runtime.run_idempotent_plan(&workflow, 0, "target-read-output", &plan.current_plan_id, true, || panic!("Read repeated"));
+                assert_eq!(replay["data"]["targetReadSummaries"]["1"]["readContentOmitted"], true);
+                assert!(!serde_json::to_string(&replay).unwrap().contains("fixture-workflow-document-body"));
+                assert!(replay["data"]["targetReadSummaries"]["1"].get("textNextOffset").is_none());
+            } else {
+                assert!(result.get("data").is_none());
+                assert!(!serde_json::to_string(&result).unwrap().contains("fixture-workflow-document-body"));
+                if outcome == "dispatch-failure" {
+                    let replay = runtime.run_idempotent_plan(&workflow, 0, "target-read-output", &plan.current_plan_id, true, || panic!("Failed workflow repeated"));
+                    assert_eq!(replay["ok"], false);
+                    assert!(!serde_json::to_string(&replay).unwrap().contains("fixture-workflow-document-body"));
+                    let state = runtime.state.read().unwrap();
+                    let CachedPlan::FailedWorkflow { prior_failure, .. } = state.cached_plans.get("workflow.run:target-read-output").unwrap() else { panic!("Missing failed record") };
+                    assert!(!serde_json::to_string(prior_failure).unwrap().contains("fixture-workflow-document-body"));
+                }
+            }
+        }
     }
 
     #[test]
