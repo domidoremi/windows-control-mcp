@@ -48,6 +48,10 @@ fn main() {
             assert_eq!(args.len(), 1);
             windows_test::scroll_into_view_fixture();
         }
+        Some("--subtree-list-fixture") => {
+            assert_eq!(args.len(), 1);
+            windows_test::subtree_list_fixture();
+        }
         Some("--scroll-state-fixture") => {
             assert_eq!(args.len(), 1);
             windows_test::scroll_state_fixture();
@@ -3442,6 +3446,296 @@ $window.Add_ContentRendered({
             "workflowTargetBindingVerified":true, "workflowReplaySkippedDispatch":true}));
     }
 
+    pub(super) fn subtree_list_fixture() {
+        // Real WPF GroupBox peers expose separately identified subtrees. Keep
+        // duplicate labels inside both groups and outside either scope so a
+        // whole-window or same-name-peer fallback cannot satisfy these checks.
+        let script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class SubtreeDesktop {
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern IntPtr GetThreadDesktop(uint id);
+    [DllImport("user32.dll")] public static extern bool GetUserObjectInformationW(IntPtr h, int index, out int value, uint size, IntPtr needed);
+}
+'@
+$desk = [SubtreeDesktop]::GetThreadDesktop([SubtreeDesktop]::GetCurrentThreadId())
+$inputDesktop = 1
+if ($desk -eq [IntPtr]::Zero -or -not [SubtreeDesktop]::GetUserObjectInformationW($desk, 6, [ref]$inputDesktop, 4, [IntPtr]::Zero) -or $inputDesktop -ne 0) {
+    throw 'Subtree fixture requires a non-input desktop.'
+}
+Add-Type -AssemblyName PresentationFramework
+$window = [System.Windows.Window]::new()
+$window.Title = 'Wcm subtree fixture preparing'
+$window.Width = 420; $window.Height = 560
+$window.ShowActivated = $false
+$script:panel = [System.Windows.Controls.StackPanel]::new()
+function New-Scope {
+    param([string]$prefix)
+    $group = [System.Windows.Controls.GroupBox]::new()
+    $group.Header = 'Discovery scope'
+    [System.Windows.Automation.AutomationProperties]::SetName($group, 'Discovery scope')
+    [System.Windows.Automation.AutomationProperties]::SetAutomationId($group, ('Scope' + $prefix))
+    $content = [System.Windows.Controls.StackPanel]::new()
+    foreach ($suffix in @('00','Disabled','Skip','01','02')) {
+        $button = [System.Windows.Controls.Button]::new()
+        $button.Content = if ($suffix -eq 'Skip') { 'Not a matching descendant' } else { 'Shared descendant' }
+        $button.IsEnabled = $suffix -ne 'Disabled'
+        [System.Windows.Automation.AutomationProperties]::SetAutomationId($button, ($prefix + $suffix))
+        [void]$content.Children.Add($button)
+    }
+    $group.Content = $content
+    return $group
+}
+$script:rootA = New-Scope 'A'
+$rootB = New-Scope 'B'
+[void]$script:panel.Children.Add($script:rootA)
+[void]$script:panel.Children.Add($rootB)
+$outside = [System.Windows.Controls.Button]::new()
+$outside.Content = 'Shared descendant'
+[System.Windows.Automation.AutomationProperties]::SetAutomationId($outside, 'Outside')
+[void]$script:panel.Children.Add($outside)
+$replace = [System.Windows.Controls.Button]::new()
+$replace.Content = 'Replace scope'
+[System.Windows.Automation.AutomationProperties]::SetAutomationId($replace, 'ReplaceScope')
+[void]$script:panel.Children.Add($replace)
+$rename = [System.Windows.Controls.Button]::new()
+$rename.Content = 'Rename scope'
+[System.Windows.Automation.AutomationProperties]::SetAutomationId($rename, 'RenameScope')
+[void]$script:panel.Children.Add($rename)
+$script:probe = [System.Windows.Controls.TextBox]::new()
+$script:probe.IsReadOnly = $true
+[System.Windows.Automation.AutomationProperties]::SetAutomationId($script:probe, 'SubtreeProbe')
+[void]$script:panel.Children.Add($script:probe)
+$script:replaced = $false
+$script:renamed = $false
+$script:focusChanged = $false
+function script:Update-SubtreeProbe {
+    $script:probe.Text = 'replaced={0};focusChanged={1}' -f $script:replaced, $script:focusChanged
+    if ($script:renamed) { $script:probe.Text += ';renamed=True' }
+}
+$replace.Add_Click({
+    # Retain the detached original so the replacement cannot reuse its peer.
+    $script:retiredRoot = $script:rootA
+    $index = $script:panel.Children.IndexOf($script:rootA)
+    if ($index -lt 0) { throw 'Original scope is not attached.' }
+    $script:panel.Children.RemoveAt($index)
+    $script:rootA = New-Scope 'A'
+    $script:panel.Children.Insert($index, $script:rootA)
+    $window.UpdateLayout()
+    $script:replaced = $true
+    Update-SubtreeProbe
+})
+$rename.Add_Click({
+    [System.Windows.Automation.AutomationProperties]::SetName($script:rootA, 'Renamed discovery scope')
+    $window.UpdateLayout()
+    $script:renamed = $true
+    Update-SubtreeProbe
+})
+$window.Content = $script:panel
+$window.Add_ContentRendered({
+    $window.UpdateLayout()
+    $script:initialFocus = [System.Windows.Input.Keyboard]::FocusedElement
+    $window.Add_GotKeyboardFocus({
+        if (-not [object]::ReferenceEquals([System.Windows.Input.Keyboard]::FocusedElement, $script:initialFocus)) {
+            $script:focusChanged = $true; Update-SubtreeProbe
+        }
+    })
+    $window.Add_LostKeyboardFocus({
+        if (-not [object]::ReferenceEquals([System.Windows.Input.Keyboard]::FocusedElement, $script:initialFocus)) {
+            $script:focusChanged = $true; Update-SubtreeProbe
+        }
+    })
+    Update-SubtreeProbe
+    $window.Title = 'Wcm owned worker fixture ready'
+})
+[void]$window.ShowDialog()
+"#;
+        let script = script.lines().map(str::trim_start).collect::<Vec<_>>().join("\n");
+        let encoded = STANDARD.encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        let powershell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|directory| directory.join("pwsh.exe"))
+            .find(|path| path.is_file()).expect("Subtree fixture requires PowerShell 7 with WPF on PATH");
+        let arguments = ["-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", &encoded];
+        let launch_units = powershell.to_string_lossy().encode_utf16().count()
+            + arguments.iter().map(|argument| argument.encode_utf16().count() * 2 + 3).sum::<usize>();
+        assert!(launch_units < 30_000, "Subtree fixture exceeds launch argument budget: {launch_units}");
+        let before = SessionEndpoint::capture();
+        let OwnedFixture { runtime, id, hash, desktop, .. } = start_owned_fixture_executable(
+            &powershell, &arguments, Duration::from_secs(15), 1024);
+        let session = owned_session_guard(&runtime, &id);
+        let raw_desktop = desktop.0.0 as isize;
+        let reader = thread::spawn(move || {
+            let desk = HDESK(raw_desktop as *mut _);
+            unsafe { SetThreadDesktop(desk) }.unwrap();
+            assert_eq!(unsafe { GetThreadDesktop(GetCurrentThreadId()) }.unwrap(), desk);
+            let mut env = RuntimeEnv::new();
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT".into(), "0".into());
+            let runtime = Runtime::new(env);
+            let resolve = |automation_id: &str| {
+                let result = runtime.run_tool("target.resolve", &json!({
+                    "kind":"uia","timeoutMs":5000,"query":{"windowHandleHash":hash,"automationId":automation_id}
+                }));
+                assert_eq!(result["ok"], true, "{result:?}");
+                result["data"]["targetId"].as_str().unwrap().to_owned()
+            };
+            let resolve_root = |automation_id: &str| {
+                let result = runtime.run_tool("target.resolve", &json!({
+                    "kind":"uia","timeoutMs":5000,"query":{"windowHandleHash":hash,
+                        "automationId":automation_id,"nameExact":"Discovery scope"}
+                }));
+                assert_eq!(result["ok"], true, "{result:?}");
+                result["data"]["targetId"].as_str().unwrap().to_owned()
+            };
+            // Exclude unrelated WPF chrome (which has no runtime ID) before
+            // identity checks, so replacement establishes absence, not unknown.
+            let root_a = resolve_root("ScopeA");
+            let root_b = resolve_root("ScopeB");
+            let probe = resolve("SubtreeProbe");
+            let replacement = resolve("ReplaceScope");
+            let cached_a = runtime.get_target(&root_a).unwrap();
+            let cached_b = runtime.get_target(&root_b).unwrap();
+            let root_runtime_id = cached_a["runtimeIdHash"].clone();
+            let probe_text = || {
+                let result = runtime.run_tool("target.read", &json!({
+                    "targetId":probe,"includeValue":true,"evidenceLevel":"standard"
+                }));
+                assert_eq!(result["ok"], true, "{result:?}");
+                result["data"]["values"][0]["text"].as_str().unwrap().to_owned()
+            };
+            let list = |mut args: Value| {
+                args["timeoutMs"] = json!(5000);
+                let result = runtime.run_tool("target.list", &args);
+                assert_eq!(result["ok"], true, "{result:?}");
+                assert_eq!(result["evidence"]["targetStored"], false);
+                assert_eq!(result["evidence"]["dispatched"], false);
+                result
+            };
+            let ids = |result: &serde_json::Map<String, Value>| {
+                result["data"]["controls"].as_array().unwrap().iter()
+                    .filter_map(|row| row["automationId"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(probe_text(), "replaced=False;focusChanged=False");
+            let all = list(json!({"rootTargetId":root_a,"limit":50}));
+            assert_eq!(all["data"]["rootTargetId"], root_a);
+            assert_eq!(all["data"]["searchComplete"], true);
+            for row in all["data"]["controls"].as_array().unwrap() {
+                assert_ne!(row["runtimeIdHash"], root_runtime_id, "Root must not be returned: {row}");
+                assert_ne!(row["automationId"], "ScopeA");
+            }
+            let enabled_a = list(json!({"rootTargetId":root_a,"controlType":"Button",
+                "nameExact":"Shared descendant","isEnabled":true,"limit":50}));
+            assert_eq!(ids(&enabled_a), ["A00","A01","A02"]);
+            let enabled_b = list(json!({"rootTargetId":root_b,"controlType":"Button",
+                "nameExact":"Shared descendant","isEnabled":true,"limit":50}));
+            assert_eq!(ids(&enabled_b), ["B00","B01","B02"]);
+            let page = list(json!({"rootTargetId":root_a,"controlType":"Button",
+                "nameExact":"Shared descendant","isEnabled":true,"offset":1,"limit":1}));
+            assert_eq!(ids(&page), ["A01"]);
+            assert_eq!(page["data"]["truncationReason"], "result_limit");
+            assert_eq!(page["data"]["nextOffset"], 2);
+            let last = list(json!({"rootTargetId":root_a,"controlType":"Button",
+                "nameExact":"Shared descendant","isEnabled":true,"offset":2,"limit":1}));
+            assert_eq!(ids(&last), ["A02"]);
+            assert_eq!(last["data"]["searchComplete"], true);
+            assert!(last["data"].get("nextOffset").is_none());
+            let window = list(json!({"windowHandleHash":hash,"controlType":"Button",
+                "nameExact":"Shared descendant","isEnabled":true,"limit":50}));
+            let mut whole_ids = ids(&window);
+            whole_ids.sort();
+            assert_eq!(whole_ids, ["A00","A01","A02","B00","B01","B02","Outside"]);
+            assert_eq!(runtime.get_target(&root_a), Some(cached_a.clone()));
+            assert_eq!(runtime.get_target(&root_b), Some(cached_b.clone()));
+            assert_eq!(probe_text(), "replaced=False;focusChanged=False");
+            // Input-desktop foreground/cursor are sampled by the owning thread
+            // around this entire fixture, not the non-input-desktop UIA reader.
+            // The WPF probe separately checks fixture focus throughout.
+            // Invoke only the explicit fixture control, outside either list root.
+            let replaced = runtime.run_tool("action.interact", &json!({
+                "action":"click","targetId":replacement,"executionMode":"semantic"
+            }));
+            assert_eq!(replaced["ok"], true, "{replaced:?}");
+            let ready = runtime.run_tool("observe.waitFor", &json!({
+                "condition":"uia_value_equals","query":{"windowHandleHash":hash,"automationId":"SubtreeProbe"},
+                "expectedValue":"replaced=True;focusChanged=False","timeoutMs":5000,"intervalMs":50
+            }));
+            assert_eq!(ready["ok"], true, "{ready:?}");
+            let stale = runtime.run_tool("target.list", &json!({
+                "rootTargetId":root_a,"controlType":"Button","timeoutMs":5000
+            }));
+            assert_eq!(stale["ok"], false, "{stale:?}");
+            assert_eq!(stale["error"]["code"], "stale_target", "{stale:?}");
+            assert_eq!(stale["evidence"]["dispatched"], false);
+            assert!(stale.get("data").and_then(|data| data.get("controls")).is_none());
+            assert_eq!(runtime.get_target(&root_a), Some(cached_a));
+            assert_eq!(runtime.get_target(&root_b), Some(cached_b));
+            let current_a = resolve_root("ScopeA");
+            assert_ne!(current_a, root_a, "Replacement must have a different runtime identity");
+            let fresh = list(json!({"rootTargetId":current_a,"controlType":"Button",
+                "nameExact":"Shared descendant","isEnabled":true,"limit":50}));
+            assert_eq!(ids(&fresh), ["A00","A01","A02"]);
+            assert_eq!(probe_text(), "replaced=True;focusChanged=False");
+            let resolve_exact = |name: &str| {
+                let result = runtime.run_tool("target.resolve", &json!({
+                    "kind":"uia","timeoutMs":5000,"query":{"windowHandleHash":hash,
+                        "automationId":"ScopeA","nameExact":name}
+                }));
+                assert_eq!(result["ok"], true, "{result:?}");
+                result["data"]["targetId"].as_str().unwrap().to_owned()
+            };
+            let exact_root = resolve_exact("Discovery scope");
+            let cached_exact = runtime.get_target(&exact_root).unwrap();
+            assert_eq!(cached_exact["nameMatch"], "exact");
+            assert_eq!(cached_exact["runtimeIdHash"], runtime.get_target(&current_a).unwrap()["runtimeIdHash"]);
+            let exact_page = list(json!({"rootTargetId":exact_root,"controlType":"Button",
+                "nameExact":"Shared descendant","isEnabled":true,"limit":50}));
+            assert_eq!(ids(&exact_page), ["A00","A01","A02"]);
+            let rename_control = resolve("RenameScope");
+            let renamed = runtime.run_tool("action.interact", &json!({
+                "action":"click","targetId":rename_control,"executionMode":"semantic"
+            }));
+            assert_eq!(renamed["ok"], true, "{renamed:?}");
+            let rename_ready = runtime.run_tool("observe.waitFor", &json!({
+                "condition":"uia_value_equals","query":{"windowHandleHash":hash,"automationId":"SubtreeProbe"},
+                "expectedValue":"replaced=True;focusChanged=False;renamed=True","timeoutMs":5000,"intervalMs":50
+            }));
+            assert_eq!(rename_ready["ok"], true, "{rename_ready:?}");
+            let stale_name = runtime.run_tool("target.list", &json!({
+                "rootTargetId":exact_root,"controlType":"Button","timeoutMs":5000
+            }));
+            assert_eq!(stale_name["ok"], false, "{stale_name:?}");
+            assert_eq!(stale_name["error"]["code"], "stale_target");
+            assert_eq!(stale_name["evidence"]["dispatched"], false);
+            assert!(stale_name.get("data").and_then(|data| data.get("controls")).is_none());
+            assert_eq!(runtime.get_target(&exact_root), Some(cached_exact.clone()));
+            let renamed_root = resolve_exact("Renamed discovery scope");
+            assert_eq!(runtime.get_target(&renamed_root).unwrap()["runtimeIdHash"], cached_exact["runtimeIdHash"],
+                "Renaming the same GroupBox must not replace its runtime identity");
+            let renamed_page = list(json!({"rootTargetId":renamed_root,"controlType":"Button",
+                "nameExact":"Shared descendant","isEnabled":true,"limit":50}));
+            assert_eq!(ids(&renamed_page), ["A00","A01","A02"]);
+            assert_eq!(probe_text(), "replaced=True;focusChanged=False;renamed=True");
+        });
+        let outcome = reader.join();
+        desktop.close();
+        let closed = session.close();
+        let after = SessionEndpoint::capture();
+        outcome.unwrap();
+        assert_eq!(closed["data"]["processCleanupVerified"], true);
+        assert_eq!(closed["data"]["workerCleanup"]["workerExitObserved"], true);
+        assert_eq!(closed["data"]["workerCleanup"]["workerIoReleased"], true);
+        assert_eq!(before.foreground.zip(after.foreground).map(|(a,b)| a == b), Some(true));
+        assert_eq!(before.cursor.zip(after.cursor).map(|(a,b)| a == b), Some(true));
+        println!("subtree-list={}", json!({"subtreeIsolationVerified":true,"rootExcluded":true,
+            "filterBeforeOffsetVerified":true,"windowListPreserved":true,"cachedRootsPreserved":true,
+            "replacedRootRejected":true,"sameNamePeerFallbackRejected":true,"focusPreserved":true,
+            "renamedExactRootRejected":true,"renamePreservedRuntimeIdentity":true,
+            "foregroundPreserved":true,"cursorPreserved":true,"cleanupVerified":true}));
+    }
+
     pub(super) fn value_readback_fixture() {
         let before = SessionEndpoint::capture();
         let OwnedFixture { runtime, id, hash, desktop, fixture_pid, hwnd, .. } = start_owned_fixture();
@@ -4161,6 +4455,7 @@ $window.Add_ContentRendered({
         document_readback_fixture();
         set_toggle_state_fixture();
         workflow_form_binding_fixture();
+        subtree_list_fixture();
         scroll_state_fixture();
         scroll_percent_fixture();
         scroll_into_view_fixture();

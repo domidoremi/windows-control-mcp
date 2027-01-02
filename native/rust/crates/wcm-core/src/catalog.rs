@@ -483,6 +483,10 @@ fn ocr_read_schema() -> JsonObject {
 }
 
 fn control_list_schema(mut properties: Value) -> JsonObject {
+    properties["rootTargetId"] = json!({
+        "type":"string", "minLength":1, "pattern":"\\S",
+        "description":"Cached UIA container from target.resolve. Mutually exclusive with windowHandleHash. Refinds the same runtime identity in its original window, lists descendants only and never falls back to the window. Root lookup and descendant scan share the time and 2000-node budget. Does not refresh the cache."
+    });
     properties["name"] = json!({
         "type": "string", "minLength": 1, "pattern": "\\S",
         "description": "Match a substring of the full UIA name, trimming the query and ignoring ASCII case. Omit nameExact."
@@ -491,8 +495,11 @@ fn control_list_schema(mut properties: Value) -> JsonObject {
         "type": "string", "minLength": 1, "pattern": "\\S",
         "description": "Match the full UIA name including case and surrounding spaces. Omit name."
     });
-    let mut schema = object_schema(properties, &["windowHandleHash"]);
+    let mut schema = object_schema(properties, &[]);
     schema.insert("not".into(), json!({"required":["nameExact", "name"]}));
+    schema.insert("if".into(), json!({"required":["rootTargetId"]}));
+    schema.insert("then".into(), json!({"not":{"required":["windowHandleHash"]}}));
+    schema.insert("else".into(), json!({"required":["windowHandleHash"]}));
     schema
 }
 
@@ -945,7 +952,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "target.list",
             title: "List UIA Controls",
-            description: "List UIA descendants of a specific window without reading Value, caching targets or performing actions. Use evidenceLevel=standard for data.controls. isEnabled, isOffscreen and isSelected are snapshots; null means unknown or unsupported. They do not prove an action can succeed. isSelected reads SelectionItem.IsSelected without selecting an item. Pass nextOffset as offset for the next page. Each call scans the live tree again; positions can change. searchComplete describes the scan, not skipped rows. Call target.resolve with kind=uia, the same windowHandleHash and the selected control's runtimeIdHash in query.runtimeIdHash.",
+            description: "List UIA descendants of either an explicit windowHandleHash or a cached UIA rootTargetId, never both. The root itself is excluded. Container mode refinds the original runtime identity in its original window; it never substitutes a peer or falls back to the whole window. Lookup, scan and identity checks share one deadline and a total 2000-node visit budget; this is not a faster cached traversal. Does not read Value, refresh the cache or perform actions. Use evidenceLevel=standard for data.controls. isEnabled, isOffscreen and isSelected are snapshots; null means unknown or unsupported. They do not prove an action can succeed. isSelected reads SelectionItem.IsSelected without selecting an item. Pass nextOffset as offset for the next page. Each call scans the live tree again; positions can change. searchComplete describes the scan, not skipped rows. Call target.resolve with kind=uia, the same windowHandleHash and the selected control's runtimeIdHash in query.runtimeIdHash.",
             capability: "target.list",
             provider: "windows-rust",
             risk: ToolRisk::Read,
@@ -955,7 +962,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "windowHandleHash": {
                         "type": "string", "minLength": 1, "pattern": "\\S",
-                        "description": "Required window scope from window.list."
+                        "description": "Window scope from window.list. Required unless rootTargetId selects a cached UIA container; omit when rootTargetId is present."
                     },
                     "controlType": {
                         "type": "string", "minLength": 1, "pattern": "\\S",
