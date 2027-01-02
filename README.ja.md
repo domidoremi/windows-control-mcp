@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.90.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.91.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -515,6 +515,21 @@ Toggle の応答確認後に明確な反対状態を読んだ場合、10 ms 間�
 参照元は完全な検索で一意のウィンドウを確認する必要があります。フィルター付きの `window_present` 待機も参照できます。一覧ステップでは明示的なウィンドウハッシュ、`targetId`、セッション参照を省略します。初回成功の standard/debug 応答は `data.controlLists["1"]` に `windowHandleHash`、`controls`、`count`、ページ情報と検索状態を返します。行の `runtimeIdHash` とウィンドウハッシュを `target.resolve(kind="uia")` に渡します。行は現在のサンプルであり、キャッシュ済みターゲットではありません。各ページの `searchComplete` と `truncated` を確認し、次ページは新しい検出リクエストで取得します。
 
 要約とステップレシートは行を含みません。レシートの `controlList` はページのメタデータのみ保持します。監査と冪等キャッシュに行は保存しません。リプレイは再列挙せず、`controlLists` の代わりに履歴の `controlListSummaries` と `controlsOmitted=true` を返します。オフセットも履歴です。初回応答を失った場合、現在の行は新しい読み取りリクエストで取得します。失敗したワークフローは先行一覧を返しません。入力、フォーカス変更、選択、値の読み取り、フォールバックは追加しません。
+
+### 検出したウィンドウの文字を読む
+
+`ocr.read` に `windowFromStep` を指定すると、同じワークフローで検出したウィンドウを読み取ります。プロセス条件を置き換え、`dryRun:false` で実行します。プレビューはフレームを取得しません。
+
+```json
+{"dryRun":true,"evidenceLevel":"standard","steps":[
+  {"tool":"window.list","arguments":{"processName":"Editor"}},
+  {"tool":"ocr.read","windowFromStep":0,"arguments":{"granularity":"line","limit":10}}
+]}
+```
+
+参照先はフィルター付きの先頭ページの `window.list` または `window_present` 待機とし、検索完了かつ一致が 1 件の場合だけ進みます。OCR ステップの明示的ウィンドウハッシュ、target ID、セッション参照は省略します。全ステップ成功後、standard/debug 応答の `data.ocrReads["1"]` に直接呼び出しと同じ OCR ページを返します。`lines` または `words`、座標、ページ情報を含みます。`region` で認識前に切り抜き、`granularity:"word"` で単語を取得できます。新しいページ要求は再取得するため、固定スナップショットではありません。
+
+要約に認識文字は含めません。レシートの `ocrRead` はメタデータと `textOmitted=true` のみ保持し、監査と冪等キャッシュは文字を保存しません。リプレイは再取得せず、`ocrReads` の代わりに履歴の `ocrReadSummaries` と `textOmitted=true` を返します。応答を失った場合は新しい読み取り要求で現在の文字を取得します。失敗したワークフローは先行 OCR ページを返しません。入力、フォーカス変更、復元、画像ファイル、target キャッシュは追加しません。実際の OCR には使用可能なフレームと Windows OCR 言語が必要です。
 
 ### セッションを作成せずにコントロールを特定する
 

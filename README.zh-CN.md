@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.90.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.91.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -515,6 +515,21 @@ Toggle 已确认但读到明确相反状态时，按 10 ms 间隔进行只读复
 来源必须在完整搜索中确认唯一窗口，也可使用带筛选条件的 `window_present` 等待。列表步骤省略显式窗口哈希、`targetId` 和会话绑定。首次成功的 standard/debug 响应在 `data.controlLists["1"]` 返回 `windowHandleHash`、`controls`、`count`、分页及完整性字段。将行中的 `runtimeIdHash` 和该窗口哈希传给 `target.resolve(kind="uia")`。行是实时采样，不是已缓存目标；逐页检查 `searchComplete` 和 `truncated`，下一页须使用新的发现请求。
 
 摘要响应和步骤回执不含控件行；回执的 `controlList` 保留分页元数据。审计及幂等缓存不保留控件行。重放不重新枚举，只返回历史 `controlListSummaries` 和 `controlsOmitted=true`，不含 `controlLists`；其中的偏移量仅是历史记录。首次响应丢失时，发起新的只读请求获取当前控件。失败工作流不返回前序列表。此绑定不增加输入、聚焦、选择、值读取或回退。
+
+### 读取本次发现窗口的文字
+
+在 `ocr.read` 上设置 `windowFromStep`，即可读取同一工作流发现的窗口。替换进程筛选条件；以下预览不抓帧，设置 `dryRun:false` 后执行读取。
+
+```json
+{"dryRun":true,"evidenceLevel":"standard","steps":[
+  {"tool":"window.list","arguments":{"processName":"Editor"}},
+  {"tool":"ocr.read","windowFromStep":0,"arguments":{"granularity":"line","limit":10}}
+]}
+```
+
+来源必须是带筛选的首页 `window.list` 或 `window_present` 等待，且完整搜索恰好匹配一个窗口。OCR 步骤省略显式窗口哈希、target ID 和会话绑定。全流程成功后，standard/debug 响应通过 `data.ocrReads["1"]` 返回与直接调用相同的 OCR 页，包括 `lines` 或 `words`、坐标与分页字段。使用 `region` 在识别前裁剪，或设置 `granularity:"word"` 读取单词。每次新分页请求都会重新抓帧，不构成稳定快照。
+
+summary 不含识别文字；步骤回执只在 `ocrRead` 中保留元数据及 `textOmitted=true`。审计和幂等缓存不保存文字。重放不抓帧，只返回历史 `ocrReadSummaries` 与 `textOmitted=true`，不返回 `ocrReads`。回复丢失后，使用新的只读请求获取当前文字。失败工作流不返回先前 OCR 页。不增加输入、焦点变化、唤醒、截图文件或缓存 target。真实 OCR 仍要求可用帧和已安装的 Windows OCR 语言。
 
 ### 不创建会话，直接定位控件
 

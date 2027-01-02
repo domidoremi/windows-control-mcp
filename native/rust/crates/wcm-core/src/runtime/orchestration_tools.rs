@@ -1399,6 +1399,20 @@ impl Runtime {
         idempotency_key: &str,
         patch_source_audit_id: &str,
     ) -> JsonObject {
+        self.execute_workflow_plan_with(tool, started_at, plan_id, steps,
+            idempotency_key, patch_source_audit_id, |name, args| self.run_tool(name, args))
+    }
+
+    fn execute_workflow_plan_with(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        plan_id: &str,
+        steps: Vec<WorkflowStep>,
+        idempotency_key: &str,
+        patch_source_audit_id: &str,
+        mut run: impl FnMut(&str, &Value) -> JsonObject,
+    ) -> JsonObject {
         let record_audit = |failed: Option<(usize, &str, bool)>, resource_ids: &JsonObject| {
             let mut record = JsonObject::new();
             record.insert("action".into(), json!(tool.name));
@@ -1429,6 +1443,7 @@ impl Runtime {
         let mut resource_ids = JsonObject::new();
         let mut target_ids = JsonObject::new();
         let mut control_lists = JsonObject::new();
+        let mut ocr_reads = JsonObject::new();
         let mut saved_screenshots = JsonObject::new();
         let mut exec_dispatched = false;
         let mut side_effect_observed = false;
@@ -1436,7 +1451,7 @@ impl Runtime {
         while let Some(mut step) = pending.next() {
             let idx = step_results.len();
             let step_res = match bind_observation_session(&mut step, &resource_ids) {
-                Ok(()) => self.run_tool(&step.tool, &Value::Object(step.arguments)),
+                Ok(()) => run(&step.tool, &Value::Object(step.arguments)),
                 Err(source) => failure(
                     tool, started_at, "internal_error",
                     format!("No session ID from observe.start at step {source}."),
@@ -1454,6 +1469,11 @@ impl Runtime {
                 && let Some(data) = step_res.get("data")
             {
                 control_lists.insert(idx.to_string(), data.clone());
+            }
+            if ok && step.tool == "ocr.read"
+                && let Some(data) = step_res.get("data")
+            {
+                ocr_reads.insert(idx.to_string(), data.clone());
             }
             // Return only the handle, never the target payload. Unlike cleanup IDs,
             // these process-local references do not belong in the persistent audit.
@@ -1504,7 +1524,7 @@ impl Runtime {
             }));
             if !ok || binding_failed {
                 run_failure_stops(idx + 1, pending, &mut resource_ids, &mut step_receipts, |args| {
-                    self.run_tool("observe.stop", &Value::Object(args))
+                    run("observe.stop", &Value::Object(args))
                 });
                 let step_error = step_res.get("error");
                 let code = step_error
@@ -1598,6 +1618,9 @@ impl Runtime {
         if !control_lists.is_empty() {
             data.insert("controlLists".into(), Value::Object(control_lists));
         }
+        if !ocr_reads.is_empty() {
+            data.insert("ocrReads".into(), Value::Object(ocr_reads));
+        }
         if !saved_screenshots.is_empty() {
             data.insert("savedScreenshots".into(), Value::Object(saved_screenshots));
         }
@@ -1612,8 +1635,8 @@ impl Runtime {
     }
 }
 
-// A fresh workflow may return discovery rows. Keep only page metadata in its
-// process-local replay record; labels and selectors are not recovery resources.
+// A fresh workflow may return discovery rows or OCR text. Keep only page metadata
+// in its process-local replay record; read content is not a recovery resource.
 fn workflow_replay_data(tool: &str, data: &JsonObject) -> JsonObject {
     data.iter().map(|(key, value)| {
         if tool == "workflow.run" && key == "controlLists" {
@@ -1623,6 +1646,11 @@ fn workflow_replay_data(tool: &str, data: &JsonObject) -> JsonObject {
                 (index.clone(), Value::Object(metadata))
             }).collect();
             ("controlListSummaries".into(), Value::Object(pages))
+        } else if tool == "workflow.run" && key == "ocrReads" {
+            let pages = value.as_object().into_iter().flatten().map(|(index, page)| {
+                (index.clone(), Value::Object(ocr_read_metadata(page)))
+            }).collect();
+            ("ocrReadSummaries".into(), Value::Object(pages))
         } else { (key.clone(), value.clone()) }
     }).collect()
 }
@@ -1631,6 +1659,14 @@ fn control_list_metadata(data: &Value) -> JsonObject {
     data.as_object().into_iter().flatten()
         .filter(|(key, _)| key.as_str() != "controls")
         .map(|(key, value)| (key.clone(), value.clone())).collect()
+}
+
+fn ocr_read_metadata(data: &Value) -> JsonObject {
+    let mut metadata: JsonObject = data.as_object().into_iter().flatten()
+        .filter(|(key, _)| !matches!(key.as_str(), "lines" | "words"))
+        .map(|(key, value)| (key.clone(), value.clone())).collect();
+    metadata.insert("textOmitted".into(), json!(true));
+    metadata
 }
 
 // Stop at the source on failure, before any intervening steps can have side effects.
@@ -1886,6 +1922,9 @@ fn workflow_step_receipt(index: usize, tool: &str, result: &JsonObject) -> Value
     let mut receipt = JsonObject::new();
     if tool == "target.list" && let Some(data) = result.get("data") {
         receipt.insert("controlList".into(), Value::Object(control_list_metadata(data)));
+    }
+    if tool == "ocr.read" && let Some(data) = result.get("data") {
+        receipt.insert("ocrRead".into(), Value::Object(ocr_read_metadata(data)));
     }
     // Preserve read progress for both explicit session IDs and step bindings.
     if matches!(tool, "observe.snapshot" | "observe.events")
@@ -2205,6 +2244,152 @@ mod tests {
         assert_eq!(replay["data"]["controlListSummaries"]["1"]["nextOffset"], 21);
         assert!(replay["data"].get("controlLists").is_none());
         assert_eq!(workflow_replay_data("automation.step", &data), data);
+    }
+
+    #[test]
+    fn workflow_ocr_reads_return_text_only_on_fresh_standard_responses() {
+        let runtime = Runtime::new(crate::RuntimeEnv::new());
+        let workflow = crate::catalog::tool_by_name("workflow.run").unwrap();
+        let read = crate::catalog::tool_by_name("ocr.read").unwrap();
+        let mut pages = JsonObject::new();
+        let mut receipts = JsonObject::new();
+        for (index, granularity, items_key) in [(1, "line", "lines"), (2, "word", "words")] {
+            let page = runtime.ocr_read(&read, crate::result::now_ms(),
+                &json!({"windowHandleHash":"fixture","granularity":granularity,"offset":2,"limit":1}),
+                |_| Ok((vec![json!({"index":2,"text":"fixture-recognized-content","textTruncated":false,
+                    "frameBounds":{"left":1,"top":2,"width":3,"height":4},"lineIndex":0,"wordIndex":2})],
+                    json!({"language":"en-US","granularity":granularity,"offset":2,"limitedTo":1,
+                        "totalLines":8,"totalWords":12,"nextOffset":3,"truncated":true,"textTruncated":false})
+                        .as_object().unwrap().clone())));
+            assert_eq!(page["ok"], true);
+            assert_eq!(page["data"][items_key][0]["text"], "fixture-recognized-content");
+            let receipt = workflow_step_receipt(index, "ocr.read", &page);
+            assert_eq!(receipt["ocrRead"]["textOmitted"], true);
+            assert_eq!(receipt["ocrRead"]["nextOffset"], 3);
+            assert!(!serde_json::to_string(&receipt).unwrap().contains("fixture-recognized-content"));
+            pages.insert(index.to_string(), page["data"].clone());
+            receipts.insert(index.to_string(), receipt);
+        }
+        let data = json!({"ocrReads":pages,"planId":"ocr-plan"}).as_object().unwrap().clone();
+        let raw = success(&workflow, crate::result::now_ms(), data.clone(),
+            workflow_run_evidence("ocr-plan", receipts));
+        for level in ["standard", "debug", "summary"] {
+            let view = crate::result::apply_evidence_level(raw.clone(), Some(level), None);
+            assert_eq!(view["summary"]["ocrReads"]["1"]["linesCount"], 1);
+            assert_eq!(view["summary"]["ocrReads"]["2"]["wordsCount"], 1);
+            for field in ["summary", "evidence"] {
+                assert!(!serde_json::to_string(&view[field]).unwrap().contains("fixture-recognized-content"));
+            }
+            assert_eq!(view.get("data").is_some(), level != "summary");
+            if level != "summary" {
+                assert_eq!(view["data"]["ocrReads"]["1"]["lines"][0]["text"], "fixture-recognized-content");
+                assert_eq!(view["data"]["ocrReads"]["2"]["words"][0]["text"], "fixture-recognized-content");
+            }
+        }
+        let fresh = runtime.run_idempotent_plan(&workflow, crate::result::now_ms(),
+            "ocr-read", "ocr-plan", false, || raw);
+        assert!(serde_json::to_string(&fresh["data"]).unwrap().contains("fixture-recognized-content"));
+        {
+            let state = runtime.state.read().unwrap();
+            let CachedPlan::Completed {record,..} = state.cached_plans.values().next().unwrap() else { panic!("completed replay record") };
+            assert!(!serde_json::to_string(&record.data).unwrap().contains("fixture-recognized-content"));
+        }
+        let replay = runtime.run_idempotent_plan(&workflow, crate::result::now_ms(),
+            "ocr-read", "ocr-plan", true, || panic!("must not capture or recognize again"));
+        assert_eq!(replay["data"]["replayed"], true);
+        assert!(replay["data"].get("ocrReads").is_none());
+        assert!(!serde_json::to_string(&replay).unwrap().contains("fixture-recognized-content"));
+        for index in ["1", "2"] {
+            let metadata = &replay["data"]["ocrReadSummaries"][index];
+            assert_eq!(metadata["textOmitted"], true);
+            assert_eq!(metadata["count"], 1);
+            assert_eq!(metadata["offset"], 2);
+            assert_eq!(metadata["nextOffset"], 3);
+            assert!(metadata.get("lines").is_none());
+            assert!(metadata.get("words").is_none());
+        }
+        assert_eq!(workflow_replay_data("automation.step", &data), data);
+    }
+
+    #[test]
+    fn workflow_ocr_execution_binds_once_and_keeps_read_content_out_of_audit() {
+        for source in ["window.list", "observe.waitFor"] {
+            for outcome in ["success", "later-failure", "ocr-failure", "nonunique"] {
+                let dir = TestWorkflowRuntimeDirectory::new("workflow-ocr-output");
+                let env = crate::RuntimeEnv::from([("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string())]);
+                let runtime = Runtime::new(env);
+                let workflow = crate::catalog::tool_by_name("workflow.run").unwrap();
+                let lookup = if source == "window.list" {
+                    json!({"tool":source,"arguments":{"processId":42}})
+                } else {
+                    json!({"tool":source,"arguments":{"condition":"window_present","query":{"processId":42}}})
+                };
+                let args = json!({"steps":[lookup,
+                    {"tool":"ocr.read","windowFromStep":0,"arguments":{"limit":1}},
+                    {"tool":"health"}]});
+                let plan = build_workflow_plan_checked(args.as_object().unwrap()).unwrap();
+                let mut ocr_calls = 0;
+                let mut later_calls = 0;
+                let result = runtime.run_idempotent_plan(&workflow, crate::result::now_ms(),
+                    "ocr-execution", &plan.current_plan_id, false, || {
+                        runtime.execute_workflow_plan_with(&workflow, crate::result::now_ms(),
+                            &plan.current_plan_id, plan.steps.clone(), "ocr-execution", "", |name, args| {
+                                let definition = crate::catalog::tool_by_name(name).unwrap();
+                                match name {
+                                    "window.list" | "observe.waitFor" => {
+                                        let mut data = json!({"count":1,"condition":"window_present","searchComplete":true,
+                                            "windowMatchCount":1,"window":{"windowHandleHash":"fixture-window"}});
+                                        if outcome != "nonunique" { data["windowHandleHash"] = json!("fixture-window"); }
+                                        else { data["windowMatchCount"] = json!(2); }
+                                        success(&definition, 0, data.as_object().unwrap().clone(), JsonObject::new())
+                                    }
+                                    "ocr.read" => {
+                                        ocr_calls += 1;
+                                        assert_eq!(args["windowHandleHash"], "fixture-window");
+                                        runtime.ocr_read(&definition, 0, args, |_| {
+                                            if outcome == "ocr-failure" {
+                                                Err(crate::providers::ProviderError::new("provider_unavailable", "fixture OCR failure", JsonObject::new()))
+                                            } else {
+                                                Ok((vec![json!({"text":"fixture-workflow-ocr-body","index":0})],
+                                                    json!({"granularity":"line","offset":0,"limitedTo":1,"totalLines":2,
+                                                        "truncated":true,"nextOffset":1,"textTruncated":true})
+                                                        .as_object().unwrap().clone()))
+                                            }
+                                        })
+                                    }
+                                    "health" => {
+                                        later_calls += 1;
+                                        if outcome == "later-failure" {
+                                            failure(&definition, 0, "provider_unavailable", "fixture later failure",
+                                                "Inspect the fixture.", JsonObject::new(), false)
+                                        } else { success(&definition, 0, JsonObject::new(), JsonObject::new()) }
+                                    }
+                                    _ => panic!("unexpected tool {name}"),
+                                }
+                            })
+                    });
+                assert_eq!(result["ok"], outcome == "success");
+                assert_eq!(ocr_calls, usize::from(outcome != "nonunique"));
+                assert_eq!(later_calls, usize::from(matches!(outcome, "success" | "later-failure")));
+                assert_eq!(result["evidence"]["auditRecorded"], true);
+                let records = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+                assert_eq!(records.lines().count(), 1);
+                assert!(!records.contains("fixture-workflow-ocr-body"));
+                assert!(!serde_json::to_string(&result["evidence"]).unwrap().contains("fixture-workflow-ocr-body"));
+                if outcome == "success" {
+                    assert_eq!(result["data"]["ocrReads"]["1"]["lines"][0]["text"], "fixture-workflow-ocr-body");
+                    let replay = runtime.run_idempotent_plan(&workflow, crate::result::now_ms(),
+                        "ocr-execution", &plan.current_plan_id, true, || panic!("must not execute twice"));
+                    assert_eq!(replay["data"]["ocrReadSummaries"]["1"]["textOmitted"], true);
+                    assert_eq!(replay["data"]["ocrReadSummaries"]["1"]["textTruncated"], true);
+                    assert!(!serde_json::to_string(&replay).unwrap().contains("fixture-workflow-ocr-body"));
+                    assert_eq!(ocr_calls, 1);
+                } else {
+                    assert!(result.get("data").is_none());
+                    assert!(!serde_json::to_string(&result).unwrap().contains("fixture-workflow-ocr-body"));
+                }
+            }
+        }
     }
 
     #[test]
