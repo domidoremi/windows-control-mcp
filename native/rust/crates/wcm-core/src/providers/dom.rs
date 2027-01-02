@@ -2530,6 +2530,142 @@ fn dom_set_toggle_dispatch(
         Err(dom_toggle_error("provider_unavailable", "dom_toggle_response_invalid", &out)))
 }
 
+/// Ensure the requested state of a native details element without clicking its
+/// summary. The browser may also close other members of a named details group.
+pub fn dom_set_expansion(target: &JsonObject, expanded: bool, timeout_ms: u64) -> Result<JsonObject, ProviderError> {
+    observe_action(target, "dom-script", "dom_expansion_readback", |dispatch| {
+        dom_set_expansion_dispatch(target, expanded, timeout_ms, dispatch)
+    }).map_err(dom_action_error)
+}
+
+fn dom_expansion_error(code: &str, reason: &str, out: &JsonObject) -> ProviderError {
+    let mut payload = out.clone();
+    payload.insert("degradedReason".into(), json!(reason));
+    ProviderError::new(code, "DOM details expansion state could not be confirmed.", payload)
+}
+
+fn dom_expansion_page(ws: &str, deadline: CdpDeadline, out: &mut JsonObject) -> Result<String, ProviderError> {
+    let mut written = false;
+    let response = ws_cdp_call_inner(ws, "Target.getTargetInfo", json!({}), deadline, &mut written);
+    out.insert("cdpCallElapsedMs".into(), json!(deadline.started.elapsed().as_millis()));
+    out.insert("cdpCallDeadlineExceeded".into(), json!(deadline.remaining().is_err()));
+    let response = response.map_err(|_| dom_expansion_error("provider_unavailable", "dom_expansion_page_unavailable", out))?;
+    let info = &response["targetInfo"];
+    if info["type"] == "page" && let Some(id) = info["targetId"].as_str().filter(|id| !id.trim().is_empty()) {
+        return Ok(id.to_owned());
+    }
+    Err(dom_expansion_error("provider_unavailable", "dom_expansion_page_invalid", out))
+}
+
+fn dom_set_expansion_dispatch(
+    target: &JsonObject, expanded: bool, timeout_ms: u64, dispatch: &mut DispatchProgress,
+) -> Result<JsonObject, ProviderError> {
+    let expected = if expanded { "expanded" } else { "collapsed" };
+    let mut out = json!({"provider":"dom", "action":if expanded {"expand"} else {"collapse"},
+        "expectedExpansionState":expected, "expansionStateBefore":null, "expansionStateAfter":null,
+        "expansionChangeObserved":null, "expansionSetAcknowledged":false,
+        "expansionVerified":false, "expansionAlreadySatisfied":false,
+        "domTargetMatchedAfter":null, "timeoutMs":timeout_ms}).as_object().cloned().unwrap_or_default();
+    if !(50..=5000).contains(&timeout_ms) {
+        return Err(dom_expansion_error("validation_failed", "dom_expansion_timeout_invalid", &out));
+    }
+    let Some(ws) = target.get("wsUrl").and_then(Value::as_str).filter(|ws| ws.starts_with("ws://")) else {
+        return Err(dom_expansion_error("validation_failed", "dom_expansion_target_invalid", &out));
+    };
+    if parse_loopback_host_port(ws).is_err() || ["selector","text","role"].iter().any(|key|
+        target.get(*key).is_some_and(|value| !value.is_string())) {
+        return Err(dom_expansion_error("validation_failed", "dom_expansion_target_invalid", &out));
+    }
+    let query = |key: &str| target.get(key).and_then(Value::as_str).unwrap_or("");
+    let (selector, text, role) = (query("selector"), query("text"), query("role"));
+    if [selector, text, role].iter().all(|value| value.trim().is_empty()) {
+        return Err(dom_expansion_error("validation_failed", "dom_expansion_locator_invalid", &out));
+    }
+    let deadline = CdpDeadline::new(Duration::from_millis(timeout_ms).min(CDP_TIMEOUT));
+    out.insert("cdpCallTimeoutMs".into(), json!(deadline.budget.as_millis()));
+    let page = dom_expansion_page(ws, deadline, &mut out)?;
+    if target.get("pageId").and_then(Value::as_str).filter(|id| !matches!(*id, "page" | "direct"))
+        .is_some_and(|id| id != page) {
+        return Err(dom_expansion_error("stale_target", "dom_expansion_page_changed", &out));
+    }
+    let preamble = dom_match_js_preamble(selector, text, role, "el");
+    let requery = dom_match_js_preamble(selector, text, role, "current");
+    let expression = format!(r#"(() => {{
+{preamble}
+  const reject = reason => ({{ok:false, reason, dispatched:false}});
+  if (!el || !el.isConnected || el.ownerDocument !== document) return reject('stale_target');
+  if (!(el instanceof HTMLDetailsElement)) return reject('unsupported_target');
+  const expected = {expanded};
+  const before = el.open;
+  if (typeof before !== 'boolean') return reject('unsupported_target');
+  const changed = before !== expected;
+  if (changed) {{
+    try {{ el.open = expected; }} catch {{ return {{ok:false, reason:'provider_action_failed', dispatched:null}}; }}
+  }}
+  let matched = null, after = null;
+  try {{
+    matched = el.isConnected && el.ownerDocument === document && el instanceof HTMLDetailsElement && (() => {{
+{requery}
+      return current === el;
+    }})();
+    const state = matched ? el.open : null;
+    if (typeof state === 'boolean') after = state;
+  }} catch {{ matched = null; }}
+  return {{ok:true, dispatched:changed, before, after, matched}};
+}})()"#);
+    let mut written = false;
+    let response = ws_cdp_call_inner(ws, "Runtime.evaluate",
+        json!({"expression":expression, "returnByValue":true, "silent":true}), deadline, &mut written);
+    out.insert("cdpRequestWriteAttempted".into(), json!(written));
+    out.insert("cdpCallElapsedMs".into(), json!(deadline.started.elapsed().as_millis()));
+    out.insert("cdpCallDeadlineExceeded".into(), json!(deadline.remaining().is_err()));
+    let response = match response {
+        Ok(response) => response,
+        Err(_) => return dispatch.call("Runtime.evaluate", true, ||
+            Err(dom_expansion_error("provider_unavailable", "dom_expansion_transport_failed", &out))),
+    };
+    let sample = response.get("result").filter(|result| result.get("type").and_then(Value::as_str) == Some("object")
+        && result.get("subtype").is_none()).and_then(|result| result.get("value")).and_then(Value::as_object);
+    if response.get("exceptionDetails").is_none() && let Some(sample) = sample {
+        if sample.get("ok") == Some(&json!(false)) && sample.get("dispatched") == Some(&json!(false))
+            && let Some(reason @ ("stale_target" | "unsupported_target")) = sample.get("reason").and_then(Value::as_str) {
+            return Err(dom_expansion_error(reason, "dom_expansion_rejected_before_dispatch", &out));
+        }
+        let before = sample.get("before").and_then(Value::as_bool);
+        let changed = sample.get("dispatched").and_then(Value::as_bool);
+        if sample.get("ok") == Some(&json!(true)) && before.is_some() && changed == before.map(|value| value != expanded) {
+            if changed == Some(true) {
+                dispatch.call("HTMLDetailsElement.open", true, || Ok(()))?;
+                out.insert("expansionSetAcknowledged".into(), json!(true));
+            } else {
+                out.insert("noOp".into(), json!(true));
+                out.insert("noOpReason".into(), json!("expansion_already_satisfied_at_precheck"));
+            }
+            if dom_expansion_page(ws, deadline, &mut out)? != page {
+                return Err(dom_expansion_error("stale_target", "dom_expansion_page_changed", &out));
+            }
+            let matched = sample.get("matched").and_then(Value::as_bool);
+            out.insert("domTargetMatchedAfter".into(), json!(matched));
+            if matched != Some(true) {
+                return Err(dom_expansion_error(if matched == Some(false) { "stale_target" } else { "provider_unavailable" },
+                    "dom_expansion_node_identity_unconfirmed", &out));
+            }
+            let Some(after) = sample.get("after").and_then(Value::as_bool) else {
+                return Err(dom_expansion_error("provider_unavailable", "dom_expansion_readback_unavailable", &out));
+            };
+            let name = |value: bool| if value { "expanded" } else { "collapsed" };
+            out.insert("expansionStateBefore".into(), json!(before.map(name)));
+            out.insert("expansionStateAfter".into(), json!(name(after)));
+            out.insert("expansionChangeObserved".into(), json!(before.map(|value| value != after)));
+            out.insert("expansionVerified".into(), json!(changed == Some(true) && after == expanded));
+            out.insert("expansionAlreadySatisfied".into(), json!(changed == Some(false) && after == expanded));
+            return Ok(out);
+        }
+    }
+    dispatch.call("Runtime.evaluate", true, ||
+        Err(dom_expansion_error("provider_unavailable", "dom_expansion_response_invalid", &out)))
+}
+
 pub fn dom_action(
     target: &JsonObject,
     action: &str,
@@ -4053,6 +4189,190 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn dom_expansion_sample(before: bool, after: Value, changed: bool, matched: Value) -> Value {
+        json!({"result":{"type":"object","value":{"ok":true,"dispatched":changed,
+            "before":before,"after":after,"matched":matched,"private":"synthetic-private-page"}}})
+    }
+
+    #[test]
+    fn dom_expansion_routes_requested_states_and_keeps_noop_separate_from_dispatch() {
+        for mode in ["auto", "semantic"] {
+            for (before, after, expanded) in [(false,true,true),(true,false,false),
+                (true,true,true),(false,false,false),(false,false,true)] {
+                let changed = before != expanded;
+                let mock = MockCdp::start(vec![Some(dom_wait_info("original")),
+                    Some(dom_expansion_sample(before,json!(after),changed,json!(true))),
+                    Some(dom_wait_info("original"))]);
+                let runtime = direct_page_runtime(&mock);
+                runtime.set_target("details", mock.target.clone());
+                let result = runtime.run_tool("action.interact", &json!({"action":if expanded {"expand"} else {"collapse"},
+                    "targetId":"details","executionMode":mode}));
+                assert_eq!(result["ok"],true,"{result:?}");
+                for level in ["summary","standard","debug"] {
+                    let view = crate::result::apply_evidence_level(result.clone(),Some(level),None);
+                    assert!(!serde_json::to_string(&view).unwrap().contains("synthetic-private"));
+                    let evidence = &view["evidence"];
+                    assert_eq!(evidence["dispatched"],changed);
+                    assert_eq!(evidence["expansionSetAcknowledged"],changed);
+                    assert_eq!(evidence["expansionVerified"],changed && after == expanded);
+                    assert_eq!(evidence["expansionAlreadySatisfied"],!changed && after == expanded);
+                    assert_eq!(evidence["expansionStateBefore"],if before {"expanded"} else {"collapsed"});
+                    assert_eq!(evidence["expansionStateAfter"],if after {"expanded"} else {"collapsed"});
+                    assert_eq!(evidence["expansionChangeObserved"],before != after);
+                    assert_eq!(evidence["verified"],false);
+                    assert_eq!(evidence["verificationMethod"],"dom_expansion_readback");
+                    assert_eq!(evidence["route"],"dom-script");
+                }
+                let requests = mock.finish();
+                assert_eq!(requests.len(),3);
+                let script = requests[1]["params"]["expression"].as_str().unwrap();
+                assert_eq!(script.matches("el.open = expected").count(),1);
+                assert!(script.contains("if (changed)"));
+                assert!(script.contains("el instanceof HTMLDetailsElement"));
+                assert!(script.contains("current === el"));
+                for forbidden in [".click(",".focus(","scrollIntoView(","dispatchEvent(","Input.","aria-expanded"] {
+                    assert!(!script.contains(forbidden),"{forbidden}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dom_expansion_rejects_invalid_targets_and_unconfirmed_readback_without_state_leaks() {
+        for timeout in [0,49,5001] {
+            let error = dom_set_expansion(&JsonObject::new(),true,timeout).unwrap_err();
+            assert_eq!(error.code,"validation_failed");
+            assert_eq!(error.payload["dispatched"],false);
+        }
+        for target in [json!({}),json!({"wsUrl":"ws://example.invalid:1","selector":"details"}),
+            json!({"wsUrl":"ws://127.0.0.1:1","selector":42}),
+            json!({"wsUrl":"ws://127.0.0.1:1","selector":" "})] {
+            let error = dom_set_expansion(target.as_object().unwrap(),true,500).unwrap_err();
+            assert_eq!(error.code,"validation_failed");
+            assert_eq!(error.payload["dispatched"],false);
+        }
+        let mock = MockCdp::start(vec![Some(dom_wait_info("actual-page"))]);
+        let mut target = mock.target.clone();
+        target.insert("pageId".into(), json!("other-page"));
+        let error = dom_set_expansion(&target,true,500).unwrap_err();
+        assert_eq!(error.code,"stale_target");
+        assert_eq!(error.payload["dispatched"],false);
+        assert_eq!(mock.finish().len(),1);
+        for reason in ["stale_target","unsupported_target"] {
+            let mock = MockCdp::start(vec![Some(dom_wait_info("original")),Some(json!({"result":{"type":"object",
+                "value":{"ok":false,"dispatched":false,"reason":reason,"private":"synthetic-private-page"}}}))]);
+            let error = dom_set_expansion(&mock.target,true,500).unwrap_err();
+            assert_eq!(error.code,reason);
+            assert_eq!(error.payload["dispatched"],false);
+            assert_eq!(error.payload["expansionSetAcknowledged"],false);
+            assert!(!serde_json::to_string(&error.payload).unwrap().contains("synthetic-private"));
+            assert_eq!(mock.finish().len(),2);
+        }
+        for (after, matched, code) in [(json!(true),json!(false),"stale_target"),
+            (json!(true),Value::Null,"provider_unavailable"), (Value::Null,json!(true),"provider_unavailable"),
+            (json!("synthetic-private-state"),json!(true),"provider_unavailable")] {
+            let mock = MockCdp::start(vec![Some(dom_wait_info("original")),
+                Some(dom_expansion_sample(false,after,true,matched)),Some(dom_wait_info("original"))]);
+            let error = dom_set_expansion(&mock.target,true,500).unwrap_err();
+            assert_eq!(error.code,code);
+            assert_eq!(error.payload["expansionSetAcknowledged"],true);
+            assert_eq!(error.payload["expansionVerified"],false);
+            for field in ["expansionStateBefore","expansionStateAfter","expansionChangeObserved"] {
+                assert_eq!(error.payload[field],Value::Null);
+            }
+            assert!(!serde_json::to_string(&error.payload).unwrap().contains("synthetic-private"));
+            assert_eq!(mock.finish().len(),3);
+        }
+    }
+
+    #[test]
+    fn dom_expansion_unknown_mutations_and_page_changes_do_not_retry() {
+        for response in [None,Some(json!({"exceptionDetails":{"text":"synthetic-private-error"}})),
+            Some(json!({"result":{"type":"object","value":{"ok":true,"dispatched":true,"before":true}}})),
+            Some(json!({"result":{"type":"object","value":{"ok":false,"dispatched":null,"reason":"provider_action_failed"}}}))] {
+            let mock = MockCdp::start(vec![Some(dom_wait_info("original")),response]);
+            let error = dom_set_expansion(&mock.target,true,500).unwrap_err();
+            assert_eq!(error.payload["dispatched"],Value::Null);
+            assert_eq!(error.payload["partialDispatchPossible"],true);
+            assert_eq!(error.payload["expansionStateAfter"],Value::Null);
+            assert!(!serde_json::to_string(&error.payload).unwrap().contains("synthetic-private"));
+            assert_eq!(mock.finish().len(),2);
+        }
+        for changed in [true,false] {
+            for page in [Some(dom_wait_info("changed")),None] {
+                let mock = MockCdp::start(vec![Some(dom_wait_info("original")),
+                    Some(dom_expansion_sample(!changed,json!(true),changed,json!(true))),page]);
+                let error = dom_set_expansion(&mock.target,true,500).unwrap_err();
+                assert_eq!(error.payload["expansionSetAcknowledged"],changed);
+                assert_eq!(error.payload["expansionStateBefore"],Value::Null);
+                assert_eq!(error.payload["expansionStateAfter"],Value::Null);
+                assert_eq!(error.payload["expansionVerified"],false);
+                assert_eq!(error.payload["dispatched"],if changed {Value::Null} else {json!(false)});
+                assert_eq!(mock.finish().len(),3);
+            }
+        }
+    }
+
+    #[test]
+    fn dom_expansion_deadline_includes_final_page_confirmation() {
+        let responses = vec![
+            Some(json!({"id":1,"result":dom_wait_info("original")})),
+            Some(json!({"id":1,"result":dom_expansion_sample(false,json!(true),true,json!(true))})),
+            Some(json!({"id":1,"result":dom_wait_info("original")})),
+        ];
+        let mock = MockCdp::start_raw_with_method_delay(responses,Duration::from_millis(180),"Target.getTargetInfo");
+        let error = dom_set_expansion(&mock.target,true,300).unwrap_err();
+        assert_eq!(error.payload["expansionSetAcknowledged"],true);
+        assert_eq!(error.payload["cdpCallDeadlineExceeded"],true);
+        assert!(error.payload["cdpCallElapsedMs"].as_u64().unwrap() >= 300);
+        assert_eq!(error.payload["expansionStateAfter"],Value::Null);
+        assert_eq!(mock.finish().len(),3);
+    }
+
+    #[test]
+    fn dom_expansion_workflow_replays_without_reading_or_repeating_a_write() {
+        for (name, sample, failed) in [
+            ("changed",Some(dom_expansion_sample(false,json!(true),true,json!(true))),false),
+            ("noop",Some(dom_expansion_sample(true,json!(true),false,json!(true))),false),
+            ("unknown",None,true),
+            ("replaced",Some(dom_expansion_sample(false,Value::Null,true,json!(false))),true),
+        ] {
+            let root = std::env::temp_dir().join(format!("wcm-dom-expansion-{}",crate::result::trace_id()));
+            std::fs::create_dir(&root).unwrap();
+            let mut replies = vec![Some(dom_wait_info("original")),sample];
+            if name != "unknown" { replies.push(Some(dom_wait_info("original"))); }
+            replies.push(None);
+            let mock = MockCdp::start(replies);
+            let mut env = direct_page_env(&mock);
+            env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(),root.display().to_string());
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(),"1".into());
+            let runtime = crate::runtime::Runtime::new(env);
+            runtime.set_target("details",mock.target.clone());
+            let mut args = json!({"idempotencyKey":"dom-expansion","steps":[
+                {"tool":"action.interact","arguments":{"action":"expand","targetId":"details"}}
+            ]});
+            let first = runtime.run_tool("workflow.run",&args);
+            if !failed { args["replayOnly"] = json!(true); }
+            let replay = runtime.run_tool("workflow.run",&args);
+            assert_eq!(first["ok"],!failed,"{name}: {first:?}");
+            assert_eq!(replay["evidence"]["stepsRun"],0,"{name}: {replay:?}");
+            if failed {
+                assert_eq!(first["evidence"]["idempotencyKeyConsumed"],true);
+                assert_eq!(replay["evidence"]["degradedReason"],"prior_workflow_side_effect");
+            } else {
+                assert_eq!(replay["evidence"]["replayed"],true);
+                let receipt = &first["evidence"]["stepReceipts"]["0"]["result"]["evidence"];
+                assert_eq!(receipt["expansionAlreadySatisfied"],name == "noop");
+                assert_eq!(receipt["expansionVerified"],name == "changed");
+            }
+            assert_eq!(mock.finish().len(),if name == "unknown" {2} else {3});
+            let audit = std::fs::read_to_string(crate::audit::audit_log_path(runtime.env())).unwrap();
+            assert_eq!(audit.lines().count(),1);
+            std::fs::remove_file(crate::audit::audit_log_path(runtime.env())).unwrap();
+            std::fs::remove_dir(&root).unwrap();
+        }
+    }
 
     #[test]
     fn dom_toggle_routes_binary_state_and_keeps_noop_separate_from_dispatch() {
