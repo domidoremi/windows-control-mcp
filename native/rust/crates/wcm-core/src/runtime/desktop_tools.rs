@@ -477,10 +477,24 @@ impl Runtime {
                 return res;
             }
         };
+        let restore_maximized = match args.get("restoreMaximized") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => {
+                let mut res = self.validation_failure(tool, started_at, "restoreMaximized must be a boolean.");
+                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("inputPath".into(), json!("$.restoreMaximized"));
+                    ev.insert("restoreApplied".into(), json!(false));
+                    ev.insert("dispatched".into(), json!(false));
+                    ev.insert("verified".into(), json!(false));
+                }
+                return res;
+            }
+        };
         if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
             return blocked;
         }
-        match window::window_restore(hash) {
+        match window::window_restore_with_options(hash, restore_maximized) {
             Ok(payload) => {
                 let mut data = JsonObject::new();
                 data.insert("action".to_string(), Value::Object(payload.clone()));
@@ -2669,6 +2683,9 @@ mod tests {
             ("window.focus", json!({ "windowHandleHash": 1 }), "$.windowHandleHash", "foregroundChanged"),
             ("window.restore", json!({}), "$.windowHandleHash", "restoreApplied"),
             ("window.restore", json!({ "windowHandleHash": " " }), "$.windowHandleHash", "restoreApplied"),
+            ("window.restore", json!({ "windowHandleHash": "fixture", "restoreMaximized": null }), "$.restoreMaximized", "restoreApplied"),
+            ("window.restore", json!({ "windowHandleHash": "fixture", "restoreMaximized": "true" }), "$.restoreMaximized", "restoreApplied"),
+            ("window.restore", json!({ "windowHandleHash": "fixture", "restoreMaximized": 1 }), "$.restoreMaximized", "restoreApplied"),
             ("input.type", json!({ "text": "" }), "$.text", "keyboardInput"),
             ("input.type", json!({ "text": 42 }), "$.text", "keyboardInput"),
             ("input.key", json!({ "key": "  " }), "$.key", "keyboardInput"),

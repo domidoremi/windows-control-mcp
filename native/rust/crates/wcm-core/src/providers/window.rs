@@ -258,7 +258,7 @@ mod imp {
         EnumWindows, GetClassNameW, GetPhysicalCursorPos, GetForegroundWindow, GetWindow,
         GetShellWindow, GetWindowInfo, GetWindowTextW, GetWindowThreadProcessId,
         GW_HWNDLAST, GW_HWNDNEXT, GW_HWNDPREV, HWND_BOTTOM, IsIconic,
-        IsWindowVisible, IsZoomed, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+        IsWindowVisible, IsZoomed, SW_RESTORE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOOWNERZORDER, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow, WINDOWINFO,
         WS_CHILD, WS_EX_TOPMOST,
     };
@@ -1132,8 +1132,26 @@ mod imp {
     }
 
     pub fn window_restore(window_handle_hash: &str) -> Result<JsonObject, ProviderError> {
+        window_restore_with_options(window_handle_hash, false)
+    }
+
+    fn restore_state_satisfied(after: Option<&JsonObject>, restore_maximized: bool) -> bool {
+        after.is_some_and(|info| info.get("minimized") == Some(&json!(false))
+            && (!restore_maximized || info.get("maximized") == Some(&json!(false))))
+    }
+
+    pub fn window_restore_with_options(
+        window_handle_hash: &str, restore_maximized: bool,
+    ) -> Result<JsonObject, ProviderError> {
+        let mut payload = action_payload("restore", window_handle_hash);
+        payload.insert("restoreMaximized".into(), json!(restore_maximized));
+        payload.insert("maximizedBefore".into(), Value::Null);
+        payload.insert("maximizedAfter".into(), Value::Null);
+        payload.insert("restoreApplied".into(), json!(false));
+        payload.insert("dispatched".into(), json!(false));
+        payload.insert("verified".into(), json!(false));
+        payload.insert("windowIdentityMatched".into(), Value::Null);
         let Some((hwnd, owner)) = visual_target_by_hash(window_handle_hash) else {
-            let mut payload = action_payload("restore", window_handle_hash);
             payload.insert("ok".to_string(), json!(false));
             payload.insert("code".to_string(), json!("target_not_found"));
             payload.insert(
@@ -1150,22 +1168,28 @@ mod imp {
         let before_fg = unsafe { GetForegroundWindow() };
         let before_rect = window_rect(hwnd);
         let was_minimized = unsafe { IsIconic(hwnd) }.as_bool();
-        let restore_recommended = was_minimized;
+        let was_maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+        // Sampling and dispatch are sequential, not atomic. Never dispatch after a known owner change.
+        if TargetIdentity::capture(hwnd) != Some(owner) {
+            return complete_window_action(payload, false, false, false);
+        }
+        payload.insert("maximizedBefore".into(), json!(was_maximized));
+        let restore_recommended = was_minimized || (restore_maximized && was_maximized);
         if restore_recommended {
-            let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+            // ShowWindow returns previous visibility, not acknowledgement of the requested state.
+            let _ = unsafe { ShowWindow(hwnd, if restore_maximized { SW_SHOWNORMAL } else { SW_RESTORE }) };
         }
         // Use the same visible-window snapshot for verification and the returned state.
         let after = window_info(hwnd);
         let after_rect = window_rect(hwnd);
         let after_fg = unsafe { GetForegroundWindow() };
         let same_owner = TargetIdentity::capture(hwnd) == Some(owner);
-        let restored = after.as_ref().is_some_and(|info| info["minimized"] == false);
+        let restored = restore_state_satisfied(after.as_ref(), restore_maximized);
         let restore_applied = restore_recommended && restored && same_owner;
-        let bounds_changed = before_rect.zip(after_rect).map(|(b, a)| {
+        let bounds_changed = before_rect.zip(after_rect).filter(|_| same_owner).map(|(b, a)| {
             b.left != a.left || b.top != a.top || b.right != a.right || b.bottom != a.bottom
         });
 
-        let mut payload = action_payload("restore", window_handle_hash);
         payload.insert("restoreRecommended".to_string(), json!(restore_recommended));
         payload.insert("restoreApplied".to_string(), json!(restore_applied));
         payload.insert(
@@ -1173,11 +1197,13 @@ mod imp {
             json!(before_fg != after_fg),
         );
         payload.insert("boundsChanged".to_string(), json!(bounds_changed));
-        payload.insert(
-            "before".to_string(),
-            Value::Object(state_snapshot(before_rect, was_minimized)),
-        );
+        if same_owner {
+            payload.insert("before".into(), Value::Object(state_snapshot(before_rect, was_minimized)));
+        } else {
+            payload.insert("maximizedBefore".into(), Value::Null);
+        }
         if same_owner && let Some(after) = after {
+            payload.insert("maximizedAfter".into(), after.get("maximized").cloned().unwrap_or(Value::Null));
             payload.insert("after".to_string(), Value::Object(after));
         }
         complete_window_action(payload, restore_recommended, restored, same_owner)
@@ -1290,6 +1316,27 @@ mod imp {
                     assert_eq!(result["verified"], true);
                     assert_eq!(result["dispatched"], dispatched);
                 }
+            }
+        }
+
+        #[test]
+        fn restore_normal_requires_known_non_minimized_and_non_maximized_readback() {
+            for minimized in [json!(false), json!(true), Value::Null] {
+                for maximized in [json!(false), json!(true), Value::Null] {
+                    let after = json!({"minimized":minimized,"maximized":maximized});
+                    let after = after.as_object().unwrap();
+                    assert_eq!(restore_state_satisfied(Some(after), false), minimized == false);
+                    assert_eq!(restore_state_satisfied(Some(after), true), minimized == false && maximized == false);
+                }
+            }
+            assert!(!restore_state_satisfied(None, false));
+            assert!(!restore_state_satisfied(None, true));
+            assert!(!restore_state_satisfied(Some(&JsonObject::new()), true));
+            for dispatched in [false, true] {
+                let error = complete_window_action(action_payload("restore", "fixture"), dispatched, true, false).unwrap_err();
+                assert_eq!(error.payload["dispatched"], dispatched);
+                assert_eq!(error.payload["verified"], false);
+                assert_eq!(error.payload["windowIdentityMatched"], false);
             }
         }
 
@@ -1871,7 +1918,7 @@ pub use imp::{
     hash_handle_from_hwnd, hwnd_raw, is_window_minimized, wake_minimized_window_background,
     wake_window_by_hash_background, window_active, window_focus, window_info,
     window_isolation_inspect, window_list, window_list_by_hash, window_rect,
-    window_restore, window_title,
+    window_restore, window_restore_with_options, window_title,
 };
 
 #[cfg(not(windows))]
@@ -1926,7 +1973,14 @@ pub fn window_focus(
 
 #[cfg(not(windows))]
 pub fn window_restore(
-    _window_handle_hash: &str,
+    window_handle_hash: &str,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    window_restore_with_options(window_handle_hash, false)
+}
+
+#[cfg(not(windows))]
+pub fn window_restore_with_options(
+    _window_handle_hash: &str, _restore_maximized: bool,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     Err(crate::providers::ProviderError::unavailable(
         "Win32 window provider is only available on Windows.",

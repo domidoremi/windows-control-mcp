@@ -908,6 +908,10 @@ impl Runtime {
             "windowHandleHash",
             "restoreRecommended",
             "restoreApplied",
+            "restoreMaximized",
+            "maximizedBefore",
+            "maximizedAfter",
+            "windowIdentityMatched",
             "foregroundChanged",
             "boundsChanged",
             "pointerMoved",
@@ -1787,6 +1791,21 @@ mod tests {
             let response = rt.windows_provider_failure(&tool, now_ms(), &err, "Check the foreground window.");
             assert_eq!(response["error"]["recoverable"], false);
             assert_eq!(response["evidence"].get("keyboardForegroundMatched"), Some(&matched));
+        }
+    }
+
+    #[test]
+    fn restore_receipts_keep_requested_mode_and_identity_bound_maximized_state() {
+        let rt = Runtime::new(RuntimeEnv::new());
+        for after in [json!(false), Value::Null] {
+            let receipt = json!({"action":"restore", "restoreMaximized":true,
+                "restoreRecommended":true, "restoreApplied":after == false,
+                "maximizedBefore":true, "maximizedAfter":after,
+                "windowIdentityMatched":after == false, "dispatched":true, "verified":after == false});
+            let evidence = rt.intrusive_action_evidence(receipt.as_object().unwrap());
+            for (key, value) in receipt.as_object().unwrap() {
+                assert_eq!(evidence.get(key), Some(value), "{key}");
+            }
         }
     }
 

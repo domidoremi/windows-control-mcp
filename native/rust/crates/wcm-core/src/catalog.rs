@@ -1386,7 +1386,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "window.restore",
             title: "Restore Window",
-            description: "Restore a minimized top-level window through the Rust Win32 provider; intrusive and hidden by default.",
+            description: "Restore a minimized top-level window through the Rust Win32 provider; restoreMaximized=true explicitly requests normal (not minimized or maximized) state. May change foreground and layout; intrusive and hidden by default. No automatic retry or input fallback.",
             capability: "window.restore",
             provider: "windows-rust",
             risk: ToolRisk::Intrusive,
@@ -1395,6 +1395,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             input_schema: object_schema(
                 json!({
                     "windowHandleHash": { "type": "string" },
+                    "restoreMaximized": { "type": "boolean", "default": false, "description": "False preserves minimized-only restoration, including a maximized restore destination. True requests normal state with at most one ShowWindow call and independent identity-bound readback; normal windows are no-ops. ShowWindow previous-visibility return is not success acknowledgement. Confirm minimized=false and maximized=false before window.setBounds. Workflow replay does not repeat restoration." },
                     "acknowledgeIntrusive": { "type": "boolean" },
                     "expectedImpact": expected_impact_schema(),
                     "reason": { "type": "string" }

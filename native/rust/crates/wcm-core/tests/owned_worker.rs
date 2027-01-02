@@ -1995,6 +1995,7 @@ mod windows_test {
         let reader = thread::spawn(move || {
             use windows::Win32::UI::WindowsAndMessaging::{
                 GetGUIThreadInfo, GetWindowRect, GUITHREADINFO, GW_HWNDPREV, GW_HWNDNEXT,
+                IsIconic, IsZoomed, SW_MAXIMIZE,
             };
             let desk = HDESK(raw_desktop as *mut _);
             unsafe { SetThreadDesktop(desk) }.unwrap();
@@ -2034,6 +2035,7 @@ mod windows_test {
             let mut env = RuntimeEnv::new();
             env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
             env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT".into(), "0".into());
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_WINDOW_RESTORE".into(), "1".into());
             let runtime = Runtime::new(env);
             let set = |bounds: Value, no_op: bool| {
                 let mut arguments = bounds.clone();
@@ -2193,6 +2195,126 @@ mod windows_test {
                     assert_eq!(stable_state(), stable);
                 }
             }
+            // State-changing calls below stay on this fixture's non-input
+            // desktop. Restoration can change that desktop's focus and Z-order,
+            // so only each subsequent geometry operation requires a stable state.
+            let window_state = || {
+                let mut observed_pid = 0;
+                assert_eq!(unsafe { GetWindowThreadProcessId(hwnd, Some(&mut observed_pid)) }, owner_thread);
+                assert_eq!(observed_pid, fixture_pid);
+                (unsafe { IsIconic(hwnd) }.as_bool(), unsafe { IsZoomed(hwnd) }.as_bool())
+            };
+            let prepare_state = |command, minimized: bool, maximized: Option<bool>| {
+                let _ = unsafe { ShowWindow(hwnd, command) };
+                let deadline = Instant::now() + Duration::from_secs(1);
+                loop {
+                    let observed = window_state();
+                    if observed.0 == minimized && maximized.is_none_or(|value| observed.1 == value) {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "Fixture state setup did not converge: {observed:?}");
+                    thread::sleep(Duration::from_millis(10));
+                }
+            };
+            let restore_arguments = |restore_maximized: Option<bool>| {
+                let mut arguments = json!({
+                    "windowHandleHash":hash, "acknowledgeIntrusive":true,
+                    "reason":"Restore only the self-owned non-input desktop fixture.",
+                    "expectedImpact":["windowMayRestore"]
+                });
+                if let Some(value) = restore_maximized { arguments["restoreMaximized"] = json!(value); }
+                arguments
+            };
+            let check_restore = |result: &Value, dispatched: bool, maximized: bool, restore_maximized: bool| {
+                assert_eq!(result["ok"], true, "{result}");
+                for observed in [&result["data"]["action"], &result["evidence"]] {
+                    assert_eq!(observed["restoreMaximized"], restore_maximized, "{result}");
+                    assert_eq!(observed["restoreRecommended"], dispatched, "{result}");
+                    assert_eq!(observed["restoreApplied"], dispatched, "{result}");
+                    assert_eq!(observed["dispatched"], dispatched, "{result}");
+                    assert_eq!(observed["verified"], true, "{result}");
+                    assert_eq!(observed["maximizedAfter"], maximized, "{result}");
+                    assert_eq!(observed["windowIdentityMatched"], true, "{result}");
+                }
+                assert_eq!(result["data"]["action"]["after"]["minimized"], false);
+                assert_eq!(window_state(), (false, maximized));
+            };
+            let restore = |restore_maximized: Option<bool>, dispatched: bool, maximized: bool| {
+                let maximized_before = window_state().1;
+                let result = Value::Object(runtime.run_tool("window.restore", &restore_arguments(restore_maximized)));
+                check_restore(&result, dispatched, maximized, restore_maximized.unwrap_or(false));
+                assert_eq!(result["data"]["action"]["maximizedBefore"], maximized_before);
+                assert_eq!(result["evidence"]["maximizedBefore"], maximized_before);
+                result
+            };
+            let layout_after_restore = |expected: Value| {
+                // Use integral, scale-aligned fixture geometry. An unaware owner
+                // can quantize odd physical positions; the tool must still reject
+                // that mismatch rather than relaxing its exact-readback contract.
+                let stable_after_restore = stable_state();
+                let mut arguments = expected.clone();
+                arguments["windowHandleHash"] = json!(hash);
+                let result = runtime.run_tool("window.setBounds", &arguments);
+                assert_eq!(result["ok"], true, "{result:?}");
+                assert_eq!(result["evidence"]["boundsVerified"], true, "{result:?}");
+                assert_eq!(result["evidence"]["targetIdentityMatched"], true);
+                assert_eq!(rect(), expected);
+                assert_eq!(stable_state(), stable_after_restore);
+                assert_eq!(window_state(), (false, false));
+            };
+            assert_eq!(window_state(), (false, false));
+            restore(Some(false), false, false);
+            restore(Some(true), false, false);
+            prepare_state(SW_MAXIMIZE, false, Some(true));
+            restore(None, false, true);
+            restore(Some(true), true, false);
+            layout_after_restore(json!({"left":240,"top":260,"width":800,"height":600}));
+            prepare_state(SW_MINIMIZE, true, None);
+            restore(None, true, false);
+            prepare_state(SW_MAXIMIZE, false, Some(true));
+            prepare_state(SW_MINIMIZE, true, None);
+            restore(Some(true), true, false);
+            layout_after_restore(json!({"left":280,"top":300,"width":820,"height":620}));
+
+            let restore_workflow = json!({
+                "idempotencyKey":"owned-window-restore-normal",
+                "steps":[{"tool":"window.restore","arguments":restore_arguments(Some(true))}]
+            });
+            prepare_state(SW_MAXIMIZE, false, Some(true));
+            let restored = runtime.run_tool("workflow.run", &restore_workflow);
+            assert_eq!(restored["ok"], true, "{restored:?}");
+            assert_eq!(restored["evidence"]["stepsRun"], 1);
+            assert_eq!(restored["evidence"]["stepReceipts"]["0"]["result"]["evidence"]["restoreApplied"], true);
+            assert_eq!(window_state(), (false, false));
+            prepare_state(SW_MAXIMIZE, false, Some(true));
+            let replay = runtime.run_tool("workflow.run", &restore_workflow);
+            assert_eq!(replay["ok"], true, "{replay:?}");
+            assert_eq!(replay["data"]["replayed"], true);
+            assert_eq!(replay["evidence"]["stepsRun"], 0);
+            assert_eq!(replay["evidence"]["dispatched"], false);
+            assert!(replay["evidence"].get("stepReceipts").is_none());
+            assert_eq!(window_state(), (false, true));
+
+            let mut failed_restore_workflow = restore_workflow.clone();
+            failed_restore_workflow["idempotencyKey"] = json!("owned-window-restore-normal-failed");
+            failed_restore_workflow["steps"].as_array_mut().unwrap().push(json!({
+                "tool":"target.read","arguments":{"targetId":"missing"}
+            }));
+            let failed = runtime.run_tool("workflow.run", &failed_restore_workflow);
+            assert_eq!(failed["ok"], false, "{failed:?}");
+            assert_eq!(failed["evidence"]["stepsRun"], 2);
+            assert_eq!(failed["evidence"]["failedStepIndex"], 1);
+            assert_eq!(failed["error"]["recoverable"], false);
+            assert_eq!(failed["evidence"]["stepReceipts"]["0"]["result"]["evidence"]["restoreApplied"], true);
+            assert_eq!(window_state(), (false, false));
+            prepare_state(SW_MAXIMIZE, false, Some(true));
+            let refused = runtime.run_tool("workflow.run", &failed_restore_workflow);
+            assert_eq!(refused["ok"], false, "{refused:?}");
+            assert_eq!(refused["error"]["code"], "observation_cancelled");
+            assert_eq!(refused["evidence"]["stepsRun"], 0);
+            assert_eq!(refused["evidence"]["dispatched"], false);
+            assert_eq!(window_state(), (false, true));
+            restore(Some(true), true, false);
         });
         let outcome = reader.join();
         desktop.close();
@@ -2206,9 +2328,13 @@ mod windows_test {
         assert_eq!(before.cursor.zip(after.cursor).map(|(a,b)| a == b), Some(true));
         println!("window-bounds={}", json!({"windowBoundsIndependentWin32Readback":true,"windowMonitorIndependentWin32Readback":true,
             "windowBoundsNoopSkippedDispatch":true,"windowBoundsWorkflowReplaySkippedDispatch":true,
-            "windowBoundsFailedWorkflowReplaySkippedDispatch":true,"zOrderPreserved":true,
+            "windowBoundsFailedWorkflowReplaySkippedDispatch":true,"windowBoundsZOrderPreserved":true,
             "windowBoundsListAndWaitBindingsVerified":true,"windowBoundsNonuniqueBindingsStoppedAtSource":true,
-            "focusPreserved":true,"selectionPreserved":true,"foregroundPreserved":true,
+            "windowRestoreNormalNoopSkippedDispatch":true,"windowRestoreDefaultPreservedMaximized":true,
+            "windowRestoreMaximizedToNormal":true,"windowRestoreMinimizedToNormal":true,
+            "windowRestoreMinimizedMaximizedToNormal":true,"windowRestoreThenBoundsVerified":true,
+            "windowRestoreWorkflowReplaySkippedDispatch":true,"windowRestoreFailedWorkflowReplaySkippedDispatch":true,
+            "windowBoundsFocusPreserved":true,"windowBoundsSelectionPreserved":true,"foregroundPreserved":true,
             "cursorPreserved":true,"cleanupVerified":true}));
     }
 

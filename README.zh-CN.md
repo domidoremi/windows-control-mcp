@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.95.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.96.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -212,6 +212,8 @@ UIA 客户端在访问控件前禁用并确认 `AutoSetFocus`。客户端创建�
 `target.list` 还返回 `SelectionItem.IsSelected` 的 `isSelected` 快照，不执行选择。可用 `{"windowHandleHash":"<windowHandleHash>","controlType":"TabItem","isSelected":true,"evidenceLevel":"standard"}` 查找已选中的标签页。`false` 仅匹配已知未选中的项；不支持或不可读的状态仍为 `null`，不视为 false。选择、启用和离屏筛选均在分页前执行；候选项的所需状态未知时以 `state_unknown` 停止本页，不返回续页。
 
 ## 设置窗口位置和尺寸
+
+布局最大化窗口前，先用 `WINDOWS_CONTROL_MCP_ENABLE_WINDOW_RESTORE=1` 启用默认隐藏的侵入式工具，再显式调用 `window.restore`：`{"windowHandleHash":"<windowHandleHash>","restoreMaximized":true,"acknowledgeIntrusive":true,"expectedImpact":["windowMayRestore"],"reason":"将选定窗口恢复普通状态后布局"}`。省略或传 false 保留仅解除最小化的行为，不解除最大化；true 请求普通状态，也适用于从最大化状态最小化的窗口。已普通状态时不派发。最多调用一次 `ShowWindow`，再对同一 HWND／线程／进程独立读回；API 返回的此前可见性不代表成功确认。检查 `verified`、`windowIdentityMatched`、`restoreApplied`、`maximizedBefore` 和 `maximizedAfter`；true 请求成功须同时非最小化、非最大化。恢复可能改变前台与布局，同步调用不保证硬取消，不增加输入回退或自动重试。读回或身份失败保留派发证据，不把状态归属于另一 owner。工作流重放不再次恢复。`window.setBounds` 不隐式恢复窗口。
 
 `window.list` 与 `window.active` 的实时窗口行包含 `monitor`。`monitor.available=true` 时，`bounds` 返回相交面积最大或最近的显示器矩形，`workArea` 返回扣除任务栏等保留区域的工作区，`primary` 标识主显示器；坐标均为物理屏幕像素，原点可为负数。可据此选择 `window.setBounds` 参数。窗口离屏时选择最近显示器，最小化时按最小化前的矩形选择。这些字段是实时采样，不预留布局，也不保证窗口尺寸适配。显示器或 DPI 查询失败时返回 `available=false`、空矩形和固定 `reason`，不伪造主屏尺寸，也不使其他可读的窗口字段失效。
 

@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.95.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.96.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -212,6 +212,8 @@ UIA クライアントはコントロールへのアクセス前に `AutoSetFocu
 `target.list` は選択操作をせず、`SelectionItem.IsSelected` の `isSelected` も返します。`{"windowHandleHash":"<windowHandleHash>","controlType":"TabItem","isSelected":true,"evidenceLevel":"standard"}` で選択済みタブを検索できます。`false` は未選択と確認できた項目のみを対象とし、未対応・取得不能は `null` のままです。選択・有効・画面外フィルターはページ分割前に適用され、必要な状態が不明な候補では `state_unknown` でページを終了し、継続位置を返しません。
 
 ## ウィンドウの位置とサイズを設定する
+
+最大化ウィンドウを配置する前に、`WINDOWS_CONTROL_MCP_ENABLE_WINDOW_RESTORE=1` で既定で非表示の intrusive ツールを有効にし、`window.restore` に `{"windowHandleHash":"<windowHandleHash>","restoreMaximized":true,"acknowledgeIntrusive":true,"expectedImpact":["windowMayRestore"],"reason":"選択ウィンドウを通常状態に戻して配置する"}` を渡します。省略または false は最小化のみ解除し、最大化を維持します。true は最大化から最小化した場合も通常状態を要求し、既に通常なら派発しません。`ShowWindow` は最大 1 回で、同じ HWND・スレッド・プロセスの状態を独立して再読します。戻り値は以前の可視性であり成功確認ではありません。`verified`、`windowIdentityMatched`、`restoreApplied`、`maximizedBefore`、`maximizedAfter` を確認します。true の成功には最小化・最大化が共に false である必要があります。前景と配置が変わる場合があり、同期呼び出しの強制キャンセルは保証しません。入力フォールバックや自動再試行は行いません。再読・同一性の失敗では派発証拠を保持し、別 owner に状態を帰属させません。ワークフローのリプレイは再度復元しません。`window.setBounds` は暗黙に復元しません。
 
 `window.list` と `window.active` の各ライブ行は `monitor` を含みます。`monitor.available=true` の場合、`bounds` は最大交差領域または最も近いディスプレイの矩形、`workArea` はタスクバー等の予約領域を除く作業領域、`primary` はプライマリ表示を返します。座標は負の原点も許容する物理画面ピクセルです。`window.setBounds` の引数選択に利用できます。画面外では最寄りを、最小化中は最小化前の矩形で選択します。値はライブ標本であり、配置の予約やサイズ適合を保証しません。モニターまたは DPI 読み取り失敗では `available=false`、null の矩形と固定 `reason` を返し、主画面の寸法を推測しません。他の読み取り可能なウィンドウ情報は保持します。
 
