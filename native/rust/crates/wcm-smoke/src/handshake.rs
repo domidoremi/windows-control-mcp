@@ -1,9 +1,77 @@
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use wcm_dev::checks::{ClientConfigOptions, check_client_config};
 
 use crate::mcp_client::McpStdioClient;
 use crate::suites::{CoreSmokeOptions, SmokeReport, SmokeStep, initialized_server_info};
+
+/// Select a standalone server using the static client check, then probe it independently.
+/// Client environment, working directory and third-party launch behavior are not reproduced.
+pub fn run_client_handshake_smoke(options: ClientConfigOptions) -> Result<SmokeReport, String> {
+    run_client_handshake_with(options, run_handshake_smoke)
+}
+
+fn run_client_handshake_with(
+    options: ClientConfigOptions,
+    probe: impl FnOnce(CoreSmokeOptions) -> Result<SmokeReport, String>,
+) -> Result<SmokeReport, String> {
+    let started = Instant::now();
+    // Require an explicit config for library callers too. A missing CLI flag must
+    // not discover a user's real client configuration and start its entrypoint.
+    if options.config_path.as_ref().is_none_or(|path| path.as_os_str().is_empty()) {
+        return Err("client-handshake requires --config-path pointing to a client TOML or JSON file".into());
+    }
+    let checked = check_client_config(options);
+    // The checker emits no arguments for its standalone EXE spec, and a fixed
+    // cargo-run argument list for its source spec. Its runtime label is shared.
+    let standalone = checked.args.is_empty();
+    let eligible = checked.ok && standalone;
+    let config_duration = started.elapsed().as_millis();
+    let mut detail = json!({
+        "configurationValid":checked.ok, "configStatus":checked.config_status,
+        "configPath":checked.config_path, "runtime":checked.runtime,
+        "entrypointMode":if standalone { "standalone" } else { "cargo" },
+        "issueCodes":checked.issues.iter().map(|issue| issue.code.as_str()).collect::<Vec<_>>(),
+        "stdioProbeAttempted":false, "stdioProbePassed":false,
+        "realClientVerified":false, "clientEnvironmentApplied":false, "toolsCalled":0
+    });
+    if !eligible {
+        detail["probeBlockedReason"] = json!(if checked.ok {
+            "standalone_binary_required"
+        } else { "client_configuration_invalid" });
+    }
+    let mut passed = false;
+    let mut steps = Vec::new();
+    if eligible {
+        let probe_started = Instant::now();
+        detail["stdioProbeAttempted"] = json!(true);
+        // Use only the checker-selected absolute EXE. Never execute an arbitrary
+        // config command, build via Cargo or copy the client's environment values.
+        match probe(CoreSmokeOptions {
+            root: Some(checked.project_root.into()), server_bin: Some(checked.command.clone().into()),
+        }) {
+            Ok(handshake) => {
+                passed = handshake.ok;
+                detail["stdioProbePassed"] = json!(handshake.ok);
+                steps.extend(handshake.steps);
+            }
+            Err(error) => steps.push(SmokeStep {
+                name: "client.stdio".into(), ok: false,
+                duration_ms: probe_started.elapsed().as_millis(),
+                detail: Some(json!({"error":error})),
+            }),
+        }
+    }
+    steps.insert(0, SmokeStep {
+        name: "client.entrypoint".into(), ok: eligible,
+        duration_ms: config_duration, detail: Some(detail),
+    });
+    Ok(SmokeReport {
+        ok: passed, suite: "client-handshake".into(), server: checked.command,
+        duration_ms: started.elapsed().as_millis(), step_count: steps.len(), steps,
+    })
+}
 
 /// Check an already built server without issuing tools/call or inspecting the desktop.
 pub fn run_handshake_smoke(options: CoreSmokeOptions) -> Result<SmokeReport, String> {
@@ -20,6 +88,7 @@ pub fn run_handshake_smoke(options: CoreSmokeOptions) -> Result<SmokeReport, Str
         options.server_bin.as_deref(),
         &[
             ("WINDOWS_CONTROL_MCP_PROFILE", "manual"),
+            ("WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO", "0"),
             ("WINDOWS_CONTROL_MCP_ENABLE_AUDIT", "0"),
         ],
         Duration::from_secs(5),
@@ -120,6 +189,90 @@ fn tool_count(response: &Value) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_handshake_requires_an_explicit_config_before_any_probe() {
+        let error = run_client_handshake_with(ClientConfigOptions::default(), |_| {
+            panic!("missing config must not start a probe")
+        }).unwrap_err();
+        assert!(error.contains("--config-path"));
+    }
+
+    #[test]
+    fn client_handshake_selects_only_statically_valid_standalone_entries() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("wcm-client-handshake-{}", wcm_core::trace_id()));
+        fs::create_dir(&root).unwrap();
+        let binary = root.join("server ' $ fixture.exe");
+        let config = root.join("client.json");
+        fs::write(&binary, b"nonempty synthetic binary").unwrap();
+        let options = || ClientConfigOptions {
+            root: Some(root.clone()), config_path: Some(config.clone()),
+            entrypoint_path: Some(binary.clone()), ..Default::default()
+        };
+        for entry in [json!({"command":"other.exe","args":[]}),
+            json!({"command":binary,"args":[],"env":{"CUSTOM":42}}),
+            json!({"command":binary,"args":[],"env":{"WINDOWS_CONTROL_MCP_PROFILE":"invalid"}})] {
+            fs::write(&config, json!({"mcpServers":{"windows-control-mcp":entry}}).to_string()).unwrap();
+            let result = run_client_handshake_with(options(), |_| panic!("invalid entry must not be executed")).unwrap();
+            assert!(!result.ok);
+            let detail = result.steps[0].detail.as_ref().unwrap();
+            assert_eq!(detail["configurationValid"], false);
+            assert_eq!(detail["stdioProbeAttempted"], false);
+            assert_eq!(detail["probeBlockedReason"], "client_configuration_invalid");
+        }
+        fs::write(&config, json!({"mcpServers":{"windows-control-mcp":{
+            "command":binary,"args":["--stdio"],"env":{"CUSTOM":"private-config-value"}
+        }}}).to_string()).unwrap();
+        let result = run_client_handshake_with(options(), |selected| {
+            assert_eq!(selected.server_bin, Some(binary.clone()));
+            assert_eq!(selected.root, Some(root.clone()));
+            Err("controlled spawn failure".into())
+        }).unwrap();
+        assert!(!result.ok);
+        let detail = result.steps[0].detail.as_ref().unwrap();
+        assert_eq!(detail["configurationValid"], true);
+        assert_eq!(detail["stdioProbeAttempted"], true);
+        assert_eq!(detail["stdioProbePassed"], false);
+        assert_eq!(detail["realClientVerified"], false);
+        assert_eq!(result.steps[1].detail.as_ref().unwrap()["error"], "controlled spawn failure");
+        assert!(!serde_json::to_string(&result).unwrap().contains("private-config-value"));
+        fs::remove_file(config).unwrap();
+        fs::remove_file(binary).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn client_handshake_never_builds_a_cargo_entry() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("wcm-client-cargo-{}", wcm_core::trace_id()));
+        let entry = root.join("native/rust/crates/wcm-mcp/src/main.rs");
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(&entry, "fn main() { serve(); }").unwrap();
+        fs::write(root.join("native/rust/Cargo.toml"), "[workspace]").unwrap();
+        let paths = wcm_dev::client_entry::resolve_paths(Some(&root), None).unwrap();
+        let spec = wcm_dev::client_entry::command_spec(&paths);
+        let config = root.join("client.json");
+        fs::write(&config, json!({"mcpServers":{"windows-control-mcp":{
+            "command":spec.command,"args":spec.args
+        }}}).to_string()).unwrap();
+        let result = run_client_handshake_with(ClientConfigOptions {
+            root: Some(root.clone()), config_path: Some(config.clone()), ..Default::default()
+        }, |_| panic!("Cargo entries must not build or execute")).unwrap();
+        assert!(!result.ok);
+        let detail = result.steps[0].detail.as_ref().unwrap();
+        assert_eq!(detail["entrypointMode"], "cargo");
+        assert_eq!(detail["stdioProbeAttempted"], false);
+        if detail["configurationValid"] == true {
+            assert_eq!(detail["probeBlockedReason"], "standalone_binary_required");
+        }
+        fs::remove_file(config).unwrap();
+        fs::remove_file(entry).unwrap();
+        fs::remove_file(root.join("native/rust/Cargo.toml")).unwrap();
+        for suffix in ["native/rust/crates/wcm-mcp/src", "native/rust/crates/wcm-mcp", "native/rust/crates", "native/rust", "native", ""] {
+            fs::remove_dir(root.join(suffix)).unwrap();
+        }
+    }
 
     #[test]
     fn handshake_requires_normal_zero_exit_even_when_cleanup_completed() {

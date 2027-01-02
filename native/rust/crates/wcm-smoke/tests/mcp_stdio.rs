@@ -95,7 +95,10 @@ fn fixture(mode: &str) {
     if mode.starts_with("handshake-") {
         writeln!(io::stderr(), "handshake diagnostic marker").unwrap();
         assert_eq!(env::var("WINDOWS_CONTROL_MCP_PROFILE").unwrap(), "manual");
+        assert_eq!(env::var("WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO").unwrap(), "0");
         assert_eq!(env::var("WINDOWS_CONTROL_MCP_ENABLE_AUDIT").unwrap(), "0");
+        assert!(env::var_os("WCM_CLIENT_CONFIG_PRIVATE").is_none());
+        if mode == "handshake-silent" { thread::sleep(FIXTURE_LIFETIME); return; }
         for (method, mut result) in [
             ("initialize", json!({"protocolVersion":"2025-03-26", "capabilities":{},
                 "serverInfo":{"name":"windows-control-mcp-native-rust", "version":"fixture-version"}})),
@@ -411,6 +414,7 @@ fn handshake_case(mode: &str) {
         .env(FIXTURE_MODE_ENV, mode)
         // The handshake must override these values for its server child only.
         .env("WINDOWS_CONTROL_MCP_PROFILE", "input-auto")
+        .env("WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO", "1")
         .env("WINDOWS_CONTROL_MCP_ENABLE_AUDIT", "1")
         .output().unwrap();
     if mode == "handshake-success" {
@@ -449,6 +453,60 @@ fn handshake_case(mode: &str) {
     }
 }
 
+fn client_handshake_case(mode: &str, toml: bool) {
+    use std::fs;
+    let root = env::temp_dir().join(format!("wcm-client ' $ handshake-{}", wcm_core::trace_id()));
+    fs::create_dir(&root).unwrap();
+    let binary = root.join("server ' $.exe");
+    fs::copy(env::current_exe().unwrap(), &binary).unwrap();
+    let config = root.join(if toml { "client.toml" } else { "client.json" });
+    let original = if toml {
+        format!("[mcp_servers.windows-control-mcp]\ncommand = {}\nargs = ['--stdio']\n[mcp_servers.windows-control-mcp.env]\nWCM_CLIENT_CONFIG_PRIVATE = 'private-config-value'\nWINDOWS_CONTROL_MCP_PROFILE = 'input-auto'\n", json!(binary))
+    } else {
+        json!({"mcpServers":{"windows-control-mcp":{"command":binary,"args":[],
+            "env":{"WCM_CLIENT_CONFIG_PRIVATE":"private-config-value", "WINDOWS_CONTROL_MCP_PROFILE":"input-auto"}}}}).to_string()
+    };
+    fs::write(&config, &original).unwrap();
+    let started = Instant::now();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_windows-control-smoke"))
+        .args(["client-handshake", "--config-path"]).arg(&config)
+        .arg("--entrypoint-path").arg(&binary).arg("--root").arg(&root)
+        .env(FIXTURE_MODE_ENV, mode)
+        .env("WINDOWS_CONTROL_MCP_PROFILE", "input-auto")
+        .env("WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO", "1")
+        .env("WINDOWS_CONTROL_MCP_ENABLE_AUDIT", "1")
+        .output().unwrap();
+    assert!(started.elapsed() <= Duration::from_secs(5) * 3 + CLEANUP_BUDGET + SCHEDULING_ALLOWANCE);
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error|
+        panic!("client handshake JSON: {error}; stderr={}", String::from_utf8_lossy(&output.stderr)));
+    let detail = &report["steps"][0]["detail"];
+    assert_eq!(detail["configurationValid"], true, "{report}");
+    assert_eq!(detail["stdioProbeAttempted"], true);
+    assert_eq!(detail["stdioProbePassed"], mode == "handshake-success", "{mode}: {report}");
+    assert_eq!(detail["clientEnvironmentApplied"], false);
+    assert_eq!(detail["realClientVerified"], false);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("private-config-value"));
+    if mode == "handshake-success" {
+        assert!(output.status.success(), "{report}");
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["stepCount"], 5);
+        assert_eq!(report["steps"][3]["detail"], json!({"toolCount":1,"toolsCalled":0}));
+        assert_cleanup(&report["steps"][4]["detail"]);
+        assert_eq!(report["steps"][4]["detail"]["serverTerminationAttempted"], false);
+    } else {
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(report["ok"], false);
+        let error = report["steps"][1]["detail"]["error"].as_str().unwrap();
+        let cleanup = cleanup_from_timeout(error);
+        assert_cleanup(&cleanup);
+    }
+    fs::remove_file(config).unwrap();
+    fs::remove_file(binary).unwrap();
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "no backup or other client files");
+    fs::remove_dir(root).unwrap();
+}
+
 fn core_failure_case(mode: &str) {
     let started = Instant::now();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_windows-control-smoke"))
@@ -477,6 +535,10 @@ fn core_failure_case(mode: &str) {
 }
 
 fn acceptance() {
+    for mode in ["handshake-success", "handshake-nonzero", "handshake-lingering", "handshake-invalid", "handshake-silent"] {
+        client_handshake_case(mode, false);
+    }
+    client_handshake_case("handshake-success", true);
     for mode in ["core-invalid", "core-error", "core-lingering"] { core_failure_case(mode); }
     for mode in ["handshake-success", "handshake-nonzero", "handshake-lingering", "handshake-invalid"] {
         handshake_case(mode);
@@ -497,6 +559,6 @@ fn acceptance() {
     for mode in failures {
         failed_case(mode);
     }
-    let cases = failures.len() + handshakes.len() + 11;
+    let cases = failures.len() + handshakes.len() + 17;
     eprintln!("MCP stdio lifecycle acceptance passed ({cases} cases).");
 }

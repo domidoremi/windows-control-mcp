@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.88.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.89.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -103,6 +103,16 @@ JSON 修复建议使用当前实际 `windows-control-dev` 可执行文件及 Pow
 stdio 请求失败或异常关闭时，smoke 诊断中的 serverStderr 保留本次子进程 stderr 最后 8 KiB 原始字节、累计及保留字节数、截断标记和读取完成状态；非 UTF-8 字节用替换字符显示。独立读取线程持续排空 stderr，不混入 stdout，也不延长请求及清理期限。正常成功报告不输出日志。core 模式的 Cargo 回退错误也适用。子进程 stderr 可能包含应用输出，分享失败报告前必须检查并脱敏。
 
 core smoke 的响应通过传输校验但未通过内容校验（例如服务端身份不符或工具元数据缺失）时，同样关闭子进程并附带清理结果及 stderr 诊断。原始校验错误保留，不继续执行后续检查。
+
+从已检查的客户端配置中选择独立 EXE，无需再次填写服务程序路径：
+
+~~~powershell
+./native/rust/target/debug/windows-control-dev.exe smoke-run client-handshake --config-path '<client-config-path>'
+~~~
+
+该命令必须显式指定 JSON/TOML 配置路径，先执行与 client-config-check 相同的静态检查。无效、禁用或不匹配的条目不启动探测。自动识别项目 debug/release EXE；自定义位置需要 --entrypoint-path。Cargo 条目返回 standalone_binary_required，不构建或启动 Cargo。运行前必须构建 smoke 程序；与其他 smoke-run 命令相同，缺少同目录程序时 dev 包装器仍可通过 Cargo 构建 smoke 本身。
+
+client.entrypoint 步骤分别报告 configurationValid、stdioProbeAttempted、stdioProbePassed。有效独立入口运行相同的四步握手，总计五个报告步骤。子进程使用 manual，并禁用 trusted full-auto 覆盖及审计。配置中的环境值不应用、不进入报告；其余环境继承当前进程，不重现第三方客户端的环境、工作目录或启动行为，realClientVerified 始终为 false。不调用工具、不修改配置、不创建备份。静态检查或探测失败返回退出码 1，CLI 参数错误返回 2。原 client-config-check 默认行为保持纯静态，不启动进程。
 
 ## 捕获与观察
 

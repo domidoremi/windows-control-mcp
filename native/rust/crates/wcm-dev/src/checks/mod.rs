@@ -210,7 +210,7 @@ pub fn run_smoke_command(root: Option<&Path>, smoke_args: &[String]) -> Result<i
 fn smoke_args_with_default_root(args: &[String], root: &Path) -> Vec<String> {
     let mut forwarded = args.to_vec();
     if args.first().is_some_and(|command| matches!(command.as_str(),
-        "core" | "handshake" | "install-rollback" | "win32-fixture" | "charmap" | "agent-lifecycle"))
+        "core" | "handshake" | "client-handshake" | "install-rollback" | "win32-fixture" | "charmap" | "agent-lifecycle"))
         && !args.iter().skip(1).any(|arg| arg == "--root")
     {
         // Keep the caller's cwd for relative --server-bin and explicit smoke roots.
@@ -240,6 +240,23 @@ mod tests {
         }
         assert_eq!(env::current_dir().map_err(|err| err.to_string())?, parent);
         Ok(())
+    }
+
+    #[test]
+    fn smoke_run_forwards_client_handshake_default_root_without_changing_config_arguments() {
+        let root = PathBuf::from("C:/selected project");
+        let args = ["client-handshake","--config-path","relative client.toml","--client","codex",
+            "--entrypoint-path","relative server.exe","--expected-profile","manual"]
+            .map(str::to_owned).to_vec();
+        let mut expected = args.clone();
+        expected.extend(["--root".to_owned(),root.to_string_lossy().into_owned()]);
+        assert_eq!(smoke_args_with_default_root(&args,&root),expected);
+        for child_root in [vec!["--root","child project"],vec!["--root"],
+            vec!["--root","first","--root","second"]] {
+            let mut selected = args.clone();
+            selected.extend(child_root.into_iter().map(str::to_owned));
+            assert_eq!(smoke_args_with_default_root(&selected,&root),selected);
+        }
     }
 
     #[test]

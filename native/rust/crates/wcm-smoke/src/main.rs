@@ -6,7 +6,8 @@ use std::process::ExitCode;
 
 use wcm_smoke::charmap_suite::{CharmapScenario, run_charmap_scenario};
 use wcm_smoke::fixture_window::run_fixture_window;
-use wcm_smoke::handshake::run_handshake_smoke;
+use wcm_dev::checks::ClientConfigOptions;
+use wcm_smoke::handshake::{run_client_handshake_smoke, run_handshake_smoke};
 use wcm_smoke::suites::{
     CoreSmokeOptions, SmokeReport, run_agent_lifecycle_smoke, run_core_smoke,
     run_install_rollback_smoke, run_win32_fixture_smoke, run_win32_fixture_with_budget,
@@ -32,6 +33,7 @@ fn print_json(value: &SmokeReport) -> ExitCode {
 #[derive(Debug, Default)]
 struct SmokeOptions {
     core: CoreSmokeOptions,
+    client_config: ClientConfigOptions,
     scenario: Option<CharmapScenario>,
     budget_ms: Option<u64>,
     title: Option<String>,
@@ -42,6 +44,7 @@ fn parse_options(
     mut args: impl Iterator<Item = String>,
 ) -> Result<SmokeOptions, String> {
     let mut opts = SmokeOptions::default();
+    let mut client_selected = false;
     while let Some(flag) = args.next() {
         let mut value = || {
             args.next()
@@ -49,6 +52,22 @@ fn parse_options(
                 .ok_or_else(|| format!("missing value for {flag}"))
         };
         match (command, flag.as_str()) {
+            ("client-handshake", "--config-path") if opts.client_config.config_path.is_none() => {
+                opts.client_config.config_path = Some(PathBuf::from(value()?));
+            }
+            ("client-handshake", "--root") if opts.client_config.root.is_none() => {
+                opts.client_config.root = Some(PathBuf::from(value()?));
+            }
+            ("client-handshake", "--client") if !client_selected => {
+                opts.client_config.client = value()?.parse()?;
+                client_selected = true;
+            }
+            ("client-handshake", "--entrypoint-path") if opts.client_config.entrypoint_path.is_none() => {
+                opts.client_config.entrypoint_path = Some(PathBuf::from(value()?));
+            }
+            ("client-handshake", "--expected-profile") if opts.client_config.expected_profile.is_none() => {
+                opts.client_config.expected_profile = Some(value()?);
+            }
             (
                 "core" | "handshake" | "install-rollback" | "win32-fixture" | "charmap"
                 | "agent-lifecycle",
@@ -86,6 +105,9 @@ fn parse_options(
     if command == "handshake" && opts.core.server_bin.is_none() {
         return Err("handshake requires --server-bin pointing to an already built server".into());
     }
+    if command == "client-handshake" && opts.client_config.config_path.is_none() {
+        return Err("client-handshake requires an explicit --config-path".into());
+    }
     Ok(opts)
 }
 
@@ -93,6 +115,7 @@ fn print_usage() {
     eprintln!("usage:");
     eprintln!("  windows-control-smoke core [--root <dir>] [--server-bin <path>]");
     eprintln!("  windows-control-smoke handshake [--root <dir>] --server-bin <path>");
+    eprintln!("  windows-control-smoke client-handshake --config-path <path> [--root <dir>] [--client auto|codex] [--entrypoint-path <path>] [--expected-profile <profile>]");
     eprintln!("  windows-control-smoke install-rollback [--root <dir>]");
     eprintln!(
         "  windows-control-smoke win32-fixture [--root <dir>] [--server-bin <path>] [--uia-search-ms <50..5000>]"
@@ -125,6 +148,7 @@ fn run() -> ExitCode {
     let result = match command {
         "core" => run_core_smoke(opts.core),
         "handshake" => run_handshake_smoke(opts.core),
+        "client-handshake" => run_client_handshake_smoke(opts.client_config),
         "install-rollback" => run_install_rollback_smoke(opts.core.root.as_deref()),
         "agent-lifecycle" => run_agent_lifecycle_smoke(opts.core.root.as_deref()),
         "win32-fixture" => match opts.budget_ms {
@@ -171,6 +195,57 @@ mod tests {
 
     fn parse(command: &str, args: &[&str]) -> Result<SmokeOptions, String> {
         parse_options(command, args.iter().copied().map(String::from))
+    }
+
+    #[test]
+    fn client_handshake_cli_requires_explicit_config_and_preserves_selected_options() {
+        assert_eq!(parse("client-handshake", &[]).unwrap_err(),
+            "client-handshake requires an explicit --config-path");
+        let default = parse("client-handshake", &["--config-path", "relative client.json"]).unwrap();
+        assert_eq!(default.client_config.config_path, Some(PathBuf::from("relative client.json")));
+        assert_eq!(default.client_config.client, wcm_dev::checks::ConfigClient::Auto);
+        assert!(default.client_config.root.is_none());
+        assert!(default.client_config.entrypoint_path.is_none());
+        assert!(default.client_config.expected_profile.is_none());
+        assert!(!default.client_config.strict);
+        let options = parse("client-handshake", &[
+            "--config-path", " Team's $client.toml ", "--root", "C:/a root",
+            "--client", "codex", "--entrypoint-path", "relative server.exe",
+            "--expected-profile", "input-auto",
+        ]).unwrap();
+        assert_eq!(options.client_config.config_path, Some(PathBuf::from(" Team's $client.toml ")));
+        assert_eq!(options.client_config.root, Some(PathBuf::from("C:/a root")));
+        assert_eq!(options.client_config.client, wcm_dev::checks::ConfigClient::Codex);
+        assert_eq!(options.client_config.entrypoint_path, Some(PathBuf::from("relative server.exe")));
+        assert_eq!(options.client_config.expected_profile.as_deref(), Some("input-auto"));
+        assert!(options.core.root.is_none() && options.core.server_bin.is_none());
+    }
+
+    #[test]
+    fn client_handshake_cli_rejects_duplicates_missing_values_and_unrelated_options() {
+        for (flag, value) in [
+            ("--config-path","client.json"), ("--root","project"), ("--client","auto"),
+            ("--entrypoint-path","server.exe"), ("--expected-profile","manual"),
+        ] {
+            let prefix = if flag == "--config-path" { vec![] }
+                else { vec!["--config-path","client.json"] };
+            let mut duplicate = prefix.clone();
+            duplicate.extend([flag,value,flag,value]);
+            assert!(parse("client-handshake", &duplicate).unwrap_err().contains("duplicate"));
+            for invalid in [None,Some(""),Some(" \t"),Some("--root"),Some("-h")] {
+                let mut args = prefix.clone();
+                args.push(flag);
+                args.extend(invalid);
+                assert_eq!(parse("client-handshake", &args).unwrap_err(),format!("missing value for {flag}"));
+            }
+        }
+        assert!(parse("client-handshake", &["--config-path","client.json","--client","claude"]).is_err());
+        for flag in ["--server-bin","--scenario","--uia-search-ms","--title","--strict","--apply","--unknown"] {
+            assert!(parse("client-handshake", &["--config-path","client.json",flag,"value"]).is_err());
+        }
+        for command in ["core","handshake","install-rollback","win32-fixture","charmap","agent-lifecycle","fixture-window"] {
+            assert!(parse(command, &["--config-path","client.json"]).is_err());
+        }
     }
 
     #[test]

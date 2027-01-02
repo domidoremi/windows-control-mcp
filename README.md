@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.88.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.89.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -103,6 +103,16 @@ This check does not call tools, inspect windows, create observation sessions or 
 For failed stdio requests or abnormal shutdown, smoke diagnostics include serverStderr: the last 8 KiB of bytes from this child process, observed/retained byte counts, truncation and read-completion state. Non-UTF-8 bytes use replacement characters. A dedicated reader drains stderr without mixing it into stdout or extending the request/cleanup deadlines. Successful normal runs omit the logs. This includes Cargo fallback diagnostics in core mode. Child stderr can contain application output; review and redact it before sharing a failed report.
 
 Core smoke also closes the child and includes cleanup and stderr diagnostics when a response passes transport checks but fails a content check, such as an unexpected server identity or missing tool metadata. It preserves the original check error and does not continue to later checks.
+
+To select the standalone EXE from a checked client configuration instead of repeating its path:
+
+~~~powershell
+./native/rust/target/debug/windows-control-dev.exe smoke-run client-handshake --config-path '<client-config-path>'
+~~~
+
+This command requires an explicit JSON/TOML configuration path. It first runs the same static checks as client-config-check. Invalid, disabled or mismatched entries never start a probe. Project debug/release EXEs are recognized automatically; custom locations require --entrypoint-path. Cargo entries return standalone_binary_required without building or launching Cargo. Build the smoke executable first; the dev wrapper can otherwise build its sibling through Cargo, as with other smoke-run commands.
+
+The client.entrypoint step separates configurationValid, stdioProbeAttempted and stdioProbePassed. An eligible entry runs the same four-step handshake, for five report steps in total. The child uses manual with the trusted full-auto override and audit disabled. Client environment values are neither applied nor included in the report. The current process environment is otherwise inherited; this is not a reproduction of the third-party client's environment, working directory or launch. realClientVerified remains false. No tools are called and no configuration or backups are written. Static/probe failure returns exit code 1; invalid CLI options return 2. The default client-config-check remains static and never starts a process.
 
 ## Capture and observe
 
