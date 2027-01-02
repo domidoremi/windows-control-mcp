@@ -1524,15 +1524,18 @@ mod tests {
     }
 
     #[test]
-    fn target_list_requires_a_window_and_rejects_invalid_options_before_search() {
+    fn target_list_requires_one_scope_and_rejects_invalid_options_before_search() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);
         let list = server.handle(json!(1), "tools/list", &json!({}));
         let tool = list["result"]["tools"].as_array().unwrap().iter()
             .find(|tool| tool["name"] == "target.list").unwrap();
         let schema = &tool["inputSchema"];
-        assert_eq!(schema["required"], json!(["windowHandleHash"]));
-        for key in ["name", "nameExact", "automationId", "className"] {
+        assert_eq!(schema["required"], json!([]));
+        assert_eq!(schema["if"]["required"], json!(["rootTargetId"]));
+        assert_eq!(schema["then"]["not"]["required"], json!(["windowHandleHash"]));
+        assert_eq!(schema["else"]["required"], json!(["windowHandleHash"]));
+        for key in ["name", "nameExact", "automationId", "className", "rootTargetId"] {
             let field = &schema["properties"][key];
             assert_eq!(field["type"], "string");
             assert_eq!(field["minLength"], 1);
@@ -1553,6 +1556,11 @@ mod tests {
         }
         for (args, field) in [
             (json!({}), "windowHandleHash"),
+            (json!({"rootTargetId":""}), "rootTargetId"),
+            (json!({"rootTargetId":" \t "}), "rootTargetId"),
+            (json!({"rootTargetId":null}), "rootTargetId"),
+            (json!({"rootTargetId":1}), "rootTargetId"),
+            (json!({"rootTargetId":"container", "windowHandleHash":"fixture"}), "windowHandleHash"),
             (json!({"windowHandleHash":" \t "}), "windowHandleHash"),
             (json!({"windowHandleHash":"fixture", "controlType":" "}), "controlType"),
             (json!({"windowHandleHash":"fixture", "controlType":1}), "controlType"),
@@ -1596,7 +1604,7 @@ mod tests {
     }
 
     #[test]
-    fn target_list_workflow_dry_run_validates_window_scope_and_accepts_bounded_queries() {
+    fn target_list_workflow_dry_run_validates_scopes_and_accepts_bounded_queries() {
         let audit_dir = WorkflowAuditDir::new();
         let runtime = Runtime::new(audit_dir.runtime_env());
         let server = Server::new(&runtime);
@@ -1628,6 +1636,7 @@ mod tests {
         assert_eq!(conflict["error"]["code"], "validation_failed");
         assert_eq!(conflict["evidence"]["inputPath"], "$.steps[0].arguments.nameExact");
         for args in [
+            json!({"rootTargetId":"container", "nameExact":"Save", "limit":1}),
             json!({"windowHandleHash":"fixture", "className":" bUtToN ", "controlType":"Button", "offset":1, "limit":1}),
             json!({"windowHandleHash":"fixture", "name":" SaV ", "controlType":"Button", "limit":1}),
             json!({"windowHandleHash":"fixture", "nameExact":" Save ", "isEnabled":true}),
