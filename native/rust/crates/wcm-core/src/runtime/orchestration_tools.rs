@@ -3497,6 +3497,35 @@ mod tests {
     }
 
     #[test]
+    fn workflow_preflights_restore_maximized_after_recovery_patches() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-restore-normal");
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_WINDOW_RESTORE".into(), "1".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string());
+        let runtime = Runtime::new(env);
+        for invalid in [Value::Null, json!(1), json!("true"), json!([])] {
+            let mut plan = json!({"steps":[
+                {"tool":"observe.start","arguments":{"includeWindowSummary":false}},
+                {"tool":"window.restore","arguments":{"windowHandleHash":"fixture",
+                    "acknowledgeIntrusive":true,"expectedImpact":["windowMayRestore"],"reason":"owned fixture"}}
+            ],"recoveryPatches":[{"stepIndex":1,"arguments":{"restoreMaximized":invalid}}]});
+            for preview in [true, false] {
+                plan["dryRun"] = json!(preview);
+                let blocked = runtime.run_tool("workflow.run", &plan);
+                assert_eq!(blocked["error"]["code"], "validation_failed", "{blocked:?}");
+                assert_eq!(blocked["evidence"]["inputPath"], "$.steps[1].arguments.restoreMaximized");
+                assert_eq!(blocked["evidence"]["stepsRun"], 0);
+                assert!(runtime.state.read().unwrap().sessions.is_empty());
+                assert!(!dir.path().exists());
+            }
+            plan["dryRun"] = json!(true);
+            plan["recoveryPatches"][0]["arguments"]["restoreMaximized"] = json!(true);
+            assert_eq!(runtime.run_tool("workflow.run", &plan)["ok"], true);
+        }
+    }
+
+    #[test]
     fn workflow_rejects_invalid_cached_previews_before_starting_a_session() {
         let dir = TestWorkflowRuntimeDirectory::new("workflow-target-preview");
         let mut env = crate::RuntimeEnv::new();

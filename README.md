@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.95.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.96.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -212,6 +212,8 @@ For protected controls or unknown protection status, `labelsOmitted` explains wh
 `target.list` also returns `isSelected` from `SelectionItem.IsSelected`, without selecting an item. Use `{"windowHandleHash":"<windowHandleHash>","controlType":"TabItem","isSelected":true,"evidenceLevel":"standard"}` to discover selected tabs. `false` requests known unselected items; unsupported or unreadable states remain `null`, not false. Combine selection, enabled and offscreen filters before pagination. A possible match with an unknown requested state stops the page with `state_unknown` and no continuation.
 
 ## Set window position and size
+
+To lay out a maximized window, first enable the hidden intrusive tool with `WINDOWS_CONTROL_MCP_ENABLE_WINDOW_RESTORE=1`, then explicitly call `window.restore` with `{"windowHandleHash":"<windowHandleHash>","restoreMaximized":true,"acknowledgeIntrusive":true,"expectedImpact":["windowMayRestore"],"reason":"Restore the selected window to normal before layout"}`. Omitted/false `restoreMaximized` preserves minimized-only restoration and leaves maximized windows unchanged. True requests normal state, including when minimized from a maximized state; an already-normal window is a no-op. At most one `ShowWindow` call occurs, with independent readback on the same HWND/thread/process; its previous-visibility return is not a success acknowledgement. Check `verified`, `windowIdentityMatched`, `restoreApplied`, `maximizedBefore` and `maximizedAfter`; success with true requires both minimized and maximized to be false. Restoration may change foreground and layout, has no hard synchronous-call cancellation guarantee, and adds no input fallback or automatic retry. A readback/identity failure retains dispatch evidence without attributing state to a different owner. Workflow replay does not restore again. `window.setBounds` never restores implicitly.
 
 Each live window row from `window.list` and `window.active` includes `monitor`. When `monitor.available=true`, `bounds` gives the nearest/intersecting display rectangle and `workArea` excludes the taskbar/reserved desktop area. Both use physical-screen pixels with potentially negative origins; `primary` identifies the primary display. Use these dimensions when choosing `window.setBounds` arguments. Monitor selection uses largest intersection, or nearest when off-screen; minimized windows use their pre-minimize rectangle. These are live snapshots, not a reserved placement or guarantee that a window fits. Failed monitor/DPI reads report `available=false`, null rectangles and a fixed `reason`; they do not fabricate primary-screen dimensions or invalidate an otherwise readable window row.
 
