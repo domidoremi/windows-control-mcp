@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.92.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.93.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -319,6 +319,12 @@ DOM 的 `data.scrollValues[0]` 则返回原始 `scrollLeft`、`scrollTop`、`scr
 `timeoutMs` 接受 50–5000，默认 1000；DOM 客户端 CDP I/O 预算为 `min(timeoutMs,2500)` 毫秒，不取消远端 JavaScript，也不保证浏览器执行的硬期限。超时样本丢弃。工作流 `targetFromStep` 支持 DOM resolve 来源并沿用相同限制；重放返回历史回执，不重新查询，不保留值正文。
 
 ### 等待网页元素或状态
+
+使用 `condition=dom_enabled` 或 `dom_disabled` 等待原生 HTML 启用状态，再单独显式执行动作。采样读取 `:enabled`/`:disabled`，包括禁用 fieldset 及其首个 legend 的例外语义。元素缺失或普通 div 等不适用元素继续等待，均不视为已禁用。完整采样返回 `isEnabled` 和 `enabledObservation`（`observed`、`not_found` 或 `not_exposed`）。不推断 `aria-disabled`、可见性或可点击性。等待固定页面、重新查询定位器，失败或迟到采样不能匹配；不点击、不聚焦、不滚动、不截图、不修改属性。工作流重放返回历史，不重新读取页面。不接受原生会话/窗口绑定或状态期望参数。
+
+```json
+{"condition":"dom_enabled","query":{"selector":"#submit"},"timeoutMs":3000}
+```
 
 使用 `condition=dom_expansion_state` 与 `expectedExpansionState=expanded` 或 `collapsed` 等待折叠面板。每次采样优先读取原生 `details.open`，其他 HTMLElement 只接受精确的 `aria-expanded="true"/"false"`。元素缺失、ARIA 缺失或无效、非 HTML 元素继续等待，均不视为 `collapsed`。完整采样返回 `expansionState` 和 `expansionStateObservation`（`observed`、`not_found` 或 `not_exposed`）；失败或迟到的读取不能匹配。不执行展开/折叠、不聚焦、不截图、不根据 CSS 推断。等待固定页面身份，但重新查询定位器，替换节点可以匹配。不接受原生会话/窗口绑定或 UIA 专属状态。工作流重放只返回历史，不重新检查页面。
 
