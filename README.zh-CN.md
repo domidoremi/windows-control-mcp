@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.99.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.100.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -389,6 +389,12 @@ Toggle 已确认但读到明确相反状态时，按 10 ms 间隔进行只读复
 初始状态已匹配时跳过操作，返回 `noOp=true`、`expansionAlreadySatisfied=true` 和零次分发。否则最多尝试一次 Expand 或 Collapse。叶节点、未知或不可读状态在分发前停止。前后采样不具原子性：no-op 记录初始匹配，不保证状态随后不再变化。
 
 `expansionSetAcknowledged` 记录 API 确认；`expansionVerified` 要求确认、身份匹配及后读状态符合请求，no-op 时保持 false；整体 `verified` 仍为 false。身份丢失时丢弃状态样本和比较，保留 API 确认与分发进度。`timeoutMs` 限制查找，不限制同步 COM 调用。分发结果不明确时先检查状态再重试；该操作不证明应用级完成，也不排除第三方 provider 副作用。
+
+### 设置原生 DOM details 状态
+
+DOM 目标匹配原生 `<details>` 元素时，同样使用 auto/semantic 模式的 `expand` 或 `collapse`。最多设置一次 `HTMLDetailsElement.open`，状态已匹配时不操作。`<summary>` 和仅含 ARIA 的自定义控件被拒绝。不执行点击、聚焦、滚动、输入、ARIA 改写或回退。原生浏览器行为可能关闭同名 details 分组中的其他元素。不抑制页面事件处理器，也不保证其他页面状态保持不变。
+
+provider 重新查询缓存定位器，前后检查页面身份，不跨调用固定节点。同次求值的独立后读必须仍匹配同一已连接节点。操作确认、观测变化及状态匹配沿用 UIA 的展开证据字段，整体 `verified` 保持 false。状态随后可能变化，包括异步 toggle 处理器的修改；不自动重试或循环收敛。`timeoutMs` 限制传输等待，上限 2500 ms，不取消已接受的 JavaScript。结果不明确时先检查再重试。workflow replay 返回历史记录，不再次写入。
 
 ### 等待展开状态
 

@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.99.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.100.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -389,6 +389,12 @@ For a resolved window-scoped UIA target exposing ExpandCollapsePattern, call `ac
 An already matching state skips mutation and reports `noOp=true`, `expansionAlreadySatisfied=true` and zero dispatch attempts. Otherwise exactly one Expand or Collapse call is attempted. Leaf nodes and unknown/unreadable states stop before dispatch. The before/after samples are not atomic: a no-op records the initial match, not a guarantee that the state cannot subsequently change.
 
 `expansionSetAcknowledged` records API acknowledgement. `expansionVerified` requires acknowledgement, matching identity and the requested after-state; it stays false for no-ops. Overall `verified` remains false. Identity loss discards state samples and comparisons while retaining acknowledgement and dispatch progress. `timeoutMs` bounds target lookup, not synchronous COM calls. Inspect uncertain dispatch before retrying; this does not guarantee application-level completion or prevent third-party provider side effects.
+
+### Set a native DOM details state
+
+For a resolved DOM target matching a native `<details>` element, use the same `expand` or `collapse` action in auto/semantic mode. It sets `HTMLDetailsElement.open` at most once; an already matching state is a no-op. A `<summary>` or ARIA-only custom control is rejected. No click, focus, scroll, input, ARIA rewrite or fallback is performed. Named details groups can close peers through native browser behavior. Page event handlers are not suppressed, and other page state is not guaranteed to remain unchanged.
+
+The provider re-queries the cached locator and checks page identity before and after the request; it does not pin a node across calls. The independent after-read must still match the same connected node in that evaluation. Expansion acknowledgement, observed change and matching state use the same expansion evidence fields as UIA; overall `verified` remains false. State can change later, including asynchronous toggle handlers. There is no automatic retry or convergence loop. `timeoutMs` bounds transport waiting, capped at 2500 ms, not accepted JavaScript execution. Inspect uncertain dispatch before retrying. Workflow replay returns the historical receipt without another write.
 
 ### Wait for an expansion state
 

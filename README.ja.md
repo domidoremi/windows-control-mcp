@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.99.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.100.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -389,6 +389,12 @@ Toggle の応答確認後に明確な反対状態を読んだ場合、10 ms 間�
 初期状態が一致する場合は操作せず、`noOp=true`、`expansionAlreadySatisfied=true`、送信試行ゼロを返します。それ以外は Expand または Collapse を最大 1 回試行します。葉ノードや不明・取得不能な状態では送信前に停止します。前後の読み取りは原子的ではなく、no-op は初期一致を記録するだけで、その後の状態を保証しません。
 
 `expansionSetAcknowledged` は API 応答を記録します。`expansionVerified` は応答、同一性、一致する後状態を必要とし、no-op では false のままです。全体の `verified` も false です。同一性が失われた場合は状態サンプルと比較を破棄し、応答と送信進捗を保持します。`timeoutMs` は検索を制限しますが、同期 COM 呼び出しの上限ではありません。不明な送信を再試行する前に状態を確認してください。アプリケーションの完了や外部 provider の副作用がないことは保証しません。
+
+### ネイティブ DOM details の状態を設定する
+
+DOM ターゲットがネイティブ `<details>` に一致する場合、auto/semantic の `expand` または `collapse` を使用します。`HTMLDetailsElement.open` の設定は最大 1 回で、既に一致する場合は無操作です。`<summary>` と ARIA のみのカスタムコントロールは拒否します。クリック、フォーカス、スクロール、入力、ARIA 書き換え、フォールバックを行いません。同じ name グループの他の details はブラウザー標準動作で閉じる場合があります。ページのイベントハンドラーを抑止せず、他のページ状態の不変性は保証しません。
+
+キャッシュしたロケーターを再検索し、要求の前後でページ同一性を確認します。呼び出しをまたいだノード固定ではありません。同じ評価内の独立した事後読み取りは、接続された同一ノードに一致する必要があります。応答確認、観測した変化、一致状態は UIA と同じ展開証拠フィールドを使用し、全体の `verified` は false のままです。非同期 toggle ハンドラーなどで後から状態が変化できます。自動再試行や収束ループはありません。`timeoutMs` は最大 2500 ms の転送待機を制限し、受理済み JavaScript を取り消しません。不明な送信は確認してから再試行してください。workflow replay は履歴を返し、再度書き込みません。
 
 ### 展開状態を待つ
 

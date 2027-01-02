@@ -696,6 +696,126 @@ document.querySelector('#replace').addEventListener('click',e=>e.target.replaceW
 
 #[test]
 #[ignore = "requires explicit WCM_TEST_BROWSER executable and an owned headless browser"]
+fn dom_set_expansion_real_browser() {
+    let executable = PathBuf::from(std::env::var_os("WCM_TEST_BROWSER").expect("explicit browser required"));
+    let mut browser = Browser::launch(&executable, r#"<!doctype html><meta charset="utf-8">
+<style>html,body{margin:0;scroll-behavior:auto}#keep{position:fixed;top:0}details{position:absolute;top:180px}#scroller{margin-top:70px;width:160px;height:70px;overflow:auto}</style>
+<input id="keep"><div id="scroller"><div style="width:700px;height:500px">synthetic-private-scroll</div></div>
+<details id="normal" aria-expanded="false"><summary id="summary">synthetic-private-summary</summary><p>synthetic-private-panel</p></details>
+<details id="group-first" name="owned-group" open><summary>synthetic-private-first</summary></details>
+<details id="group-second" name="owned-group"><summary>synthetic-private-second</summary></details>
+<div id="aria-only" role="treeitem" aria-expanded="false">synthetic-private-aria</div>
+<div style="height:2000px"></div><script>
+window.counts={click:0,key:0,focus:0,scroll:0,input:0,change:0};window.openWrites={};
+for(const [event,key] of [['click','click'],['keydown','key'],['focusin','focus'],['scroll','scroll'],['input','input'],['change','change']])document.addEventListener(event,()=>counts[key]++,true);
+new MutationObserver(records=>{for(const record of records){const id=record.target.id;openWrites[id]=(openWrites[id]||0)+1}}).observe(document,{subtree:true,attributes:true,attributeFilter:['open']});
+</script>"#);
+    let ws = browser.page_ws(&browser.endpoint());
+    let ready = Instant::now() + Duration::from_secs(10);
+    while evaluate(&ws, "document.readyState === 'complete' && typeof window.openWrites === 'object'") != true {
+        assert!(Instant::now() < ready);
+        thread::sleep(Duration::from_millis(25));
+    }
+    evaluate(&ws, "const keep=document.querySelector('#keep');keep.value='synthetic-private-input';keep.focus({preventScroll:true});keep.setSelectionRange(2,5);const scroller=document.querySelector('#scroller');scroller.scrollLeft=29;scroller.scrollTop=47;window.scrollTo(0,60);true");
+    let settle = || {
+        let result = ws_cdp_call(&ws, "Runtime.evaluate",
+            json!({"expression":"new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))",
+                "returnByValue":true,"awaitPromise":true})).unwrap();
+        assert!(result.get("exceptionDetails").is_none(), "fixture settle failed");
+        assert_eq!(result["result"]["value"], true);
+    };
+    let state = || evaluate(&ws, r#"(() => {const keep=document.querySelector('#keep'),s=getSelection(),scroller=document.querySelector('#scroller');return {active:document.activeElement.id,selection:[keep.selectionStart,keep.selectionEnd,keep.selectionDirection],documentSelection:[s.anchorNode?.parentElement?.id,s.anchorOffset,s.focusNode?.parentElement?.id,s.focusOffset,s.toString()],windowScroll:[scrollX,scrollY],elementScroll:[scroller.scrollLeft,scroller.scrollTop],counts:{...counts},openWrites:{...openWrites},details:[...document.querySelectorAll('details')].map(el=>[el.id,el.open]),aria:[...document.querySelectorAll('[aria-expanded]')].map(el=>[el.id,el.getAttribute('aria-expanded')])}})()"#);
+    settle();
+    let baseline = state();
+    assert_eq!(baseline["active"], "keep");
+    assert_eq!(baseline["windowScroll"], json!([0,60]));
+    assert_eq!(baseline["elementScroll"], json!([29,47]));
+    let root = std::env::temp_dir().join(format!("wcm-dom-expansion-browser-{}", crate::result::trace_id()));
+    fs::create_dir(&root).unwrap();
+    let runtime = crate::runtime::Runtime::new(RuntimeEnv::from([
+        ("WINDOWS_CONTROL_MCP_DOM_CDP_URL".into(), ws.clone()),
+        ("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER".into(), "1".into()),
+        ("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into()),
+        ("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), root.display().to_string()),
+    ]));
+    let resolve = |selector: &str| {
+        let result = runtime.run_tool("target.resolve", &json!({"kind":"dom","query":{"selector":selector}}));
+        assert_eq!(result["ok"], true, "{result:?}");
+        result["data"]["targetId"].clone()
+    };
+    let set_expansion = |target: &Value, expanded: bool| runtime.run_tool("action.interact",
+        &json!({"action":if expanded {"expand"} else {"collapse"},"targetId":target,"executionMode":"semantic"}));
+    let normal = resolve("#normal");
+    for expanded in [true, false] {
+        let expected = if expanded { "expanded" } else { "collapsed" };
+        let result = set_expansion(&normal, expanded);
+        assert_eq!(result["ok"], true, "{result:?}");
+        for key in ["dispatched","expansionSetAcknowledged","expansionChangeObserved","expansionVerified"] {
+            assert_eq!(result["evidence"][key], true, "{key}: {result:?}");
+        }
+        assert_eq!(result["evidence"]["verified"], false);
+        assert_eq!(result["evidence"]["expansionStateAfter"], expected);
+        assert_eq!(result["evidence"]["expectedExpansionState"], expected);
+        assert_eq!(evaluate(&ws, "document.querySelector('#normal').open"), expanded);
+        settle();
+        let before_noop = state();
+        let noop = set_expansion(&normal, expanded);
+        assert_eq!(noop["ok"], true, "{noop:?}");
+        assert_eq!(noop["evidence"]["dispatched"], false);
+        assert_eq!(noop["evidence"]["expansionAlreadySatisfied"], true);
+        assert_eq!(noop["evidence"]["expansionSetAcknowledged"], false);
+        assert_eq!(noop["evidence"]["expansionVerified"], false);
+        settle();
+        assert_eq!(state(), before_noop);
+    }
+    assert_eq!(state()["openWrites"]["normal"], 2);
+    for selector in ["#aria-only","#summary"] {
+        let target = resolve(selector);
+        let before = state();
+        let rejected = set_expansion(&target, true);
+        assert_eq!(rejected["ok"], false, "{selector}: {rejected:?}");
+        assert_eq!(rejected["evidence"]["dispatched"], false);
+        settle();
+        assert_eq!(state(), before);
+    }
+    // Native named groups intentionally close their open peer without clicking.
+    let group = set_expansion(&resolve("#group-second"), true);
+    assert_eq!(group["ok"], true, "{group:?}");
+    assert_eq!(group["evidence"]["expansionVerified"], true);
+    settle();
+    assert_eq!(evaluate(&ws, "[document.querySelector('#group-first').open,document.querySelector('#group-second').open]"), json!([false,true]));
+    assert_eq!(state()["openWrites"]["group-first"], 1);
+    assert_eq!(state()["openWrites"]["group-second"], 1);
+    let mut workflow = json!({"idempotencyKey":"owned-browser-expansion-success","steps":[
+        {"tool":"action.interact","arguments":{"action":"expand","targetId":normal}}
+    ]});
+    let result = runtime.run_tool("workflow.run", &workflow);
+    assert_eq!(result["ok"], true, "{result:?}");
+    settle();
+    assert_eq!(state()["openWrites"]["normal"], 3);
+    // A cached replay must not restore state changed after the completed run.
+    evaluate(&ws, "document.querySelector('#normal').open=false;true");
+    settle();
+    let before_replay = state();
+    workflow["replayOnly"] = json!(true);
+    let replay = runtime.run_tool("workflow.run", &workflow);
+    assert_eq!(replay["ok"], true, "{replay:?}");
+    assert_eq!(replay["evidence"]["replayed"], true);
+    assert_eq!(replay["evidence"]["stepsRun"], 0);
+    settle();
+    assert_eq!(state(), before_replay);
+    let after = state();
+    for key in ["active","selection","documentSelection","windowScroll","elementScroll","counts","aria"] {
+        assert_eq!(after[key], baseline[key], "unexpected {key} side effect");
+    }
+    fs::remove_file(crate::audit::audit_log_path(runtime.env())).unwrap();
+    fs::remove_dir(&root).unwrap();
+    browser.cleanup().unwrap();
+    println!("owned-browser-expansion={{\"nativeTransitionsAndNoopPassed\":true,\"ariaOnlyAndSummaryRejected\":true,\"namedGroupPeerCollapsePassed\":true,\"workflowReplayPassed\":true,\"focusSelectionScrollAndNoClicksPassed\":true,\"jobEmpty\":true,\"profileRemoved\":true}}");
+}
+
+#[test]
+#[ignore = "requires explicit WCM_TEST_BROWSER executable and an owned headless browser"]
 fn dom_read_expansion_state_real_browser() {
     let executable = PathBuf::from(
         std::env::var_os("WCM_TEST_BROWSER")
