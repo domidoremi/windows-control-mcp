@@ -14,6 +14,29 @@ use crate::types::JsonObject;
 
 const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 
+#[cfg(windows)]
+#[path = "exec/owned_tree.rs"]
+mod owned_tree;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcessScope {
+    DirectChild,
+    OwnedTree,
+}
+
+pub(crate) const PROCESS_DIAGNOSTIC_FIELDS: &[&str] = &[
+    "processScope", "processCreationAttempted", "processCreationSucceeded",
+    "jobAssignmentAttempted", "jobAssignmentAcknowledged", "jobMembershipVerified",
+    "processResumeAttempted", "processResumeAcknowledged",
+    "processResumePreviousCount",
+    "treeCleanupAttempted", "treeTerminationAttempted", "treeTerminationAcknowledged",
+    "treeCleanupCompleted", "remainingOwnedProcesses", "childExitConfirmed",
+    "treeFailureStage", "treeNativeErrorCode",
+    "treeCleanupFailureStage", "treeCleanupNativeErrorCode",
+    "treeCleanupDeadlineExceeded", "treeCleanupTimeoutMs",
+    "unassignedChildTerminationAttempted", "unassignedChildTerminationAcknowledged",
+];
+
 // A descendant can keep a copy of the write end long after the direct child exits.
 #[cfg(windows)]
 struct ChildPipe<R> {
@@ -118,6 +141,7 @@ pub(crate) struct ValidatedExecArgs {
     pub argv: Vec<String>,
     pub cwd: Option<String>,
     pub timeout_ms: u64,
+    pub process_scope: ProcessScope,
 }
 
 pub(crate) struct ExecValidationError {
@@ -128,6 +152,15 @@ pub(crate) struct ExecValidationError {
 pub(crate) fn validate_exec_run_args(
     args: &JsonObject,
 ) -> Result<ValidatedExecArgs, ExecValidationError> {
+    let process_scope = match args.get("processScope") {
+        None => ProcessScope::DirectChild,
+        Some(Value::String(scope)) if scope == "direct_child" => ProcessScope::DirectChild,
+        Some(Value::String(scope)) if scope == "owned_tree" => ProcessScope::OwnedTree,
+        _ => return Err(ExecValidationError {
+            input_path: "$.processScope".into(),
+            message: "exec.run.processScope must be direct_child or owned_tree.".into(),
+        }),
+    };
     let Some(items) = args.get("argv").and_then(Value::as_array) else {
         return Err(ExecValidationError {
             input_path: "$.argv".to_string(),
@@ -189,6 +222,7 @@ pub(crate) fn validate_exec_run_args(
         argv,
         cwd,
         timeout_ms,
+        process_scope,
     })
 }
 
@@ -202,6 +236,7 @@ pub(crate) struct ProcessError {
     pub code: &'static str,
     pub message: String,
     pub dispatched: bool,
+    pub diagnostics: JsonObject,
 }
 
 pub(crate) fn run_validated_command(args: ValidatedExecArgs) -> Result<JsonObject, ProcessError> {
@@ -209,7 +244,29 @@ pub(crate) fn run_validated_command(args: ValidatedExecArgs) -> Result<JsonObjec
         argv,
         cwd,
         timeout_ms,
+        process_scope,
     } = args;
+    #[cfg(not(windows))]
+    if process_scope == ProcessScope::OwnedTree {
+        return Err(ProcessError {
+            code: "not_supported", message: "owned_tree execution requires Windows.".into(),
+            dispatched: false, diagnostics: json!({"processScope":"owned_tree",
+                "processSpawnAttempted":false,"processCreationAttempted":false,
+                "processCreationSucceeded":false}).as_object().cloned().unwrap_or_default(),
+        });
+    }
+    #[cfg(windows)]
+    let mut tree = if process_scope == ProcessScope::OwnedTree {
+        Some(owned_tree::OwnedTree::new().map_err(|error| ProcessError {
+            code: "provider_unavailable",
+            message: format!("exec.run owned job creation failed: {error}"),
+            dispatched: false,
+            diagnostics: serde_json::from_value(json!({"processScope":"owned_tree",
+                "treeFailureStage":"prepare_job","treeNativeErrorCode":error.code().0,
+                "processSpawnAttempted":false,
+                "processCreationAttempted":false,"processCreationSucceeded":false})).unwrap_or_default(),
+        })?)
+    } else { None };
 
     let mut cmd = Command::new(&argv[0]);
     if argv.len() > 1 {
@@ -222,12 +279,37 @@ pub(crate) fn run_validated_command(args: ValidatedExecArgs) -> Result<JsonObjec
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    if tree.is_some() {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+        cmd.creation_flags((CREATE_SUSPENDED | CREATE_NO_WINDOW).0);
+    }
 
     let mut child = cmd.spawn().map_err(|e| ProcessError {
         code: "provider_unavailable",
         message: format!("exec.run spawn failed: {e}"),
         dispatched: false,
+        diagnostics: {
+            #[cfg(windows)]
+            { tree.as_ref().map_or_else(JsonObject::new, |tree| {
+                let mut diagnostics = tree.diagnostics();
+                diagnostics.insert("processCreationAttempted".into(), json!(true));
+                diagnostics
+            }) }
+            #[cfg(not(windows))]
+            { JsonObject::new() }
+        },
     })?;
+    #[cfg(windows)]
+    if let Some(tree) = &mut tree {
+        if let Err(error) = tree.admit_and_resume(&child) {
+            tree.cleanup(&mut child);
+            return Err(ProcessError { code: "provider_unavailable",
+                message: format!("exec.run owned job admission failed: {error}"),
+                dispatched: true, diagnostics: tree.diagnostics() });
+        }
+    }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     #[cfg(windows)]
@@ -245,6 +327,8 @@ pub(crate) fn run_validated_command(args: ValidatedExecArgs) -> Result<JsonObjec
             Ok(Some(status)) => break Ok((false, Some(status))),
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    #[cfg(windows)]
+                    if tree.is_some() { break Ok((true, None)); }
                     let _ = child.kill();
                     let status = child.wait().ok();
                     break Ok((true, status));
@@ -252,22 +336,37 @@ pub(crate) fn run_validated_command(args: ValidatedExecArgs) -> Result<JsonObjec
                 thread::sleep(Duration::from_millis(15));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                #[cfg(windows)]
+                let direct_child = tree.is_none();
+                #[cfg(not(windows))]
+                let direct_child = true;
+                if direct_child {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
                 break Err(ProcessError {
                     code: "internal_error",
                     message: format!("exec.run wait failed: {e}"),
                     dispatched: true,
+                    diagnostics: JsonObject::new(),
                 });
             }
         }
     };
+    #[cfg(windows)]
+    if let Some(tree) = &mut tree { tree.cleanup(&mut child); }
 
     #[cfg(windows)]
     finished.store(true, Ordering::Release);
     let (stdout_bytes, stdout_truncated) = stdout_handle.join().unwrap_or((Vec::new(), true));
     let (stderr_bytes, stderr_truncated) = stderr_handle.join().unwrap_or((Vec::new(), true));
-    let (timed_out, status) = result?;
+    let (timed_out, status) = result.map_err(|mut error| {
+        #[cfg(windows)]
+        if let Some(tree) = &tree { error.diagnostics = tree.diagnostics(); }
+        error
+    })?;
+    #[cfg(windows)]
+    let status = if tree.is_some() && status.is_none() { child.try_wait().ok().flatten() } else { status };
     let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
     let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
@@ -278,6 +377,8 @@ pub(crate) fn run_validated_command(args: ValidatedExecArgs) -> Result<JsonObjec
     data.insert("timedOut".to_string(), json!(timed_out));
     data.insert("stdout".to_string(), json!(stdout));
     data.insert("stderr".to_string(), json!(stderr));
+    #[cfg(windows)]
+    if let Some(tree) = tree { data.extend(tree.diagnostics()); }
     if stdout_truncated {
         data.insert("stdoutTruncated".to_string(), json!(true));
     }
@@ -290,6 +391,23 @@ pub(crate) fn run_validated_command(args: ValidatedExecArgs) -> Result<JsonObjec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_scope_is_explicit_and_defaults_to_direct_child() {
+        for scope in [None, Some(json!("direct_child")), Some(json!("owned_tree"))] {
+            let mut args = json!({"argv":["fixture.exe"]});
+            if let Some(scope) = scope { args["processScope"] = scope; }
+            let validated = validate_exec_run_args(args.as_object().unwrap()).ok().unwrap();
+            assert!(validated.process_scope == if args["processScope"] == "owned_tree" {
+                ProcessScope::OwnedTree
+            } else { ProcessScope::DirectChild });
+        }
+        for scope in [Value::Null, json!(true), json!(17), json!(""), json!("tree")] {
+            let args = json!({"argv":["fixture.exe"],"processScope":scope});
+            let error = validate_exec_run_args(args.as_object().unwrap()).err().unwrap();
+            assert_eq!(error.input_path, "$.processScope");
+        }
+    }
 
     #[test]
     fn pipe_reader_retries_interrupted_reads_and_marks_incomplete_output() {

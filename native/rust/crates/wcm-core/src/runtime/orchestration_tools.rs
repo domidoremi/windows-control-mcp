@@ -541,23 +541,38 @@ impl Runtime {
             Ok(data) => {
                 ev.insert("exitCode".into(), data["exitCode"].clone());
                 ev.insert("timedOut".into(), data["timedOut"].clone());
+                for key in crate::exec::PROCESS_DIAGNOSTIC_FIELDS {
+                    if let Some(value) = data.get(*key) { ev.insert((*key).into(), value.clone()); }
+                }
                 // A timeout wins even if the process exited during termination.
                 let error = if data["timedOut"] == true {
                     Some(ProcessError {
                         code: "timeout", message: "exec.run timed out.".into(), dispatched: true,
+                        diagnostics: JsonObject::new(),
                     })
                 } else if data["exitCode"] != 0 {
                     Some(ProcessError {
                         code: "process_failed",
                         message: format!("exec.run did not exit successfully (exitCode={}).", data["exitCode"]),
                         dispatched: true,
+                        diagnostics: JsonObject::new(),
+                    })
+                } else if data.get("processScope").and_then(Value::as_str) == Some("owned_tree")
+                    && data.get("treeCleanupCompleted").and_then(Value::as_bool) != Some(true) {
+                    Some(ProcessError {
+                        code: "provider_unavailable",
+                        message: "exec.run could not confirm its owned process tree exited.".into(),
+                        dispatched: true, diagnostics: JsonObject::new(),
                     })
                 } else {
                     None
                 };
                 (data, error)
             }
-            Err(err) => (JsonObject::new(), Some(err)),
+            Err(err) => {
+                ev.extend(err.diagnostics.clone());
+                (JsonObject::new(), Some(err))
+            },
         };
         let dispatched = error.as_ref().is_none_or(|err| err.dispatched);
         ev.insert("dispatched".into(), json!(dispatched));
@@ -5237,6 +5252,39 @@ mod tests {
     }
 
     #[test]
+    fn exec_owned_tree_requires_confirmed_cleanup_and_keeps_original_failure() {
+        let dir = std::env::temp_dir().join(format!("wcm-exec-cleanup-{}", crate::trace_id()));
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+        let log = crate::audit::audit_log_path(&env);
+        let runtime = Runtime::new(env);
+        let tool = crate::tool_by_name("exec.run").unwrap();
+        for (timed_out, exit, completed, expected) in [
+            (false, 0, json!(true), None),
+            (false, 0, json!(false), Some("provider_unavailable")),
+            (false, 0, Value::Null, Some("provider_unavailable")),
+            (false, 17, json!(false), Some("process_failed")),
+            (true, 0, json!(false), Some("timeout")),
+        ] {
+            let data = json!({"exitCode":exit,"timedOut":timed_out,"processScope":"owned_tree",
+                "treeCleanupAttempted":true,"treeCleanupCompleted":completed,"remainingOwnedProcesses":null,
+                "argv":["private-cleanup-argument"],"stdout":"private-cleanup-output"});
+            let result = runtime.exec_receipt(&tool, crate::now_ms(), Ok(data.as_object().unwrap().clone()));
+            assert_eq!(result["ok"], expected.is_none());
+            if let Some(code) = expected { assert_eq!(result["error"]["code"], code); }
+            for level in ["summary", "standard", "debug"] {
+                let filtered = crate::result::apply_evidence_level(result.clone(), Some(level), None);
+                assert_eq!(filtered["evidence"]["treeCleanupCompleted"], completed);
+                assert_eq!(filtered["evidence"]["remainingOwnedProcesses"], Value::Null);
+                assert_eq!(filtered["evidence"]["dispatched"], true);
+            }
+        }
+        let records = std::fs::read_to_string(&log).unwrap();
+        assert!(!records.contains("private-cleanup-"));
+        std::fs::remove_file(log).unwrap(); std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn exec_timeout_and_wait_error_report_dispatch_without_recording_command_output() {
         let dir = std::env::temp_dir().join(format!("wcm-exec-{}", crate::trace_id()));
         let mut env = crate::RuntimeEnv::new();
@@ -5249,6 +5297,7 @@ mod tests {
         let timeout = runtime.exec_receipt(&tool, crate::now_ms(), Ok(data.as_object().unwrap().clone()));
         let wait = runtime.exec_receipt(&tool, crate::now_ms(), Err(ProcessError {
             code: "internal_error", message: "fixture-wait".into(), dispatched: true,
+            diagnostics: JsonObject::new(),
         }));
         let records = std::fs::read_to_string(&log).unwrap();
         std::fs::remove_file(log).unwrap();

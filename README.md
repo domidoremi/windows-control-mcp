@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.93.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.94.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -22,7 +22,7 @@ Windows Control MCP is a local stdio MCP server for inspecting Windows applicati
 
 ## Build and configure
 
-Requires Git, a Rust 2024 toolchain with Cargo, MSVC build tools and a stdio MCP client. Run in PowerShell:
+Requires Git, Rust 1.100 or newer with Cargo, MSVC build tools and a stdio MCP client. Run in PowerShell:
 
 ~~~powershell
 git clone https://github.com/domidoremi/windows-control-mcp.git
@@ -708,6 +708,18 @@ For foreground system input, use `action.interact` with `{"action":"hotkey","exe
 Specify either `combo` or `keys`, not both. Chords contain 2–5 keys: distinct modifier families (Ctrl, Alt, Shift, Win or supported aliases) first, then exactly one supported non-modifier. Keys go down in order and up in reverse. `targetId` is rejected. An optional window hash checks the foreground immediately before dispatch without activating it or verifying control focus; without a hash input goes to the current focus. OEM punctuation depends on the active keyboard layout.
 
 Requested keys and all modifiers are sampled before dispatch; an observed held key stops input. `keyStateSampledCount` and `keysObservedDown` describe non-atomic samples, not complete global-state knowledge; zero can also mean an unavailable desktop. `inputStateVerified` remains false. Partial SendInput insertion fails and attempts one reverse key-up batch for every requested key. Original `inputEventsRequested`/`inputEventsInserted` remain separate from `cleanupInputEventsRequested`/`cleanupInputEventsInserted`, `cleanupDispatchAcknowledged` and `pendingReleaseCount`. Zero insertion skips cleanup. Cleanup acknowledgement does not turn the action into success or prove keys are released. Do not replay automatically; inspect the target and keyboard state first. Even full insertion leaves `verified=false`.
+
+## Manage command descendants
+
+`exec.run` defaults to `processScope=direct_child`; timeout termination applies only to the direct child. Opt into Windows-only `owned_tree` when the command and its descendants must not outlive the call. The process starts suspended, joins a private Job and is resumed only after membership is confirmed. Admission failure does not fall back to unmanaged execution.
+
+```json
+{"argv":["cmd.exe","/D","/C","echo ready"],"processScope":"owned_tree","timeoutMs":5000}
+```
+
+The direct child's exit ends the command; remaining Job members are terminated even after exit code 0. Timeout or wait failure also triggers cleanup. `treeCleanupCompleted=true` requires both an empty Job (`remainingOwnedProcesses=0`) and confirmed direct-child exit; termination acknowledgement alone is insufficient. Cleanup polls for up to 1500 ms after command completion, so total duration can exceed `timeoutMs`. An unconfirmed cleanup cannot succeed. Timeout and nonzero-exit errors retain precedence and cleanup diagnostics. Summary evidence and audit keep structured cleanup state, not argv or output. Workflow failure after process creation blocks the same cached idempotency key from starting again.
+
+This manages only the call's Job members, not existing applications or processes started through external brokers. It is not a sandbox or an undo operation. Use the default scope for intentional long-lived applications. Building requires Rust 1.100 or newer.
 
 ## Runtime controls
 

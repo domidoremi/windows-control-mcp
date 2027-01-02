@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.93.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.94.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -22,7 +22,7 @@ Windows Control MCP はローカルで動作する stdio MCP サーバーです�
 
 ## ビルドと設定
 
-Git、Rust 2024 対応 Cargo、MSVC ビルドツール、stdio 対応 MCP クライアントが必要です。PowerShell で実行します。
+Git、Rust 1.100 以降と Cargo、MSVC ビルドツール、stdio 対応 MCP クライアントが必要です。PowerShell で実行します。
 
 ~~~powershell
 git clone https://github.com/domidoremi/windows-control-mcp.git
@@ -708,6 +708,18 @@ Toggle の応答確認後に明確な反対状態を読んだ場合、10 ms 間�
 `combo` と `keys` はどちらか一方のみです。2–5 キーで、異なる修飾キーファミリー（Ctrl、Alt、Shift、Win と対応する別名）を先に、対応する非修飾キーを最後に一つ指定します。順番に押して逆順に離します。`targetId` は拒否します。任意のウィンドウハッシュは送信直前の前面ウィンドウのみ照合し、アクティブ化や要素のフォーカス確認はしません。省略時は現在のフォーカスへ送信します。OEM 記号は現在のキーボード配列に依存します。
 
 要求キーと全修飾キーをサンプリングし、押下を観測すると送信を停止します。`keyStateSampledCount` と `keysObservedDown` は非原子的な観測のみで、全体の状態を保証しません。ゼロはデスクトップへのアクセス不可も表し、`inputStateVerified` は常に false です。部分挿入は失敗のまま、全要求キーを逆順に離すバッチを一回だけ試みます。元の `inputEventsRequested`／`inputEventsInserted` と、クリーンアップの `cleanupInputEventsRequested`／`cleanupInputEventsInserted`、`cleanupDispatchAcknowledged`、`pendingReleaseCount` は別に保持します。挿入ゼロではクリーンアップしません。クリーンアップの確認は元の操作成功やキー解放を保証しません。自動再実行せず、続行前に対象とキーボード状態を確認してください。全挿入でも `verified=false` です。
+
+## コマンドの子孫プロセスを管理する
+
+`exec.run` の既定値は `processScope=direct_child` で、タイムアウト時には直接の子プロセスだけを終了します。呼び出し終了後にコマンドとその子孫を残さない場合は、Windows 専用の `owned_tree` を明示します。一時停止状態で作成したプロセスを専用 Job に割り当て、所属確認後にのみ再開します。割り当てに失敗しても管理なし実行には切り替えません。
+
+```json
+{"argv":["cmd.exe","/D","/C","echo ready"],"processScope":"owned_tree","timeoutMs":5000}
+```
+
+直接の子が終了するとコマンド本体は完了し、終了コードが 0 でも Job に残ったプロセスを終了します。タイムアウトや待機失敗でも同じクリーンアップを行います。`treeCleanupCompleted=true` には、空の Job（`remainingOwnedProcesses=0`）と直接の子の終了確認が必要で、終了 API の acknowledgement だけでは不十分です。コマンド終了後に最大 1500 ms 確認するため、合計時間は `timeoutMs` を超える場合があります。未確認のクリーンアップは成功にせず、元のタイムアウトや非ゼロ終了のエラーを優先して診断を保持します。要約 evidence と audit は構造化した状態のみを保持し、argv や出力は記録しません。プロセス作成後のワークフロー失敗は、同じキャッシュ済み冪等キーによる再起動を拒否します。
+
+管理対象は今回の Job のメンバーのみで、既存アプリや外部ブローカー経由で開始したプロセスは含みません。サンドボックスやロールバックではありません。常駐アプリには既定の scope を使います。ビルドには Rust 1.100 以降が必要です。
 
 ## 実行時制御
 

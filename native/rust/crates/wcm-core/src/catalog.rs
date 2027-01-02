@@ -1483,7 +1483,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "exec.run",
             title: "Run Command",
-            description: "Run a local argv command; hidden by default. Success requires exit code 0 without timeout. Nonzero exit (process_failed) and timeout stop workflows. Check evidence.dispatched before retrying. Standard or debug evidence includes captured output even on nonzero exit or timeout.",
+            description: "Run a local argv command; hidden by default. Success requires exit code 0 without timeout. Nonzero exit (process_failed) and timeout stop workflows. processScope defaults to direct_child, which does not manage descendants. Windows-only owned_tree admits a suspended process to a private Job before resuming, then ends remaining descendants when the direct child exits, times out or fails. It requires confirmed tree cleanup for success and never falls back to unmanaged execution. Check evidence.dispatched and treeCleanupCompleted before retrying. Standard or debug evidence includes captured output even on nonzero exit or timeout.",
             capability: "exec.run",
             provider: "exec",
             risk: ToolRisk::Exec,
@@ -1493,6 +1493,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "argv": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
                     "cwd": { "type": "string" },
+                    "processScope": { "type": "string", "enum": ["direct_child", "owned_tree"], "default": "direct_child" },
                     "timeoutMs": { "type": "integer", "minimum": 100, "maximum": 60000, "default": 5000 },
                     "acknowledgeIntrusive": { "type": "boolean" },
                     "reason": { "type": "string" }

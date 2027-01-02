@@ -2,6 +2,7 @@
 name = "wcm-core"
 version.workspace = true
 edition.workspace = true
+rust-version = "1.100"
 license.workspace = true
 
 [lints]
@@ -18,6 +19,11 @@ time.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
 windows-core.workspace = true
+
+[[test]]
+name = "exec-tree"
+path = "tests/exec_tree.rs"
+harness = false
 
 [[test]]
 name = "owned-worker"
