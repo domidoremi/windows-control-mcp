@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.96.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.97.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -427,6 +427,8 @@ Toggle 已确认但读到明确相反状态时，按 10 ms 间隔进行只读复
 结果仅返回 `valueMatches`（`true`、`false` 或 `null`）和 `valueObservation` 诊断，`rawState=null`；响应、回执和审计元数据均不含实际或预期文本，但 `expectedValue` 仍绑定 plan ID。匹配设置 `conditionVerified=true`，保持 `verified=false`、`dispatched=false`，不证明前序动作导致该状态。不派发输入、不设焦点、不截图、不回退。原生会话把值变化信号用作唤醒提示，并周期独立重读。支持工作流窗口／会话绑定和 `automation.step.verify.expected`（须提供 `query.windowHandleHash`，不接受会话）；重放返回历史观察结果，不重新读取。
 
 ### 在同一工作流中定位、操作并读取
+
+新执行且整体成功的工作流在 `evidenceLevel=standard` 或 `debug` 时，通过 `data.targetReads["<stepIndex>"]` 返回各次 `target.read` 的实际结果。正文、值、数值区间和滚动样本仍须显式指定原有 `includeText`、`includeValue`、`includeRangeValue`、`includeScroll`，省略时不开始采样。默认 summary、步骤回执和审计不包含这些样本；工作流失败时不返回前序读取内容。幂等回放仅返回历史 `targetReadSummaries` 和 `readContentOmitted=true`，不含样本或 `textNextOffset`，也不会重新读取。当前内容须发起新的读取；首次响应丢失后，同一键无法恢复正文。新响应的文档游标仍是实时顺序读取而非快照，输出预算超限只报告 over-budget，不静默裁剪内容。
 
 启用 `workflow.run` 后，用 `targetFromStep` 将前序 `target.resolve` 生成的 ID 传给 `target.read`、`target.preview`、`screenshot.capture`、`action.interact`、`action.setValue` 或 `action.select`，无需拆成两次调用。下例先预览，确认后将 `dryRun` 设为 `false` 执行。用真实窗口哈希和控件 AutomationId 替换占位符。
 

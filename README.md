@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.96.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.97.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -427,6 +427,8 @@ The client validates only the VARIANT received from UIA: `VT_EMPTY`, `VT_NULL`, 
 Results return `valueMatches` (`true`, `false` or `null`) and `valueObservation` diagnostics, with `rawState=null`; actual and expected text are omitted from responses, receipts and audit metadata. `expectedValue` still binds the plan ID. A match sets `conditionVerified=true`, with `verified=false` and `dispatched=false`, and does not prove an earlier action caused the state. This wait performs no input, focus, screenshot or fallback. Native sessions use value-property signals as wakeups plus periodic independent reads. Workflow window/session bindings and `automation.step.verify.expected` (with `query.windowHandleHash`, no session) are supported. Replay returns the historical observation without reading again.
 
 ### Resolve, act and read in one workflow
+
+Fresh successful workflows return each `target.read` result in `data.targetReads["<stepIndex>"]` at `evidenceLevel=standard` or `debug`. Request content with the existing `includeText`, `includeValue`, `includeRangeValue` and `includeScroll` options; omitted options do not start sampling. The default summary, step receipts and audit omit text/value/range/scroll samples. Failed workflows return no earlier read content. Idempotent replay returns historical `targetReadSummaries` with `readContentOmitted=true`, without samples or `textNextOffset`, and never reads again. Use a new read for current content; a lost fresh response cannot be recovered from the same key. Fresh document cursors retain the existing live-sequential, non-snapshot contract and output budgets report over-budget without silently clipping content.
 
 After enabling `workflow.run`, use `targetFromStep` to pass an earlier `target.resolve` ID to `target.read`, `target.preview`, `screenshot.capture`, `action.interact`, `action.setValue` or `action.select` without a second client call. Preview this example, then set `dryRun` to `false` to execute. Replace the window hash and AutomationId with actual selectors.
 

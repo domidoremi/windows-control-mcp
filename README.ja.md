@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.96.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.97.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -427,6 +427,8 @@ Toggle の応答確認後に明確な反対状態を読んだ場合、10 ms 間�
 結果は `valueMatches`（`true`、`false`、`null`）と `valueObservation` 診断だけを返し、`rawState=null` です。応答、レシート、監査メタデータは実際の値と期待するテキストを含みませんが、`expectedValue` は plan ID に反映されます。一致は `conditionVerified=true` とし、`verified=false`、`dispatched=false` を維持し、先行操作との因果関係を証明しません。入力、フォーカス設定、画像取得、フォールバックは行いません。ネイティブセッションは値変更通知を起床の契機とし、定期的な独立読み取りも行います。ワークフローのウィンドウ／セッション参照と `automation.step.verify.expected`（`query.windowHandleHash` が必要、セッション不可）に対応します。再実行は過去の観測結果を返し、読み取りを繰り返しません。
 
 ### 同じワークフローで解決・操作・読み取りを行う
+
+新規実行が全体として成功した場合、`evidenceLevel=standard` または `debug` の `data.targetReads["<stepIndex>"]` に各 `target.read` の結果を返します。本文・値・数値範囲・スクロールのサンプルには従来の `includeText`、`includeValue`、`includeRangeValue`、`includeScroll` の明示指定が必要です。省略時は採取しません。既定の summary、ステップレシート、監査はサンプルを含まず、ワークフロー失敗時も先行する読み取り内容を返しません。冪等リプレイは過去の `targetReadSummaries` と `readContentOmitted=true` のみを返し、サンプルや `textNextOffset` を保持せず、再読み取りもしません。現在の内容には新しい読み取りが必要で、最初の応答を失った場合も同じキーから本文を復元できません。新規応答の文書カーソルは従来どおり逐次ライブ読み取りであり、スナップショットではありません。出力予算超過は over-budget を報告し、内容を黙って切り詰めません。
 
 `workflow.run` を有効にした後、`targetFromStep` で先行する `target.resolve` の ID を `target.read`、`target.preview`、`screenshot.capture`、`action.interact`、`action.setValue` または `action.select` に渡せます。次の例をプレビューし、実行時は `dryRun` を `false` にします。ウィンドウハッシュと AutomationId は実際の値に置き換えてください。
 

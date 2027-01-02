@@ -2585,10 +2585,24 @@ fn check_workflow_wait_binding(hash: &str, fixture: &Fixture) {
     assert_eq!(bound_receipts["2"]["result"]["evidence"]["valueObservation"], "observed");
     assert_eq!(bound_receipts["2"]["result"]["evidence"]["targetId"], bound_result["data"]["targetIds"]["1"]);
     assert!(value_reads_after > value_reads_before);
-    assert!(!serde_json::to_string(&bound_result).unwrap().contains("workflow-read-value"));
+    assert_eq!(bound_result["data"]["targetReads"]["2"]["values"], json!([{"text":"workflow-read-value😀"}]));
+    for level in ["summary", "standard", "debug"] {
+        let view = crate::result::apply_evidence_level(bound_result.clone(), Some(level), None);
+        for section in ["summary", "evidence"] {
+            assert!(!serde_json::to_string(&view[section]).unwrap().contains("workflow-read-value"));
+        }
+        if level == "summary" {
+            assert!(view.get("data").is_none());
+        } else {
+            assert_eq!(view["data"]["targetReads"]["2"]["values"], json!([{"text":"workflow-read-value😀"}]));
+        }
+    }
     assert_eq!(bound_replay["ok"], true, "{bound_replay:?}");
     assert_eq!(bound_replay["evidence"]["stepsRun"], 0);
     assert_eq!(value_reads_after_replay, value_reads_after);
+    assert!(bound_replay["data"].get("targetReads").is_none());
+    assert_eq!(bound_replay["data"]["targetReadSummaries"]["2"]["readContentOmitted"], true);
+    assert!(!serde_json::to_string(&bound_replay).unwrap().contains("workflow-read-value"));
     assert!(!log.as_ref().unwrap().contains("workflow-read-value"));
     assert_eq!(value_direct_preview["ok"], true, "{value_direct_preview:?}");
     assert_eq!(value_wait_reads_after_preview, value_wait_reads_before);

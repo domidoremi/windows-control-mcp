@@ -9220,13 +9220,27 @@ mod tests {
         assert_eq!(replay["evidence"]["replayed"], true);
         assert_eq!(replay["evidence"]["stepsRun"], 0);
         assert!(replay["evidence"].get("stepReceipts").is_none());
-        for result in [workflow, replay] {
-            assert!(!serde_json::to_string(&result).unwrap().contains(private_value));
-            assert!(!serde_json::to_string(&result).unwrap().contains("63.125"));
+        assert_eq!(workflow["data"]["targetReads"]["1"][content_key], json!([{"text":private_value}]));
+        if include_text {
+            assert_eq!(workflow["data"]["targetReads"]["1"]["scrollValues"][0]["scrollTop"], 63.125);
+        }
+        assert!(replay["data"].get("targetReads").is_none());
+        assert_eq!(replay["data"]["targetReadSummaries"]["1"]["readContentOmitted"], true);
+        for (result, fresh) in [(workflow, true), (replay, false)] {
+            let evidence = serde_json::to_string(&result["evidence"]).unwrap();
+            assert!(!evidence.contains(private_value));
+            assert!(!evidence.contains("63.125"));
             for level in ["summary", "standard", "debug"] {
                 let view = crate::result::apply_evidence_level(result.clone(), Some(level), None);
-                assert!(!serde_json::to_string(&view).unwrap().contains(private_value));
-                assert!(!serde_json::to_string(&view).unwrap().contains("63.125"));
+                if fresh && level != "summary" {
+                    assert_eq!(view["data"]["targetReads"]["1"][content_key], json!([{"text":private_value}]));
+                    if include_text {
+                        assert_eq!(view["data"]["targetReads"]["1"]["scrollValues"][0]["scrollTop"], 63.125);
+                    }
+                } else {
+                    assert!(!serde_json::to_string(&view).unwrap().contains(private_value));
+                    assert!(!serde_json::to_string(&view).unwrap().contains("63.125"));
+                }
             }
         }
         assert!(!serde_json::to_string(&cached).unwrap().contains(private_value));
@@ -9319,11 +9333,25 @@ mod tests {
             assert_eq!(replay["ok"], true, "{replay:?}");
             assert_eq!(replay["evidence"]["replayed"], true);
             assert_eq!(replay["evidence"]["stepsRun"], 0);
-            for result in [first, replay] {
+            if tool == "action.setValue" {
+                assert_eq!(first["data"]["targetReads"]["1"]["values"], json!([{"text":private_before}]));
+                assert_eq!(first["data"]["targetReads"]["3"]["values"], json!([{"text":value}]));
+            }
+            assert!(replay["data"].get("targetReads").is_none());
+            for index in ["1", "3"] {
+                assert_eq!(replay["data"]["targetReadSummaries"][index]["readContentOmitted"], true);
+            }
+            for (result, fresh) in [(first, true), (replay, false)] {
+                assert!(!serde_json::to_string(&result["evidence"]).unwrap().contains("synthetic-private-"));
                 for level in ["summary", "standard", "debug"] {
                     let view = crate::result::apply_evidence_level(result.clone(), Some(level), None);
                     let encoded = serde_json::to_string(&view).unwrap();
-                    assert!(!encoded.contains("synthetic-private-"));
+                    if fresh && level != "summary" && tool == "action.setValue" {
+                        assert_eq!(view["data"]["targetReads"]["1"]["values"], json!([{"text":private_before}]));
+                        assert_eq!(view["data"]["targetReads"]["3"]["values"], json!([{"text":value}]));
+                    } else {
+                        assert!(!encoded.contains("synthetic-private-"));
+                    }
                 }
             }
             assert!(!audit.contains("synthetic-private-"));
