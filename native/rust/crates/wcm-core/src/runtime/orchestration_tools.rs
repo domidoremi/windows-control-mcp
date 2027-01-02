@@ -2997,6 +2997,20 @@ mod tests {
             ("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into()),
             ("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string()),
         ]));
+        let scoped = json!({"dryRun":true,"steps":[{"tool":"target.list",
+            "arguments":{"rootTargetId":"container","limit":1}}]});
+        let preview = runtime.run_tool("workflow.run", &scoped);
+        assert_eq!(preview["ok"], true, "{preview:?}");
+        assert_eq!(preview["evidence"]["stepsRun"], 0);
+        for dry in [true, false] {
+            let mut conflicting = scoped.clone();
+            conflicting["dryRun"] = json!(dry);
+            conflicting["recoveryPatches"] = json!([{"stepIndex":0,
+                "arguments":{"windowHandleHash":"other"}}]);
+            let result = runtime.run_tool("workflow.run", &conflicting);
+            assert_eq!(result["error"]["code"], "validation_failed", "{result:?}");
+            assert_eq!(result["evidence"]["stepsRun"], 0);
+        }
         for source in [
             json!({"tool":"window.list","arguments":{"processId":42}}),
             json!({"tool":"observe.waitFor","arguments":{"condition":"window_present","query":{"processId":42}}}),
@@ -3012,6 +3026,7 @@ mod tests {
                 (json!({"limit":51}), "limit"),
                 (json!({"timeoutMs":49}), "timeoutMs"),
                 (json!({"nameExact":" "}), "nameExact"),
+                (json!({"rootTargetId":"container"}), "rootTargetId"),
                 (json!({"windowHandleHash":"other"}), "windowHandleHash"),
             ] {
                 for dry in [true,false] {

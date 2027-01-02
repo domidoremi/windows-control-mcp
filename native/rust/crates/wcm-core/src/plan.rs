@@ -2203,9 +2203,6 @@ mod tests {
         let root_plan = plan(scoped.clone()).unwrap();
         assert_eq!(root_plan.steps[0].arguments["rootTargetId"], "container");
         assert!(!root_plan.steps[0].arguments.contains_key("windowHandleHash"));
-        let mut root_patch = scoped;
-        root_patch["recoveryPatches"] = json!([{"stepIndex":0,"arguments":{"windowHandleHash":"other"}}]);
-        assert!(plan(root_patch).is_err());
         let list = json!({"tool":"window.list","arguments":{"processId":42}});
         let controls = json!({"tool":"target.list","windowFromStep":0,
             "arguments":{"controlType":"Button","offset":20,"limit":10}});
