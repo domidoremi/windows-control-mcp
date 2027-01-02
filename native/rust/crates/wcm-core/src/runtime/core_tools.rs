@@ -1805,6 +1805,7 @@ impl Runtime {
             if !matches!(
                 key.as_str(),
                 "condition"
+                    | "sinceSequenceNumber"
                     | "expectedToggleState"
                     | "expectedExpansionState"
                     | "expectedValue"
@@ -1833,6 +1834,25 @@ impl Runtime {
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
+        let clipboard_baseline = match crate::plan::validate_clipboard_wait(args) {
+            Ok(baseline) => baseline,
+            Err(error) => return self.wait_validation_failure(tool, started_at, &error.input_path,
+                "wait_clipboard_argument_invalid", &error.message),
+        };
+        if let Some(since) = clipboard_baseline {
+            let timeout_ms = match self.wait_integer_argument(tool, started_at, args, "timeoutMs", 3000, 50..=30000) {
+                Ok(value) => value, Err(failure) => return failure,
+            };
+            let interval_ms = match self.wait_integer_argument(tool, started_at, args, "intervalMs", WAIT_INTERVAL_MS, 50..=2000) {
+                Ok(value) => value, Err(failure) => return failure,
+            };
+            let start = Instant::now();
+            return ClipboardChangeWait {
+                since,
+                timeout: Duration::from_millis(timeout_ms), interval: Duration::from_millis(interval_ms),
+            }.run(tool, started_at, crate::providers::clipboard::clipboard_sequence_number,
+                || start.elapsed(), std::thread::sleep);
+        }
         if !native_wait_condition(condition) && !matches!(
             condition,
             "text_present"
@@ -3136,6 +3156,65 @@ impl<'a> FrameWait<'a> {
     }
 }
 
+struct ClipboardChangeWait {
+    since: u32,
+    timeout: Duration,
+    interval: Duration,
+}
+
+impl ClipboardChangeWait {
+    fn run(
+        self, tool: &ToolDefinition, started_at: i64,
+        mut sample: impl FnMut() -> Result<u32, crate::providers::ProviderError>,
+        mut elapsed: impl FnMut() -> Duration, mut sleep: impl FnMut(Duration),
+    ) -> JsonObject {
+        let mut attempts = 0;
+        let mut observed = None;
+        let mut provider_error = None;
+        let mut matched = false;
+        while elapsed() < self.timeout {
+            attempts += 1;
+            match sample() {
+                Ok(sequence) => {
+                    observed = Some(sequence);
+                    if elapsed() >= self.timeout { break; }
+                    if sequence != self.since { matched = true; break; }
+                },
+                Err(error) => { observed = None; provider_error = Some(error); break; },
+            }
+            let remaining = self.timeout.saturating_sub(elapsed());
+            if remaining.is_zero() { break; }
+            sleep(self.interval.min(remaining));
+        }
+        let mut evidence = JsonObject::new();
+        mark_observation_read_skipped(&mut evidence);
+        for (key, value) in [
+            ("condition", json!("clipboard_changed")),
+            ("sinceSequenceNumber", json!(self.since)),
+            ("observedSequenceNumber", json!(observed)),
+            ("sequenceObservation", json!(if observed.is_some() { "observed" } else { "unavailable" })),
+            ("attempts", json!(attempts)),
+            ("elapsedMs", json!(elapsed().as_millis() as u64)),
+            ("matched", json!(matched)), ("conditionVerified", json!(matched)),
+            ("fallbackAttempted", json!(false)), ("intrusiveFallbackRequired", json!(false)),
+            ("dispatchPrimitiveAttempts", json!(0)), ("dispatchPrimitiveAcknowledgements", json!(0)),
+            ("sequenceReadAttempted", json!(attempts > 0)),
+            ("clipboardOpened", json!(false)), ("clipboardTextRead", json!(false)),
+            ("clipboardEmptied", json!(false)), ("wroteText", json!(false)),
+            ("observationCompleted", json!(observed.is_some() && provider_error.is_none())),
+            ("observationStatus", json!(if matched { "condition_met" } else if provider_error.is_some() { "unavailable" } else { "timed_out" })),
+        ] { evidence.insert(key.into(), value); }
+        if matched { return success(tool, started_at, evidence.clone(), evidence); }
+        if let Some(error) = provider_error {
+            evidence.insert("degradedReason".into(), json!("clipboard_sequence_unavailable"));
+            return failure(tool, started_at, &error.code, error.message,
+                "Inspect clipboard access and obtain a known sequence with clipboard.get before a new wait.", evidence, false);
+        }
+        failure(tool, started_at, "timeout", "Timed out waiting for a clipboard sequence change.",
+            "Inspect the explicitly requested copy operation; a sequence change does not prove text availability or source.", evidence, true)
+    }
+}
+
 fn mark_wait_skipped(evidence: &mut JsonObject, reason: &str) {
     mark_observation_read_skipped(evidence);
     evidence.insert("degradedReason".to_string(), json!(reason));
@@ -3984,6 +4063,81 @@ pub(crate) fn diff_window_summaries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_wait_samples_until_change_and_never_accepts_late_matches() {
+        for (sequences, late, ok, attempts) in [
+            (vec![41, 42], false, true, 2),
+            (vec![42], false, true, 1),
+            (vec![41, 41, 41], false, false, 3),
+            (vec![42], true, false, 1),
+        ] {
+            let clock = std::cell::Cell::new(Duration::ZERO);
+            let mut samples = sequences.into_iter();
+            let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+            let result = ClipboardChangeWait { since:41, timeout:Duration::from_millis(150), interval:Duration::from_millis(50) }
+                .run(&tool, 0, || {
+                    if late { clock.set(Duration::from_millis(150)); }
+                    Ok(samples.next().expect("unexpected extra sample"))
+                }, || clock.get(), |duration| clock.set(clock.get() + duration));
+            assert_eq!(result["ok"], ok, "{result:?}");
+            assert_eq!(result["evidence"]["attempts"], attempts);
+            assert_eq!(result["evidence"]["conditionVerified"], ok);
+            assert_eq!(result["evidence"]["sinceSequenceNumber"], 41);
+            for key in ["verified", "dispatched", "captureAttempted", "clipboardOpened", "clipboardTextRead", "wroteText", "clipboardEmptied"] {
+                assert_eq!(result["evidence"][key], false, "{key}: {result:?}");
+            }
+            if ok { assert_eq!(result["data"]["observedSequenceNumber"], 42); }
+            else { assert_eq!(result["error"]["code"], "timeout"); }
+        }
+    }
+
+    #[test]
+    fn clipboard_wait_unknown_stops_without_counting_as_a_change() {
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        let result = ClipboardChangeWait { since:41, timeout:Duration::from_millis(150), interval:Duration::from_millis(50) }
+            .run(&tool, 0, || Err(crate::providers::ProviderError::unavailable("synthetic unknown version")),
+                || Duration::ZERO, |_| panic!("Unavailable sequence must stop without sleeping"));
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["error"]["code"], "provider_unavailable");
+        assert_eq!(result["evidence"]["attempts"], 1);
+        assert_eq!(result["evidence"]["observedSequenceNumber"], Value::Null);
+        assert_eq!(result["evidence"]["conditionVerified"], false);
+        assert_eq!(result["evidence"]["observationCompleted"], false);
+    }
+
+    #[test]
+    fn clipboard_wait_validates_baseline_scope_and_schema_before_sampling() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        let valid = json!({"condition":"clipboard_changed","sinceSequenceNumber":41,"timeoutMs":50,"intervalMs":50});
+        assert!(crate::schema_validation::validate_against_schema(&valid, &tool.input_schema, "$").is_none());
+        let schema = crate::catalog::with_mcp_response_control_properties(&tool.input_schema);
+        for control in [json!({"evidenceLevel":"standard"}), json!({"maxOutputTokens":1000}),
+            json!({"evidenceLevel":"debug","maxOutputTokens":1000})] {
+            let mut args = valid.as_object().unwrap().clone();
+            args.extend(control.as_object().unwrap().clone());
+            assert!(crate::schema_validation::validate_against_schema(&json!(args), &schema, "$").is_none());
+        }
+        let mut cases = vec![json!({"condition":"clipboard_changed"})];
+        for baseline in [json!(0), json!(-1), json!(4294967296_u64), json!(1.5), json!("41"), Value::Null] {
+            let mut args = valid.clone(); args["sinceSequenceNumber"] = baseline; cases.push(args);
+        }
+        for field in ["query", "windowHandleHash", "sessionId", "expectedValue", "expectedToggleState", "expectedExpansionState",
+            "minimumRangeValue", "maximumRangeValue", "eventFallbackMs", "minChangeRatio", "channelThreshold"] {
+            let mut args = valid.clone(); args[field] = Value::Null; cases.push(args);
+        }
+        cases.push(json!({"condition":"window_present","sinceSequenceNumber":41,"query":{"titleExact":"fixture"}}));
+        for args in cases {
+            assert!(crate::schema_validation::validate_against_schema(&args, &tool.input_schema, "$").is_some(), "{args}");
+            let result = runtime.observe_wait_for_dispatch(&tool, 0, args.as_object().unwrap());
+            assert_eq!(result["ok"], false, "{args}: {result:?}");
+            assert_eq!(result["evidence"]["attempts"], 0, "{args}: {result:?}");
+            assert_eq!(result["evidence"]["dispatched"], false);
+            let plan = json!({"steps":[{"tool":"observe.waitFor","arguments":args}]});
+            assert!(crate::plan::build_workflow_plan_checked(plan.as_object().unwrap()).is_err(), "{plan}");
+        }
+    }
 
     #[test]
     fn dom_wait_requires_complete_boolean_samples_and_never_promotes_errors() {

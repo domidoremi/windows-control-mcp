@@ -116,6 +116,7 @@ mod windows_test {
         HDESK, OpenDesktopW, SetThreadDesktop, UOI_IO,
     };
     use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Controls::SetWindowTheme;
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::HiDpi::{
         AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -5626,7 +5627,7 @@ $window.Add_ContentRendered({
             }.unwrap();
         }
         let title: Vec<u16> = "Commit marker".encode_utf16().chain(Some(0)).collect();
-        let _button = unsafe {
+        let button = unsafe {
             CreateWindowExW(
                 WS_EX_NOACTIVATE,
                 PCWSTR(class.as_ptr()),
@@ -5643,6 +5644,11 @@ $window.Add_ContentRendered({
             )
         }
         .unwrap();
+        // Keep the native BUTTON and its UIA Invoke semantics, but remove its
+        // themed drawing path before the hidden parent is shown. This fixture
+        // requires stable, exact PrintWindow frames for unchanged controls.
+        unsafe { SetWindowTheme(button, windows::core::w!(""), windows::core::w!("")) }
+            .expect("Owned fixture button must use unthemed drawing before display.");
         let edit_class: Vec<u16> = "EDIT".encode_utf16().chain(Some(0)).collect();
         for (id, text, y, extra_style) in [
             (EDIT_ID, EDIT_INITIAL, 88, WINDOW_STYLE(0)),

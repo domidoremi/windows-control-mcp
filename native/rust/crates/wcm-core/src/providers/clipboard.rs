@@ -1,4 +1,15 @@
 #[cfg(any(windows, test))]
+fn checked_sequence_number(sequence: u32) -> Result<u32, crate::providers::ProviderError> {
+    if sequence != 0 { return Ok(sequence); }
+    let mut error = crate::providers::ProviderError::unavailable(
+        "Clipboard sequence number is unavailable.",
+    );
+    error.payload.insert("observedSequenceNumber".into(), serde_json::Value::Null);
+    error.payload.insert("sequenceObservation".into(), serde_json::json!("unavailable"));
+    Err(error)
+}
+
+#[cfg(any(windows, test))]
 fn prepare_before_replace<T>(
     prepare: impl FnOnce() -> Result<T, crate::providers::ProviderError>,
     replace: impl FnOnce(T) -> Result<(), crate::providers::ProviderError>,
@@ -64,6 +75,17 @@ mod replacement_tests {
 
     use super::{empty_then_set, guarded_empty_then_set, prepare_before_replace};
     use crate::providers::ProviderError;
+
+    #[test]
+    fn sequence_sample_preserves_nonzero_u32_and_never_treats_zero_as_change() {
+        for sequence in [1, 42, u32::MAX] {
+            assert_eq!(super::checked_sequence_number(sequence).unwrap(), sequence);
+        }
+        let error = super::checked_sequence_number(0).unwrap_err();
+        assert_eq!(error.code, "provider_unavailable");
+        assert_eq!(error.payload["observedSequenceNumber"], serde_json::Value::Null);
+        assert_eq!(error.payload["sequenceObservation"], "unavailable");
+    }
 
     #[test]
     fn clipboard_data_is_prepared_before_replacement_starts() {
@@ -389,6 +411,12 @@ mod imp {
         clipboard_payload(clipboard)
     }
 
+    /// Samples only the window station's version. No OpenClipboard, rendering,
+    /// text read or mutation is performed. A zero version is unavailable.
+    pub fn clipboard_sequence_number() -> Result<u32, ProviderError> {
+        super::checked_sequence_number(unsafe { GetClipboardSequenceNumber() })
+    }
+
     pub fn clipboard_get(max_chars: usize, include_text: bool) -> Result<JsonObject, ProviderError> {
         let _guard = ClipboardGuard::open_with_retry(None)?;
 
@@ -547,7 +575,17 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{clipboard_get, clipboard_set};
+pub use imp::{clipboard_get, clipboard_sequence_number, clipboard_set};
+
+#[cfg(not(windows))]
+pub fn clipboard_sequence_number() -> Result<u32, crate::providers::ProviderError> {
+    let mut error = crate::providers::ProviderError::unavailable(
+        "Win32 clipboard sequence provider is only available on Windows.",
+    );
+    error.payload.insert("observedSequenceNumber".into(), serde_json::Value::Null);
+    error.payload.insert("sequenceObservation".into(), serde_json::json!("unavailable"));
+    Err(error)
+}
 
 #[cfg(not(windows))]
 pub fn clipboard_get(

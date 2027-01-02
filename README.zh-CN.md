@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.97.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.98.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -706,6 +706,10 @@ summary 不含识别文字；步骤回执只在 `ocrRead` 中保留元数据及 
 `summary.clipboard.sequenceNumber` 返回非零 32 位序号，不可用时为 `null`。序号在文本读取／呈现完成后、剪贴板仍打开时采样。显式启用剪贴板写入后，将该值作为 `clipboard.set.expectedSequenceNumber`，同时提供 `text`。序号已变化或未知时，在清空前拒绝写入（`sequenceMatched=false`、`clipboardEmptied=false`、`wroteText=false`、`dispatched=false`）。必须重新读取并确认当前剪贴板，再选择新的期望序号；不得静默刷新序号后重试。省略此字段保持原有无条件替换行为。
 
 这是一次写入前的版本检查，不是长期锁或内容相等判断。序号可能回绕，延迟呈现可能推迟递增，其他应用也可能在调用结束后更新剪贴板。条件写入成功时返回 `expectedSequenceNumber`、`observedSequenceNumber` 和 `sequenceMatched=true`；observed 值描述替换**之前**的检查，不能作为下一次写入的序号。
+
+从 `clipboard.get` 取得已知非零基线后，执行明确授权的 Copy 操作，再调用 `observe.waitFor({"condition":"clipboard_changed","sinceSequenceNumber":123,"timeoutMs":3000,"intervalMs":100})`，用实际基线替换示例序号。等待仅采样版本，不打开剪贴板、不读取／呈现正文、不复制、不写入或清空。截止前取得不同的非零序号时返回 `conditionVerified=true`、`sinceSequenceNumber`、`observedSequenceNumber` 和 `attempts`；零／不可用直接失败，未变化则超时。不接受 query、窗口／session 范围、其他状态期望或视觉参数；其他 condition 拒绝 `sinceSequenceNumber`。
+
+版本变化不证明来源应用、Copy 成功或文本可读；随后必须显式 `clipboard.get` 并检查状态，序号回绕和延迟呈现限制仍适用。workflow 同 key 重放不重新采样，不能确认当前剪贴板；新观察必须使用新 key。`automation.step.verify.expected` 不支持剪贴板等待。
 
 ## 显式授权的组合快捷键
 
