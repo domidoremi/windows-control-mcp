@@ -1213,7 +1213,8 @@ impl Runtime {
                 }
                 if step.target_from_step.is_some() {
                     // Validate shape only; execution uses this run's resolve receipt.
-                    arguments["targetId"] = json!("target_pending");
+                    let field = if step.tool == "target.list" { "rootTargetId" } else { "targetId" };
+                    arguments[field] = json!("target_pending");
                 }
                 if let Some(issue) = validate_against_schema(
                     &arguments, &enabled.input_schema, &path,
@@ -1735,7 +1736,8 @@ fn bind_workflow_targets(index: usize, data: &Value, pending: &mut [WorkflowStep
         return Some(false);
     };
     for consumer in consumers {
-        consumer.arguments.insert("targetId".into(), json!(id));
+        let field = if consumer.tool == "target.list" { "rootTargetId" } else { "targetId" };
+        consumer.arguments.insert(field.into(), json!(id));
     }
     Some(true)
 }
@@ -2851,17 +2853,20 @@ mod tests {
             tool:"target.preview".into(), arguments:JsonObject::new(), session_from_step:None,
             window_from_step:None, target_from_step:Some(source), always_run:false,
         };
-        let mut pending = [consumer(0),consumer(1),consumer(0),consumer(0),consumer(0)];
+        let mut pending = [consumer(0),consumer(1),consumer(0),consumer(0),consumer(0),consumer(0)];
         pending[2].tool = "action.interact".into();
         pending[2].arguments.insert("action".into(), json!("click"));
         pending[3].tool = "action.setValue".into();
         pending[3].arguments.insert("value".into(), json!(""));
         pending[4].tool = "action.select".into();
         pending[4].arguments.insert("value".into(), json!("choice"));
+        pending[5].tool = "target.list".into();
+        pending[5].arguments.insert("limit".into(), json!(1));
         assert_eq!(bind_workflow_targets(2, &json!({}), &mut pending), None);
         for data in [json!({}),json!({"targetId":null}),json!({"targetId":" "}),json!({"targetId":42})] {
             assert_eq!(bind_workflow_targets(0, &data, &mut pending), Some(false));
-            assert!(pending.iter().all(|step| !step.arguments.contains_key("targetId")));
+            assert!(pending.iter().all(|step| !step.arguments.contains_key("targetId")
+                && !step.arguments.contains_key("rootTargetId")));
         }
         assert_eq!(bind_workflow_targets(0, &json!({"targetId":"current","values":[{"text":"not-shared"}]}), &mut pending), Some(true));
         assert_eq!(pending[0].arguments, json!({"targetId":"current"}).as_object().unwrap().clone());
@@ -2869,6 +2874,103 @@ mod tests {
         assert_eq!(pending[2].arguments, json!({"targetId":"current","action":"click"}).as_object().unwrap().clone());
         assert_eq!(pending[3].arguments, json!({"targetId":"current","value":""}).as_object().unwrap().clone());
         assert_eq!(pending[4].arguments, json!({"targetId":"current","value":"choice"}).as_object().unwrap().clone());
+        assert_eq!(pending[5].arguments, json!({"rootTargetId":"current","limit":1}).as_object().unwrap().clone());
+    }
+
+    #[test]
+    fn workflow_container_list_previews_root_binding_without_resolving() {
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-container-preview");
+        let runtime = Runtime::new(crate::RuntimeEnv::from([
+            ("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into()),
+            ("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string()),
+        ]));
+        let args = json!({"dryRun":true,"steps":[
+            {"tool":"target.resolve","arguments":{"kind":"uia",
+                "query":{"windowHandleHash":"fixture","automationId":"Panel"}}},
+            {"tool":"target.list","targetFromStep":0,
+                "arguments":{"controlType":"Button","offset":1,"limit":1}}
+        ]});
+        let preview = runtime.run_tool("workflow.run", &args);
+        assert_eq!(preview["ok"], true, "{preview:?}");
+        assert_eq!(preview["data"]["targetBindings"], json!({"1":0}));
+        assert_eq!(preview["evidence"]["stepsRun"], 0);
+        for (patch, field) in [
+            (json!({"rootTargetId":"other"}), "rootTargetId"),
+            (json!({"targetId":"other"}), "targetId"),
+            (json!({"windowHandleHash":"other"}), "windowHandleHash"),
+            (json!({"limit":51}), "limit"),
+            (json!({"isSelected":null}), "isSelected"),
+        ] {
+            for dry in [true, false] {
+                let mut invalid = args.clone();
+                invalid["dryRun"] = json!(dry);
+                invalid["recoveryPatches"] = json!([{"stepIndex":1,"arguments":patch}]);
+                let result = runtime.run_tool("workflow.run", &invalid);
+                assert_eq!(result["error"]["code"], "validation_failed", "{result:?}");
+                assert_eq!(result["evidence"]["inputPath"], format!("$.steps[1].arguments.{field}"));
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+            }
+        }
+        let state = runtime.state.read().unwrap();
+        assert!(state.targets.is_empty());
+        assert!(state.sessions.is_empty());
+        assert!(state.cached_plans.is_empty());
+        assert!(!dir.path().exists());
+    }
+
+    #[test]
+    fn workflow_container_list_binds_at_source_before_any_later_step() {
+        for source_id in [json!("resolved-root"), Value::Null, json!(" "), json!(42)] {
+            let dir = TestWorkflowRuntimeDirectory::new("workflow-container-execution");
+            let runtime = Runtime::new(crate::RuntimeEnv::from([
+                ("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.path().display().to_string()),
+            ]));
+            let workflow = crate::catalog::tool_by_name("workflow.run").unwrap();
+            let args = json!({"steps":[
+                {"tool":"target.resolve","arguments":{"kind":"uia",
+                    "windowHandleHash":"fixture","query":{"automationId":"Panel"}}},
+                {"tool":"health"},
+                {"tool":"target.list","targetFromStep":0,"arguments":{"limit":1}},
+                {"tool":"action.interact","targetFromStep":0,"arguments":{"action":"click"}}
+            ]});
+            let plan = build_workflow_plan_checked(args.as_object().unwrap()).unwrap();
+            let mut calls = Vec::new();
+            let result = runtime.execute_workflow_plan_with(&workflow, crate::result::now_ms(),
+                &plan.current_plan_id, plan.steps.clone(), "", "", |name, args| {
+                    calls.push(name.to_owned());
+                    let definition = crate::catalog::tool_by_name(name).unwrap();
+                    let data = match name {
+                        "target.resolve" => json!({"targetId":source_id}),
+                        "target.list" => {
+                            assert_eq!(args["rootTargetId"], "resolved-root");
+                            assert!(args.get("targetId").is_none());
+                            assert!(args.get("windowHandleHash").is_none());
+                            json!({"rootTargetId":args["rootTargetId"],"controls":[],"count":0})
+                        },
+                        "action.interact" => {
+                            assert_eq!(args["targetId"], "resolved-root");
+                            assert!(args.get("rootTargetId").is_none());
+                            json!({})
+                        },
+                        "health" => json!({}),
+                        _ => panic!("unexpected tool {name}"),
+                    };
+                    success(&definition, 0, data.as_object().unwrap().clone(),
+                        json!({"dispatched":false}).as_object().unwrap().clone())
+                });
+            let valid = source_id == "resolved-root";
+            assert_eq!(result["ok"], valid, "{result:?}");
+            assert_eq!(result["evidence"]["stepReceipts"]["0"]["targetBindingSatisfied"], valid);
+            if valid {
+                assert_eq!(calls, ["target.resolve","health","target.list","action.interact"]);
+                assert_eq!(result["data"]["controlLists"]["2"]["rootTargetId"], "resolved-root");
+                assert_eq!(result["evidence"]["stepReceipts"]["2"]["targetFromStep"], 0);
+            } else {
+                assert_eq!(calls, ["target.resolve"]);
+                assert_eq!(result["evidence"]["failedStepIndex"], 0);
+                assert!(result.get("data").is_none());
+            }
+        }
     }
 
     #[test]

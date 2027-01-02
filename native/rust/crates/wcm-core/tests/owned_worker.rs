@@ -3573,6 +3573,7 @@ $window.Add_ContentRendered({
             assert_eq!(unsafe { GetThreadDesktop(GetCurrentThreadId()) }.unwrap(), desk);
             let mut env = RuntimeEnv::new();
             env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT".into(), "0".into());
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
             let runtime = Runtime::new(env);
             let resolve = |automation_id: &str| {
                 let result = runtime.run_tool("target.resolve", &json!({
@@ -3647,6 +3648,45 @@ $window.Add_ContentRendered({
             let mut whole_ids = ids(&window);
             whole_ids.sort();
             assert_eq!(whole_ids, ["A00","A01","A02","B00","B01","B02","Outside"]);
+            let workflow = |scope: &str| json!({
+                "idempotencyKey":format!("owned-subtree-{scope}"),
+                "steps":[
+                    {"tool":"target.resolve","arguments":{"kind":"uia","timeoutMs":5000,
+                        "query":{"windowHandleHash":hash,"automationId":scope,"nameExact":"Discovery scope"}}},
+                    {"tool":"target.list","targetFromStep":0,"arguments":{
+                        "controlType":"Button","nameExact":"Shared descendant","isEnabled":true,
+                        "limit":50,"timeoutMs":5000}},
+                    {"tool":"target.list","targetFromStep":0,"arguments":{
+                        "controlType":"Button","nameExact":"Shared descendant","isEnabled":true,
+                        "offset":1,"limit":1,"timeoutMs":5000}}
+                ]
+            });
+            let workflow_a = workflow("ScopeA");
+            let workflow_b = workflow("ScopeB");
+            for (workflow, expected) in [
+                (&workflow_a, ["A00","A01","A02"]),
+                (&workflow_b, ["B00","B01","B02"]),
+            ] {
+                let fresh = runtime.run_tool("workflow.run", workflow);
+                assert_eq!(fresh["ok"], true, "{fresh:?}");
+                assert_eq!(fresh["data"]["stepsRun"], 3);
+                let root = &fresh["data"]["targetIds"]["0"];
+                assert!(root.is_string(), "{fresh:?}");
+                let receipts = &fresh["evidence"]["stepReceipts"];
+                assert_eq!(receipts["0"]["targetBindingSatisfied"], true);
+                for (step, expected_ids) in [("1", expected.to_vec()), ("2", vec![expected[1]])] {
+                    let page = &fresh["data"]["controlLists"][step];
+                    assert_eq!(&page["rootTargetId"], root);
+                    let actual = page["controls"].as_array().unwrap().iter()
+                        .map(|row| row["automationId"].as_str().unwrap()).collect::<Vec<_>>();
+                    assert_eq!(actual, expected_ids, "{page:?}");
+                    assert_eq!(receipts[step]["targetFromStep"], 0);
+                    assert_eq!(receipts[step]["result"]["evidence"]["dispatched"], false);
+                    assert_eq!(receipts[step]["result"]["evidence"]["targetStored"], false);
+                }
+                assert_eq!(fresh["data"]["controlLists"]["1"]["searchComplete"], true);
+                assert_eq!(fresh["data"]["controlLists"]["2"]["nextOffset"], 2);
+            }
             assert_eq!(runtime.get_target(&root_a), Some(cached_a.clone()));
             assert_eq!(runtime.get_target(&root_b), Some(cached_b.clone()));
             assert_eq!(probe_text(), "replaced=False;focusChanged=False");
@@ -3663,6 +3703,19 @@ $window.Add_ContentRendered({
                 "expectedValue":"replaced=True;focusChanged=False","timeoutMs":5000,"intervalMs":50
             }));
             assert_eq!(ready["ok"], true, "{ready:?}");
+            let replay = runtime.run_tool("workflow.run", &workflow_a);
+            assert_eq!(replay["ok"], true, "{replay:?}");
+            assert_eq!(replay["data"]["replayed"], true);
+            assert_eq!(replay["evidence"]["stepsRun"], 0);
+            assert!(replay["data"].get("controlLists").is_none());
+            for step in ["1", "2"] {
+                assert_eq!(replay["data"]["controlListSummaries"][step]["controlsOmitted"], true);
+            }
+            let replay_text = serde_json::to_string(&replay).unwrap();
+            for omitted in ["Shared descendant", "A00", "A01", "A02"] {
+                assert!(!replay_text.contains(omitted), "Replay must omit control rows: {replay:?}");
+            }
+            assert_eq!(probe_text(), "replaced=True;focusChanged=False");
             let stale = runtime.run_tool("target.list", &json!({
                 "rootTargetId":root_a,"controlType":"Button","timeoutMs":5000
             }));
@@ -3733,6 +3786,8 @@ $window.Add_ContentRendered({
             "filterBeforeOffsetVerified":true,"windowListPreserved":true,"cachedRootsPreserved":true,
             "replacedRootRejected":true,"sameNamePeerFallbackRejected":true,"focusPreserved":true,
             "renamedExactRootRejected":true,"renamePreservedRuntimeIdentity":true,
+            "workflowRootBindingVerified":true,"workflowPaginationVerified":true,
+            "workflowReplayAfterReplacementVerified":true,
             "foregroundPreserved":true,"cursorPreserved":true,"cleanupVerified":true}));
     }
 
