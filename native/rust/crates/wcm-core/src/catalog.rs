@@ -368,6 +368,23 @@ fn add_dom_wait_constraint(schema: &mut JsonObject) {
     schema.insert("else".into(), Value::Object(prior));
 }
 
+fn add_clipboard_wait_constraint(schema: &mut JsonObject) {
+    let mut prior = JsonObject::new();
+    for key in ["if", "then", "else"] {
+        if let Some(value) = schema.remove(key) { prior.insert(key.into(), value); }
+    }
+    schema.insert("if".into(), json!({
+        "required":["condition"], "properties":{"condition":{"const":"clipboard_changed"}}
+    }));
+    schema.insert("then".into(), json!({
+        "properties":{"condition":{},"sinceSequenceNumber":{},"timeoutMs":{},"intervalMs":{},
+            "evidenceLevel":{},"maxOutputTokens":{}},
+        "required":["sinceSequenceNumber"], "additionalProperties":false
+    }));
+    prior.insert("not".into(), json!({"required":["sinceSequenceNumber"]}));
+    schema.insert("else".into(), Value::Object(prior));
+}
+
 fn visual_query_schema() -> Value {
     json!({
         "type": "object",
@@ -767,12 +784,14 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                                 "text_present", "text_absent",
                                 "image_present", "image_absent",
                                 "frame_changed",
+                                "clipboard_changed",
                                 "uia_present", "uia_absent", "uia_toggle_state", "uia_expansion_state", "uia_range_value", "uia_value_equals",
                                 "uia_enabled", "uia_disabled", "uia_onscreen", "uia_offscreen", "uia_selected", "uia_unselected",
                                 "window_present", "window_absent",
                                 "dom_present", "dom_absent", "dom_value_equals", "dom_expansion_state", "dom_enabled", "dom_disabled"
                             ]
                         },
+                        "sinceSequenceNumber": {"type":"integer", "minimum":1, "maximum":u32::MAX, "description":"Required only for clipboard_changed: a known nonzero sequence from clipboard.get. Only samples the clipboard version; never opens the clipboard, reads/renders text, writes, clears or copies. A different nonzero version verifies a sampled change, not its source, copy success or text availability. Zero/unavailable fails; late samples cannot succeed. No query, window, native session, other expectation or visual parameter is accepted."},
                         "expectedToggleState": { "type": "string", "enum": ["off", "on", "indeterminate"], "description": "Required only for condition=uia_toggle_state; other conditions reject this argument. A matching independent CurrentToggleState read establishes conditionVerified only and leaves the original click receipt unchanged." },
                         "expectedExpansionState": { "type": "string", "enum": ["collapsed", "expanded", "partiallyExpanded", "leafNode"], "description": "Required only for condition=uia_expansion_state or dom_expansion_state; other conditions reject this argument. UIA independently reads GetCurrentPropertyValueEx(ExpandCollapse.ExpandCollapseState, true) and accepts all four states. DOM accepts only expanded/collapsed, using native HTMLDetailsElement.open before exact aria-expanded true/false on other HTMLElements. A match establishes conditionVerified only, without input, wake, capture, expansion/collapse dispatch or action replay." },
                         "expectedValue": {"type":"string", "maxLength":16384, "description":"Required only for uia_value_equals or dom_value_equals. Exact Unicode comparison preserves case and whitespace, including empty strings. No actual or expected text is returned."},
@@ -849,6 +868,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 add_range_wait_constraint(&mut schema, boolean_wait_constraint());
                 add_value_wait_constraint(&mut schema, boolean_wait_constraint());
                 add_dom_wait_constraint(&mut schema);
+                add_clipboard_wait_constraint(&mut schema);
                 schema
             },
         },

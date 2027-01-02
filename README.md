@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.97.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.98.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -706,6 +706,10 @@ For text, pass `{"includeText":true,"maxChars":2000,"evidenceLevel":"standard"}`
 `summary.clipboard.sequenceNumber` is a nonzero 32-bit precondition value, or `null` when unavailable. It is sampled after reading/rendering text while the clipboard is still open. When clipboard writing is explicitly enabled, pass that value as `clipboard.set.expectedSequenceNumber`, alongside `text`. A changed or unknown sequence rejects the write before clearing the clipboard (`sequenceMatched=false`, `clipboardEmptied=false`, `wroteText=false`, `dispatched=false`). Re-read and confirm the current clipboard before choosing a new expectation; never silently refresh it and retry. Omitting the field keeps unconditional replacement.
 
 This is a single pre-write version check, not a lasting lock or content comparison. Sequence numbers can wrap, delayed rendering can defer an increment, and another application can change the clipboard after the call. A successful guarded write returns `expectedSequenceNumber`, `observedSequenceNumber` and `sequenceMatched=true`; the observed value describes the check **before** replacement, not a token for another write.
+
+After taking a known nonzero baseline from `clipboard.get`, run your explicitly authorized Copy action and wait with `observe.waitFor({"condition":"clipboard_changed","sinceSequenceNumber":123,"timeoutMs":3000,"intervalMs":100})`. Use the actual baseline, not the example value. The wait samples only the sequence: it never opens the clipboard, reads/renders text, copies, writes or clears. A different nonzero sample before the deadline returns `conditionVerified=true`, `sinceSequenceNumber`, `observedSequenceNumber` and `attempts`; zero/unavailable fails and unchanged state times out. No query, window/session scope, other expectation or visual option is accepted; other conditions reject `sinceSequenceNumber`.
+
+A version change does not prove the source application, Copy success or text availability. Read explicitly with `clipboard.get` afterwards and inspect its status; version wrap and delayed rendering still apply. Workflow same-key replay does not sample again and cannot confirm current clipboard state; use a new key for a new observation. `automation.step.verify.expected` does not support clipboard waits.
 
 ## Send an explicitly authorized keyboard shortcut
 

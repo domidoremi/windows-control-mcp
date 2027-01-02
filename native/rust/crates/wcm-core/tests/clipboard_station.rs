@@ -40,7 +40,8 @@ mod private_station {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use serde_json::{Value, json};
-    use wcm_core::providers::clipboard::{clipboard_get, clipboard_set};
+    use wcm_core::providers::clipboard::{clipboard_get, clipboard_sequence_number, clipboard_set};
+    use wcm_core::{Runtime, RuntimeEnv};
     use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
     use windows::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, GetLengthSid,
@@ -162,7 +163,7 @@ mod private_station {
             serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())?;
         require(
             receipt
-                == json!({"privateStationVerified":true,"clipboardCasesPassed":4,"cleanupVerified":true}),
+                == json!({"privateStationVerified":true,"clipboardCasesPassed":4,"clipboardWaitCasesPassed":4,"cleanupVerified":true}),
             "child did not confirm isolated execution and cleanup",
         )?;
         println!("{receipt}");
@@ -338,7 +339,7 @@ mod private_station {
         }
         println!(
             "{}",
-            json!({"privateStationVerified":true,"clipboardCasesPassed":4,"cleanupVerified":true})
+            json!({"privateStationVerified":true,"clipboardCasesPassed":4,"clipboardWaitCasesPassed":4,"cleanupVerified":true})
         );
         Ok(())
     }
@@ -446,6 +447,103 @@ mod private_station {
             preserved["clipboard"]["text"] == "synthetic C"
                 && sequence(&preserved)? == current_sequence,
             "stale write changed the private clipboard",
-        )
+        )?;
+        clipboard_wait_cases()
+    }
+
+    fn current_sequence() -> TestResult<u32> {
+        clipboard_sequence_number().map_err(|error| format!("clipboard_sequence_number: {error:?}"))
+    }
+
+    fn clipboard_wait_cases() -> TestResult {
+        // This function is reached only on the admitted private station/desktop.
+        // A fresh writer thread must prove the same binding before touching data.
+        let station = native("GetProcessWindowStation(wait)", unsafe { GetProcessWindowStation() })?;
+        let station_name = object_name(HANDLE(station.0))?;
+        require(!station_name.eq_ignore_ascii_case("WinSta0"), "wait fixture must not use WinSta0")?;
+        invisible_station(HANDLE(station.0))?;
+        let desktop = native("GetThreadDesktop(wait)", unsafe { GetThreadDesktop(GetCurrentThreadId()) })?;
+        let desktop_name = object_name(HANDLE(desktop.0))?;
+        let raw_desktop = desktop.0 as isize;
+        let baseline = current_sequence()?;
+        let runtime = Runtime::new(RuntimeEnv::from([
+            ("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into()),
+            ("WINDOWS_CONTROL_MCP_ENABLE_AUDIT".into(), "0".into()),
+        ]));
+        let wait_args = |since| json!({
+            "condition":"clipboard_changed","sinceSequenceNumber":since,
+            "timeoutMs":1500,"intervalMs":50,"evidenceLevel":"standard"
+        });
+        let writer = thread::Builder::new().name("clipboard-private-change".into()).spawn(move || -> TestResult {
+            let desktop = windows::Win32::System::StationsAndDesktops::HDESK(raw_desktop as *mut _);
+            native("SetThreadDesktop(wait writer)", unsafe { SetThreadDesktop(desktop) })?;
+            let station = native("GetProcessWindowStation(wait writer)", unsafe { GetProcessWindowStation() })?;
+            require(object_name(HANDLE(station.0))? == station_name, "wait writer station mismatch")?;
+            invisible_station(HANDLE(station.0))?;
+            let desktop = native("GetThreadDesktop(wait writer)", unsafe { GetThreadDesktop(GetCurrentThreadId()) })?;
+            require(object_name(HANDLE(desktop.0))? == desktop_name, "wait writer desktop mismatch")?;
+            thread::sleep(Duration::from_millis(100));
+            set("synthetic wait changed", None)?;
+            Ok(())
+        }).map_err(|error| format!("start private clipboard writer: {error}"))?;
+        let changed = runtime.run_tool("observe.waitFor", &wait_args(baseline));
+        // Join before checking the wait outcome, including failure paths.
+        writer.join().map_err(|_| "clipboard wait writer panicked".to_string())??;
+        let observed = current_sequence()?;
+        require(observed != baseline, "private writer did not change clipboard sequence")?;
+        require(changed["ok"] == true, "clipboard change wait did not succeed")?;
+        let changed_sequence = changed["data"]["observedSequenceNumber"].as_u64()
+            .and_then(|sequence| u32::try_from(sequence).ok())
+            .filter(|sequence| *sequence != 0 && *sequence != baseline)
+            .ok_or_else(|| "clipboard wait did not return a changed nonzero sequence".to_string())?;
+        for section in ["data", "evidence"] {
+            require(changed[section]["conditionVerified"] == true
+                && changed[section]["sinceSequenceNumber"] == baseline
+                && changed[section]["observedSequenceNumber"] == changed_sequence,
+                "clipboard change wait returned incorrect sequence evidence")?;
+        }
+        require(changed["evidence"]["dispatched"] == false, "clipboard wait dispatched an action")?;
+        let mut unchanged_args = wait_args(observed);
+        unchanged_args["timeoutMs"] = json!(120);
+        let unchanged = runtime.run_tool("observe.waitFor", &unchanged_args);
+        require(unchanged["ok"] == false && unchanged["error"]["code"] == "timeout"
+            && unchanged["evidence"]["conditionVerified"] == false
+            && unchanged["evidence"]["dispatched"] == false, "unchanged clipboard did not time out without mutation")?;
+        require(current_sequence()? == observed, "unchanged wait modified clipboard sequence")?;
+
+        let workflow = json!({"idempotencyKey":"private-clipboard-wait","evidenceLevel":"standard","steps":[
+            {"tool":"observe.waitFor","arguments":wait_args(baseline)}
+        ]});
+        let first = runtime.run_tool("workflow.run", &workflow);
+        require(first["ok"] == true && first["evidence"]["stepsRun"] == 1, "clipboard workflow did not execute its wait")?;
+        let receipt = &first["evidence"]["stepReceipts"]["0"]["result"]["evidence"];
+        require(receipt["conditionVerified"] == true && receipt["observedSequenceNumber"] == observed,
+            "clipboard workflow lost wait sequence evidence")?;
+        set("synthetic wait later", None)?;
+        let later = current_sequence()?;
+        require(later != observed, "second private write did not change sequence")?;
+        let mut replay_args = workflow.clone();
+        replay_args["replayOnly"] = json!(true);
+        let replay = runtime.run_tool("workflow.run", &replay_args);
+        require(replay["ok"] == true && replay["data"]["replayed"] == true
+            && replay["data"]["planId"] == first["data"]["planId"]
+            && replay["evidence"]["stepsRun"] == 0
+            && replay["evidence"]["dispatched"] == false
+            && replay["evidence"].get("stepReceipts").is_none(), "clipboard workflow replay resampled its wait")?;
+        let mut fresh_args = workflow;
+        fresh_args["idempotencyKey"] = json!("private-clipboard-wait-current");
+        let fresh = runtime.run_tool("workflow.run", &fresh_args);
+        require(fresh["ok"] == true && fresh["data"]["replayed"] == false
+            && fresh["evidence"]["stepsRun"] == 1
+            && fresh["evidence"]["stepReceipts"]["0"]["result"]["evidence"]["observedSequenceNumber"] == later,
+            "new clipboard workflow key did not observe current sequence")?;
+        require(current_sequence()? == later && get()?["clipboard"]["text"] == "synthetic wait later",
+            "clipboard wait or replay modified private clipboard contents")?;
+        for result in [changed, unchanged, first, replay, fresh] {
+            let encoded = serde_json::to_string(&result).map_err(|error| error.to_string())?;
+            require(!encoded.contains("synthetic wait") && !encoded.contains("synthetic C"),
+                "metadata-only clipboard wait returned synthetic clipboard content")?;
+        }
+        Ok(())
     }
 }

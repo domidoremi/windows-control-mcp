@@ -29,6 +29,26 @@ pub(crate) fn parse_window_bounds(args: &JsonObject) -> Result<[i32; 4], Automat
     Ok(bounds)
 }
 
+pub(crate) fn validate_clipboard_wait(args: &JsonObject) -> Result<Option<u32>, AutomationPlanError> {
+    if args.get("condition").and_then(Value::as_str).map(str::trim) != Some("clipboard_changed") {
+        return if args.contains_key("sinceSequenceNumber") {
+            Err(AutomationPlanError::new("$.sinceSequenceNumber",
+                "sinceSequenceNumber is supported only for condition=clipboard_changed."))
+        } else { Ok(None) };
+    }
+    for field in args.keys() {
+        if !matches!(field.as_str(), "condition" | "sinceSequenceNumber" | "timeoutMs" | "intervalMs") {
+            return Err(AutomationPlanError::new(format!("$.{field}"),
+                "Clipboard waits accept only condition, sinceSequenceNumber, timeoutMs and intervalMs."));
+        }
+    }
+    let since = args.get("sinceSequenceNumber")
+        .and_then(|value| integral_json_i64(value, 1..=i64::from(u32::MAX)))
+        .ok_or_else(|| AutomationPlanError::new("$.sinceSequenceNumber",
+            "clipboard_changed requires a nonzero u32 sinceSequenceNumber from clipboard.get."))?;
+    Ok(Some(since as u32))
+}
+
 pub(crate) fn validate_value_wait(args: &JsonObject) -> Result<(), AutomationPlanError> {
     let value_wait = matches!(args.get("condition").and_then(Value::as_str), Some("uia_value_equals" | "dom_value_equals"));
     match args.get("expectedValue") {
@@ -1308,6 +1328,17 @@ pub fn build_workflow_plan_checked(
     // Check the final arguments: patches must not redirect a bound step.
     let mut stopped = HashSet::new();
     for (index, step) in steps.iter().enumerate() {
+        if step.tool == "observe.waitFor" {
+            validate_clipboard_wait(&step.arguments).map_err(|error| WorkflowPlanError::new(
+                format!("$.steps[{index}].arguments{}", error.input_path.trim_start_matches('$')), error.message))?;
+            if step.arguments.get("condition").and_then(Value::as_str) == Some("clipboard_changed") {
+                for (field, bound) in [("sessionFromStep", step.session_from_step.is_some()),
+                    ("windowFromStep", step.window_from_step.is_some())] {
+                    if bound { return Err(WorkflowPlanError::new(format!("$.steps[{index}].{field}"),
+                        "Clipboard waits do not accept native session or window bindings.")); }
+                }
+            }
+        }
         if step.tool == "screenshot.capture" && step.arguments.get("saveFile") == Some(&Value::Bool(false)) {
             return Err(WorkflowPlanError::new(
                 format!("$.steps[{index}].arguments.saveFile"),
@@ -1534,6 +1565,31 @@ pub fn build_workflow_plan_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workflow_clipboard_wait_validates_patched_baseline_and_rejects_bindings() {
+        for baseline in [json!(1), json!(u32::MAX), json!(41.0)] {
+            let args = json!({"steps":[{"tool":"observe.waitFor","arguments":{"condition":"clipboard_changed","sinceSequenceNumber":baseline}}]});
+            assert!(build_workflow_plan_checked(args.as_object().unwrap()).is_ok(), "{args}");
+        }
+        for (binding, source) in [
+            ("sessionFromStep", json!({"tool":"observe.start","arguments":{"windowHandleHash":"fixture"}})),
+            ("windowFromStep", json!({"tool":"window.list","arguments":{"className":"Fixture"}})),
+        ] {
+            let mut args = json!({"steps":[source,{"tool":"observe.waitFor","arguments":{"condition":"clipboard_changed","sinceSequenceNumber":41}}]});
+            args["steps"][1][binding] = json!(0);
+            assert_eq!(build_workflow_plan_checked(args.as_object().unwrap()).unwrap_err().input_path, format!("$.steps[1].{binding}"));
+        }
+        for (patch, field) in [
+            (json!({"sinceSequenceNumber":0}), "sinceSequenceNumber"),
+            (json!({"query":{}}), "query"),
+            (json!({"condition":"window_present"}), "sinceSequenceNumber"),
+        ] {
+            let args = json!({"steps":[{"tool":"observe.waitFor","arguments":{"condition":"clipboard_changed","sinceSequenceNumber":41}}],
+                "recoveryPatches":[{"stepIndex":0,"arguments":patch}]});
+            assert_eq!(build_workflow_plan_checked(args.as_object().unwrap()).unwrap_err().input_path, format!("$.steps[0].arguments.{field}"));
+        }
+    }
 
     #[test]
     fn window_bounds_parse_preserves_integral_coordinates_at_i32_edges() {
