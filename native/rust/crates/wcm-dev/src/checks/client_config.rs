@@ -11,7 +11,7 @@ use crate::client_entry::{
     normalize_path_text, resolve_paths, CommandSpec, EntryPaths,
 };
 use crate::install::{
-    client_target, config_file_exists, default_claude_config_path, default_codex_config_path,
+    client_target, codex_client_target, config_file_exists, default_claude_config_path, default_codex_config_path,
     ensure_json_servers, parse_json_object,
 };
 
@@ -92,21 +92,41 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
 fn check_client_config_with_command(
     options: ClientConfigOptions, resolve_command: impl FnOnce(&EntryPaths) -> CommandSpec,
 ) -> ClientConfigCheckResult {
+    check_client_config_with_resolvers(options, resolve_command, default_codex_config_path)
+}
+
+fn check_client_config_with_resolvers(
+    options: ClientConfigOptions, resolve_command: impl FnOnce(&EntryPaths) -> CommandSpec,
+    resolve_codex_config: impl FnOnce() -> Result<PathBuf, String>,
+) -> ClientConfigCheckResult {
     let base_root = match options.root.as_deref() {
         Some(path) if !path.as_os_str().is_empty() => absolutize(path),
         _ => default_root(),
     };
-    let config_path = match options.config_path {
-        Some(path) if !path.as_os_str().is_empty() => absolutize(&path),
+    let explicit_config = options.config_path.filter(|path| !path.as_os_str().is_empty());
+    let default_codex_selected = explicit_config.is_none() && options.client == ConfigClient::Codex;
+    let resolved_config = match explicit_config {
+        Some(path) => Ok(absolutize(&path)),
         _ => match options.client {
-            ConfigClient::Auto => default_claude_config_path(),
-            ConfigClient::Codex => default_codex_config_path(),
+            ConfigClient::Auto => Ok(default_claude_config_path()),
+            ConfigClient::Codex => resolve_codex_config(),
         },
     };
+    let (config_path, path_error) = match resolved_config {
+        Ok(path) => (path, None),
+        Err(err) => (PathBuf::new(), Some(err)),
+    };
 
-    let target = client_target(&config_path);
+    let target = if default_codex_selected {
+        codex_client_target(&config_path, path_error.is_none())
+    } else {
+        client_target(&config_path)
+    };
     let mut config_issue = None;
-    let file = config_file_exists(&config_path);
+    let file = match &path_error {
+        Some(err) => Err(err.clone()),
+        None => config_file_exists(&config_path),
+    };
     let config_exists = matches!(file, Ok(true));
     let contents = file.and_then(|exists| {
         if exists {
@@ -118,11 +138,15 @@ fn check_client_config_with_command(
     let (parsed_entry, config_error) = match contents {
         Err(err) => {
             config_issue = Some(Issue::new(
-                "config_read_failed",
-                "Client config could not be read.",
+                if path_error.is_some() { "config_path_invalid" } else { "config_read_failed" },
+                if path_error.is_some() {
+                    "Codex config path could not be resolved. Fix CODEX_HOME or specify --config-path."
+                } else {
+                    "Client config could not be read."
+                },
                 Some(json!({ "path": config_path.to_string_lossy(), "error": err })),
             ));
-            (None, Some("read-error"))
+            (None, Some(if path_error.is_some() { "path-error" } else { "read-error" }))
         }
         Ok(None) => {
             config_issue = Some(Issue::new(
@@ -401,7 +425,13 @@ fn check_client_config_with_command(
         "entry-invalid" => Some(("reinstall-client-config", "entry-invalid")),
         _ => None,
     };
-    if entry_enabled != Some(true) {
+    if path_error.is_some() {
+        next_actions.push(NextAction {
+            action: "resolve-client-config-path".to_owned(),
+            command: "Set CODEX_HOME to an existing directory, remove it to use the default home, or specify --config-path explicitly.".to_owned(),
+            reason: "config_path_invalid".to_owned(),
+        });
+    } else if entry_enabled != Some(true) {
         next_actions.push(NextAction {
             action: if entry_enabled == Some(false) { "enable-client-config" } else { "fix-client-enabled" }.to_owned(),
             command: format!(
@@ -468,6 +498,70 @@ fn check_client_config_with_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_home_check_uses_resolved_config_and_explicit_paths_bypass_default_resolution() -> Result<(), String> {
+        let root = std::env::temp_dir().join(format!("wcm-dev-codex-home-{}", wcm_core::trace_id()));
+        fs::create_dir(&root).map_err(|e| e.to_string())?;
+        let binary = root.join("server.exe");
+        fs::write(&binary, b"fixture").map_err(|e| e.to_string())?;
+        let config = root.join("config.toml");
+        let original = format!("[mcp_servers.windows-control-mcp]\ncommand = {}\n",
+            serde_json::to_string(&binary.to_string_lossy()).map_err(|e| e.to_string())?);
+        fs::write(&config, &original).map_err(|e| e.to_string())?;
+        let command = |paths: &EntryPaths| CommandSpec {
+            runtime: "native-rust".to_owned(), command: paths.entrypoint_path.to_string_lossy().into_owned(),
+            args: Vec::new(), command_resolved_from_path: true,
+        };
+        let options = ClientConfigOptions {
+            root: Some(root.clone()), client: ConfigClient::Codex,
+            entrypoint_path: Some(binary), strict: true, ..Default::default()
+        };
+        let checked = check_client_config_with_resolvers(options.clone(), command, || Ok(config.clone()));
+        assert!(checked.ok, "{checked:?}");
+        assert_eq!(checked.config_status, "configured");
+        assert_eq!(checked.config_path, config.to_string_lossy());
+        assert_eq!(checked.client_target.client, "codex");
+        assert!(checked.client_target.default_config_path);
+        for client in [ConfigClient::Codex, ConfigClient::Auto] {
+            let explicit = check_client_config_with_resolvers(ClientConfigOptions {
+                client, config_path: Some(config.clone()), ..options.clone()
+            }, command, || panic!("explicit config must not resolve CODEX_HOME"));
+            assert!(explicit.ok, "{explicit:?}");
+            assert_eq!(explicit.client_target.config_format, "codex-toml");
+        }
+        assert_eq!(fs::read_to_string(config).map_err(|e| e.to_string())?, original);
+        fs::remove_dir_all(root).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn codex_home_check_reports_path_errors_without_config_fallback_or_install_hint() -> Result<(), String> {
+        let root = std::env::temp_dir().join(format!("wcm-dev-codex-home-error-{}", wcm_core::trace_id()));
+        fs::create_dir(&root).map_err(|e| e.to_string())?;
+        let binary = root.join("server.exe");
+        fs::write(&binary, b"fixture").map_err(|e| e.to_string())?;
+        let checked = check_client_config_with_resolvers(ClientConfigOptions {
+            root: Some(root.clone()), client: ConfigClient::Codex,
+            entrypoint_path: Some(binary), strict: true, ..Default::default()
+        }, |paths| CommandSpec {
+            runtime: "native-rust".to_owned(), command: paths.entrypoint_path.to_string_lossy().into_owned(),
+            args: Vec::new(), command_resolved_from_path: true,
+        }, || Err("CODEX_HOME must point to an existing directory".to_owned()));
+        assert!(!checked.ok);
+        assert_eq!(checked.config_status, "path-error");
+        assert!(checked.config_path.is_empty());
+        assert_eq!(checked.client_target.client, "codex");
+        assert!(!checked.client_target.default_config_path);
+        assert!(!checked.config_exists);
+        assert!(!checked.has_windows_control_mcp);
+        assert!(checked.observed_entry.is_none());
+        assert_eq!(checked.issues.len(), 1, "{checked:?}");
+        assert_eq!(checked.issues[0].code, "config_path_invalid");
+        assert_eq!(checked.next_actions.len(), 1);
+        assert_eq!(checked.next_actions[0].action, "resolve-client-config-path");
+        assert_eq!(fs::read_dir(&root).map_err(|e| e.to_string())?.count(), 1);
+        fs::remove_dir_all(root).map_err(|e| e.to_string())
+    }
 
     #[test]
     fn repair_hints_preserve_profiles_and_require_review_for_invalid_environment_or_override() -> Result<(), String> {
