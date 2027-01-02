@@ -1235,8 +1235,8 @@ pub fn build_workflow_plan_checked(
             None => None,
             Some(value) => {
                 let path = format!("$.steps[{step_idx}].targetFromStep");
-                if !matches!(tool.as_str(), "target.read" | "target.preview" | "screenshot.capture" | "action.interact" | "action.setValue" | "action.select") {
-                    return Err(WorkflowPlanError::new(path, "Only target.read, target.preview, screenshot.capture, action.interact, action.setValue and action.select accept targetFromStep."));
+                if !matches!(tool.as_str(), "target.read" | "target.preview" | "target.list" | "screenshot.capture" | "action.interact" | "action.setValue" | "action.select") {
+                    return Err(WorkflowPlanError::new(path, "Only target.read, target.preview, target.list, screenshot.capture, action.interact, action.setValue and action.select accept targetFromStep."));
                 }
                 let Some(index) = integral_json_i64(value, 0..=(step_idx as i64 - 1)) else {
                     return Err(WorkflowPlanError::new(path, "targetFromStep must be the zero-based index of an earlier target.resolve step."));
@@ -1370,6 +1370,28 @@ pub fn build_workflow_plan_checked(
                 if step.arguments.contains_key(field) {
                     return Err(WorkflowPlanError::new(
                         format!("$.steps[{index}].arguments.{field}"), "Omit explicit target and window IDs when using targetFromStep.",
+                    ));
+                }
+            }
+            if step.tool == "target.list" {
+                if step.arguments.contains_key("rootTargetId") {
+                    return Err(WorkflowPlanError::new(
+                        format!("$.steps[{index}].arguments.rootTargetId"),
+                        "Omit rootTargetId when targetFromStep selects the container.",
+                    ));
+                }
+                let session_scoped = resolve.session_from_step.is_some_and(|session| {
+                    let start = &steps[session];
+                    start.window_from_step.is_some() || start.arguments.get("windowHandleHash")
+                        .or_else(|| start.arguments.get("hints")?.get("windowHandleHash"))
+                        .and_then(Value::as_str).is_some_and(|hash| !hash.trim().is_empty())
+                });
+                let scoped = resolve.window_from_step.is_some() || session_scoped
+                    || resolve_window_hash("uia", &resolve.arguments).ok().flatten().is_some();
+                if resolve.arguments.get("kind").and_then(Value::as_str) != Some("uia") || !scoped {
+                    return Err(WorkflowPlanError::new(
+                        format!("$.steps[{index}].targetFromStep"),
+                        "target.list requires a window-scoped UIA target.resolve source.",
                     ));
                 }
             }
@@ -1834,7 +1856,7 @@ mod tests {
         for index in [json!(-1),json!(0.5),json!("0"),json!(null),json!(2),json!(3)] {
             assert_eq!(from(index).unwrap_err().input_path, "$.steps[2].targetFromStep");
         }
-        for tool in ["target.read", "target.preview", "screenshot.capture", "action.interact", "action.setValue", "action.select"] {
+        for tool in ["target.read", "target.preview", "target.list", "screenshot.capture", "action.interact", "action.setValue", "action.select"] {
             let consumer = json!({"tool":tool,"targetFromStep":0});
             assert!(plan(json!({"steps":[resolve,consumer]})).is_ok());
             for field in ["targetId", "windowHandleHash"] {
@@ -2194,6 +2216,112 @@ mod tests {
             args["steps"][1][field] = if field == "alwaysRun" { json!(true) } else { json!(0) };
             assert_eq!(plan(args).unwrap_err().input_path, format!("$.steps[1].{field}"));
         }
+    }
+
+    #[test]
+    fn workflow_target_list_container_binding_preserves_filters_and_plan_identity() {
+        let plan = |args: Value| build_workflow_plan_checked(args.as_object().unwrap());
+        let resolve = json!({"tool":"target.resolve","arguments":{"kind":"uia",
+            "query":{"windowHandleHash":"fixture","automationId":"ScopeA"}}});
+        let controls = json!({"tool":"target.list","targetFromStep":0,"arguments":{
+            "controlType":"Button","nameExact":"Shared descendant","isEnabled":true,"offset":1,"limit":2}});
+        let base = json!({"steps":[resolve,resolve,controls]});
+        let original = plan(base.clone()).unwrap();
+        assert_eq!(original.steps[2].target_from_step, Some(0));
+        assert_eq!(original.steps[2].arguments, controls["arguments"].as_object().unwrap().clone());
+        assert!(!original.steps[2].arguments.contains_key("rootTargetId"));
+        assert!(!original.steps[2].arguments.contains_key("targetId"));
+        let mut second_source = base.clone();
+        second_source["steps"][2]["targetFromStep"] = json!(1);
+        assert_ne!(plan(second_source).unwrap().current_plan_id, original.current_plan_id);
+        let mut normalized = base.clone();
+        normalized["steps"][2]["targetFromStep"] = json!(0.0);
+        assert_eq!(plan(normalized).unwrap().current_plan_id, original.current_plan_id);
+        let mut paged = base.clone();
+        paged["recoveryPatches"] = json!([{"stepIndex":2,"arguments":{"offset":2}}]);
+        let patched = plan(paged).unwrap();
+        assert_eq!(patched.steps[2].arguments["offset"], 2);
+        assert_ne!(patched.current_plan_id, original.current_plan_id);
+        for field in ["rootTargetId", "targetId", "windowHandleHash"] {
+            for via_patch in [false, true] {
+                let mut args = base.clone();
+                if via_patch {
+                    args["recoveryPatches"] = json!([{"stepIndex":2,"arguments":{(field):"other"}}]);
+                } else {
+                    args["steps"][2]["arguments"][field] = json!("other");
+                }
+                assert_eq!(plan(args).unwrap_err().input_path, format!("$.steps[2].arguments.{field}"));
+            }
+        }
+    }
+
+    #[test]
+    fn workflow_target_list_container_binding_requires_final_scoped_uia_source() {
+        let plan = |args: Value| build_workflow_plan_checked(args.as_object().unwrap());
+        let controls = json!({"tool":"target.list","targetFromStep":0});
+        let source = json!({"tool":"target.resolve","arguments":{"kind":"uia","windowHandleHash":"fixture"}});
+        let base = json!({"steps":[source,controls]});
+        assert!(plan(base.clone()).is_ok());
+        for kind in ["dom","point","ocr","image","window-region"] {
+            for via_patch in [false, true] {
+                let mut args = base.clone();
+                if via_patch {
+                    args["recoveryPatches"] = json!([{"stepIndex":0,"arguments":{"kind":kind}}]);
+                } else {
+                    args["steps"][0]["arguments"]["kind"] = json!(kind);
+                }
+                assert_eq!(plan(args).unwrap_err().input_path, "$.steps[1].targetFromStep");
+            }
+        }
+        for arguments in [json!({"kind":"uia"}),
+            json!({"kind":"uia","windowHandleHash":" "}),
+            json!({"kind":"uia","windowHandleHash":null}),
+            json!({"kind":"uia","windowHandleHash":"fixture","query":{"windowHandleHash":"other"}}),
+        ] {
+            let mut args = base.clone();
+            args["steps"][0]["arguments"] = arguments;
+            assert_eq!(plan(args).unwrap_err().input_path, "$.steps[1].targetFromStep");
+        }
+        let mut patched_scope = base.clone();
+        patched_scope["recoveryPatches"] = json!([{"stepIndex":0,"arguments":{"windowHandleHash":null}}]);
+        assert_eq!(plan(patched_scope).unwrap_err().input_path, "$.steps[1].targetFromStep");
+        let mut repaired_scope = base.clone();
+        repaired_scope["steps"][0]["arguments"] = json!({"kind":"uia"});
+        repaired_scope["recoveryPatches"] = json!([{"stepIndex":0,"arguments":{"query":{"windowHandleHash":"fixture"}}}]);
+        assert!(plan(repaired_scope).is_ok());
+        for index in [json!(-1),json!(0.5),json!("0"),json!(null),json!(1),json!(2)] {
+            let mut args = base.clone();
+            args["steps"][1]["targetFromStep"] = index;
+            assert_eq!(plan(args).unwrap_err().input_path, "$.steps[1].targetFromStep");
+        }
+    }
+
+    #[test]
+    fn workflow_target_list_container_binding_accepts_only_scoped_session_chains() {
+        let plan = |args: Value| build_workflow_plan_checked(args.as_object().unwrap());
+        let window = json!({"tool":"window.list","arguments":{"processId":42}});
+        let controls = json!({"tool":"target.list","targetFromStep":2});
+        let resolve = json!({"tool":"target.resolve","sessionFromStep":1,"arguments":{"kind":"uia"}});
+        for start in [json!({"tool":"observe.start","windowFromStep":0}),
+            json!({"tool":"observe.start","arguments":{"windowHandleHash":"fixture"}}),
+            json!({"tool":"observe.start","arguments":{"hints":{"windowHandleHash":"fixture"}}}),
+        ] {
+            assert!(plan(json!({"steps":[window,start,resolve,controls]})).is_ok());
+        }
+        assert!(plan(json!({"steps":[window,{"tool":"observe.start"},
+            {"tool":"target.resolve","windowFromStep":0,"arguments":{"kind":"uia"}},controls]})).is_ok());
+        for start in [json!({"tool":"observe.start"}),
+            json!({"tool":"observe.start","arguments":{"windowHandleHash":" "}}),
+            json!({"tool":"observe.start","arguments":{"hints":{"windowHandleHash":null}}}),
+        ] {
+            assert_eq!(plan(json!({"steps":[window,start,resolve,controls]})).unwrap_err().input_path, "$.steps[3].targetFromStep");
+        }
+        let mut patched = json!({"steps":[window,
+            {"tool":"observe.start","arguments":{"hints":{"windowHandleHash":"fixture"}}},resolve,controls],
+            "recoveryPatches":[{"stepIndex":1,"arguments":{"hints":{}}}]});
+        assert_eq!(plan(patched.clone()).unwrap_err().input_path, "$.steps[3].targetFromStep");
+        patched["recoveryPatches"] = json!([{"stepIndex":1,"arguments":{"requestKey":"other"}}]);
+        assert_eq!(plan(patched).unwrap_err().input_path, "$.steps[2].sessionFromStep");
     }
 
     #[test]

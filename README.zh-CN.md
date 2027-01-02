@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.100.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.101.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -191,7 +191,7 @@ UIA 客户端在访问控件前禁用并确认 `AutoSetFocus`。客户端创建�
 
 `target.list` 必须且只能指定一种范围：`window.list` 得到的 `windowHandleHash`，或在窗口内通过 UIA `target.resolve` 得到的 `rootTargetId`。只列出后代，不包含根自身。不读取 UIA `Value`、不执行动作、不缓存目标或生成 `targetId`。可选的 `controlType` 按完整名称匹配，忽略 ASCII 大小写。`limit` 范围为 1–50（默认 20），`timeoutMs` 范围为 50–5000（默认 1000）。
 
-使用 `{"rootTargetId":"<containerTargetId>","controlType":"Button","evidenceLevel":"standard"}` 列出单个容器。每页在原窗口中重新匹配缓存的 runtime identity 和筛选条件（包括 `nameExact`）；根消失或改变时，不改用同名控件，也不退回整窗。缓存内容和驻留时间保持不变。根定位、后代扫描和前后的窗口归属确认共用一个截止时间及总计 2,000 次节点访问额度，重复访问也计数。此模式仍需在整窗内定位根，不保证提速。剩余额度内无法完成最终身份或归属确认时，调用失败且不返回行。续页继续指定相同 `rootTargetId`，每页重新观察实时树。`rootTargetId` 不能与 `windowFromStep` 组合，容器列表不支持 `targetFromStep`。
+使用 `{"rootTargetId":"<containerTargetId>","controlType":"Button","evidenceLevel":"standard"}` 列出单个容器。每页在原窗口中重新匹配缓存的 runtime identity 和筛选条件（包括 `nameExact`）；根消失或改变时，不改用同名控件，也不退回整窗。缓存内容和驻留时间保持不变。根定位、后代扫描和前后的窗口归属确认共用一个截止时间及总计 2,000 次节点访问额度，重复访问也计数。此模式仍需在整窗内定位根，不保证提速。剩余额度内无法完成最终身份或归属确认时，调用失败且不返回行。续页继续指定相同 `rootTargetId`，每页重新观察实时树。`rootTargetId` 不能与 `windowFromStep` 组合。在 `workflow.run` 的 `target.list` 上使用 `targetFromStep`，将前序窗口限定 UIA `target.resolve` 的结果绑定为 `rootTargetId`。省略显式 `rootTargetId`、`targetId`、`windowHandleHash` 及其他步骤绑定。预览检查补丁后的最终计划，不解析或扫描；来源缺少 ID 时在解析步骤停止，不执行中间操作。首次结果使用 `data.controlLists`；回放仅返回历史 `controlListSummaries`，不重新解析或列举。
 
 `{"windowHandleHash":"<windowHandleHash>","name":"save","controlType":"Button","evidenceLevel":"standard"}` 可列出“Save”和“Save a copy”等按钮。只要“Save”时，将 `"name":"save"` 换成 `"nameExact":"Save"`。前者去除查询词首尾空白，按子串匹配并忽略 ASCII 大小写；后者区分大小写和首尾空白。两者不能同时使用。筛选依据完整的 UIA 名称，先匹配，再分页和截短预览。
 
