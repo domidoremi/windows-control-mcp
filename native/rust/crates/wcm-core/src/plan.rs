@@ -1425,6 +1425,12 @@ pub fn build_workflow_plan_checked(
             }
         }
         if let Some(source) = step.window_from_step {
+            if step.tool == "target.list" && step.arguments.contains_key("rootTargetId") {
+                return Err(WorkflowPlanError::new(
+                    format!("$.steps[{index}].arguments.rootTargetId"),
+                    "Omit rootTargetId when windowFromStep selects the window.",
+                ));
+            }
             let lookup = &steps[source];
             if lookup.tool == "window.list"
                 && lookup.arguments.get("offset").and_then(Value::as_f64).is_some_and(|offset| offset > 0.0)
@@ -2193,6 +2199,13 @@ mod tests {
     #[test]
     fn workflow_target_list_window_binding_checks_patched_sources_and_selectors() {
         let plan = |args: Value| build_workflow_plan_checked(args.as_object().unwrap());
+        let scoped = json!({"steps":[{"tool":"target.list","arguments":{"rootTargetId":"container","limit":1}}]});
+        let root_plan = plan(scoped.clone()).unwrap();
+        assert_eq!(root_plan.steps[0].arguments["rootTargetId"], "container");
+        assert!(!root_plan.steps[0].arguments.contains_key("windowHandleHash"));
+        let mut root_patch = scoped;
+        root_patch["recoveryPatches"] = json!([{"stepIndex":0,"arguments":{"windowHandleHash":"other"}}]);
+        assert!(plan(root_patch).is_err());
         let list = json!({"tool":"window.list","arguments":{"processId":42}});
         let controls = json!({"tool":"target.list","windowFromStep":0,
             "arguments":{"controlType":"Button","offset":20,"limit":10}});
@@ -2217,6 +2230,7 @@ mod tests {
         unfiltered["recoveryPatches"] = json!([{"stepIndex":0,"arguments":{"titleExact":"Dialog"}}]);
         assert!(plan(unfiltered).is_ok());
         for (patch, field) in [
+            (json!({"rootTargetId":"container"}), "rootTargetId"),
             (json!({"targetId":"other"}), "targetId"),
             (json!({"sessionId":"other"}), "sessionId"),
             (json!({"windowHandleHash":"window_pending"}), "windowHandleHash"),

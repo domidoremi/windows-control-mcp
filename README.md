@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.98.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.99.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -189,7 +189,9 @@ When searching by `runtimeIdHash` with `index` omitted or set to `0`, `target.re
 
 If `target.resolve` returns `stale_target` with `uiaFailureStage="target_readback"`, a selected property no longer matched or could not be confirmed after the search. Check `evidence.mismatchedSelector` with `evidenceLevel="standard"`. Run `target.list` again in the same window and confirm the intended control before retrying.
 
-`target.list` requires an explicit window and lists only its descendants. It never reads UIA `Value`, performs actions, caches targets or issues a `targetId`. The optional `controlType` filter matches exactly, ignoring ASCII case. `limit` accepts 1–50 (default 20); `timeoutMs` accepts 50–5000 (default 1000).
+`target.list` requires exactly one scope: `windowHandleHash` from `window.list`, or `rootTargetId` from a window-scoped UIA `target.resolve`. It lists descendants only, excluding the root. It never reads UIA `Value`, performs actions, caches targets or issues a `targetId`. The optional `controlType` filter matches exactly, ignoring ASCII case. `limit` accepts 1–50 (default 20); `timeoutMs` accepts 50–5000 (default 1000).
+
+Use `{"rootTargetId":"<containerTargetId>","controlType":"Button","evidenceLevel":"standard"}` to list one container. Each page refinds its cached runtime identity and selectors (including `nameExact`) in the original window; a changed or missing root never falls back to a same-name peer or the whole window. The cache and its residence time are unchanged. Root lookup, descendant scan and before/after window-membership checks share one deadline and a total 2,000-node visit budget, including repeated visits. This does not bypass whole-window root lookup or guarantee faster discovery. If final identity or membership cannot be confirmed within the remaining budget, the call fails without rows. Keep `rootTargetId` on subsequent pages; each page observes the live tree again. `windowFromStep` cannot be combined with `rootTargetId`; `targetFromStep` is not supported for container listing.
 
 `{"windowHandleHash":"<windowHandleHash>","name":"save","controlType":"Button","evidenceLevel":"standard"}` finds buttons such as “Save” and “Save a copy”. Use `"nameExact":"Save"` instead for only the full label, including case and surrounding spaces. `name` trims the query and ignores ASCII case. Use one name filter at a time. Matching uses the full UIA name before preview truncation and pagination.
 

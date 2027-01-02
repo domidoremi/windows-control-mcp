@@ -19,6 +19,11 @@ pub(crate) struct ControlFilter<'a> {
     pub is_selected: Option<bool>,
 }
 
+pub(crate) enum ControlListRoot<'a> {
+    Window(&'a str),
+    Target(&'a crate::types::JsonObject),
+}
+
 fn attach_scroll_item_readback(
     out: &mut crate::types::JsonObject, before: Option<bool>, after: Option<bool>, acknowledged: bool,
 ) {
@@ -109,7 +114,7 @@ fn attach_range_value_readback(
 
 #[cfg(windows)]
 mod imp {
-    use super::{ControlFilter, MAX_TRAVERSAL_NODES, StateProperty, RangeValueSample, ScrollPercentSample,
+    use super::{ControlFilter, ControlListRoot, MAX_TRAVERSAL_NODES, StateProperty, RangeValueSample, ScrollPercentSample,
         validate_scroll_percent_input, attach_scroll_percent_readback,
         attach_range_value_readback, attach_scroll_item_readback, attach_set_toggle_readback};
     use std::collections::VecDeque;
@@ -693,6 +698,7 @@ mod imp {
 
     struct TraversalBudget<F> {
         deadline: Instant,
+        node_limit: usize,
         now: F,
         crossed_by: Option<&'static str>,
         deferred_id_error: Option<ProviderError>,
@@ -700,7 +706,12 @@ mod imp {
 
     impl<F: Fn() -> Instant> TraversalBudget<F> {
         fn new(deadline: Instant, now: F) -> Self {
-            Self { deadline, now, crossed_by: None, deferred_id_error: None }
+            Self { deadline, node_limit: MAX_TRAVERSAL_NODES, now, crossed_by: None, deferred_id_error: None }
+        }
+
+        fn with_node_limit(mut self, limit: usize) -> Self {
+            self.node_limit = limit.min(MAX_TRAVERSAL_NODES);
+            self
         }
 
         fn matches_runtime_id(
@@ -975,7 +986,7 @@ mod imp {
                 truncated_by_timeout = true;
                 break;
             }
-            if visited >= MAX_TRAVERSAL_NODES {
+            if visited >= budget.node_limit {
                 truncated_by_nodes = true;
                 break;
             }
@@ -1092,6 +1103,15 @@ mod imp {
         let started = Instant::now();
         let budget_ms = timeout_ms.clamp(50, 5000);
         let deadline = started + Duration::from_millis(budget_ms);
+        search_window_until(automation, window_handle_hash, started, deadline, scope, index, matches)
+    }
+
+    fn search_window_until(
+        automation: &IUIAutomation, window_handle_hash: Option<&str>,
+        started: Instant, deadline: Instant, scope: UiaSearchScope, index: usize,
+        matches: impl FnMut(&IUIAutomationElement, &mut TraversalBudget<fn() -> Instant>) -> Result<bool, ProviderError>,
+    ) -> Result<WindowSearch, ProviderError> {
+        let budget_ms = deadline.saturating_duration_since(started).as_millis() as u64;
         let root_started = Instant::now();
         let mut timing = UiaSearchTiming::new(budget_ms);
         let root_result = resolve_root(automation, window_handle_hash, &mut timing, deadline);
@@ -1398,6 +1418,22 @@ mod imp {
             Ok(false)
         }
 
+        fn visit_element(
+            &mut self, node: &IUIAutomationElement, budget: &mut TraversalBudget<fn() -> Instant>,
+        ) -> Result<bool, ProviderError> {
+            let Some(kind) = budget.read("CurrentControlType", || unsafe { node.CurrentControlType() }
+                .map(control_type_name)
+                .map_err(|err| ProviderError::unavailable(format!("UIA ControlType read failed: {err}"))))?
+            else { return Ok(false) };
+            self.visit(kind, budget, |property| control_flag(node, property),
+                |budget| read_control_name(node, budget),
+                |budget| read_control_label(node, budget, "CurrentAutomationId", || unsafe { node.CurrentAutomationId() }),
+                |budget| budget.read("ClassName", || Ok(class_name_sample(unsafe {
+                    node.GetCurrentPropertyValueEx(UIA_ClassNamePropertyId, true)
+                }))),
+                |budget, name, id| read_control(node, kind, budget, name, id))
+        }
+
         fn insert_evidence<T>(&self, outcome: &WalkOutcome<T>, out: &mut JsonObject) {
             outcome.insert_evidence(out);
             if outcome.found.is_some() {
@@ -1493,7 +1529,7 @@ mod imp {
         Ok(Some(row))
     }
 
-    pub(crate) fn uia_list(
+    fn uia_list_window(
         window: &str, filter: ControlFilter<'_>, offset: usize, limit: usize, timeout_ms: u64,
     ) -> Result<(Vec<Value>, JsonObject), ProviderError> {
         let mut page = ControlPage { filter, unknown_filter: None, skip: offset, limit, controls: Vec::new() };
@@ -1504,19 +1540,7 @@ mod imp {
             search_attempted = true;
             let search = search_window(
                 &automation, Some(window), timeout_ms, UiaSearchScope::Descendants, 0,
-                |node, budget| {
-                    let Some(kind) = budget.read("CurrentControlType", || unsafe { node.CurrentControlType() }
-                        .map(control_type_name)
-                        .map_err(|err| ProviderError::unavailable(format!("UIA ControlType read failed: {err}"))))?
-                    else { return Ok(false) };
-                    page.visit(kind, budget, |property| control_flag(node, property),
-                        |budget| read_control_name(node, budget),
-                        |budget| read_control_label(node, budget, "CurrentAutomationId", || unsafe { node.CurrentAutomationId() }),
-                        |budget| budget.read("ClassName", || Ok(class_name_sample(unsafe {
-                            node.GetCurrentPropertyValueEx(UIA_ClassNamePropertyId, true)
-                        }))),
-                        |budget, name, id| read_control(node, kind, budget, name, id))
-                },
+                |node, budget| page.visit_element(node, budget),
             )?;
             let mut out = JsonObject::new();
             page.insert_evidence(&search.outcome, &mut out);
@@ -1531,6 +1555,172 @@ mod imp {
         }).map_err(|mut error| {
             error.payload.insert("uiaInitializationAttempted".into(), json!(true));
             error.payload.insert("uiaSearchAttempted".into(), json!(search_attempted));
+            error
+        })?;
+        Ok((page.controls, payload))
+    }
+
+    pub(crate) fn uia_list(
+        root: ControlListRoot<'_>, filter: ControlFilter<'_>, offset: usize, limit: usize, timeout_ms: u64,
+    ) -> Result<(Vec<Value>, JsonObject), ProviderError> {
+        match root {
+            ControlListRoot::Window(window) => uia_list_window(window, filter, offset, limit, timeout_ms),
+            ControlListRoot::Target(target) => uia_list_target(target, filter, offset, limit, timeout_ms),
+        }
+    }
+
+    fn list_with_identity<T>(
+        mut matches: impl FnMut() -> Result<bool, ProviderError>,
+        scan: impl FnOnce() -> Result<T, ProviderError>,
+    ) -> Result<T, ProviderError> {
+        if !matches()? { return Err(stale_list_root()); }
+        let result = scan();
+        if !matches()? { return Err(stale_list_root()); }
+        result
+    }
+
+    fn stale_list_root() -> ProviderError {
+        let mut error = uia_error("stale_target", "The original UIA container identity is unavailable or changed.", "list");
+        error.payload.insert("uiaStateIdentityMatched".into(), json!(false));
+        error.payload.insert("searchComplete".into(), json!(false));
+        error
+    }
+
+    fn list_scope_limit(reason: &str) -> ProviderError {
+        let mut error = uia_error("target_not_found", "Container window membership could not be confirmed within the traversal limits.", "list");
+        error.payload.insert("searchComplete".into(), json!(false));
+        error.payload.insert("truncated".into(), json!(true));
+        error.payload.insert("truncationReason".into(), json!(reason));
+        error
+    }
+
+    fn list_root_in_window<T, F: Fn() -> Instant>(
+        mut node: T, budget: &mut TraversalBudget<F>, visited: &std::cell::Cell<usize>,
+        mut is_window: impl FnMut(&T) -> Result<bool, ProviderError>,
+        mut parent: impl FnMut(&T) -> Result<Option<T>, ProviderError>,
+    ) -> Result<bool, ProviderError> {
+        let timeout = || uia_error("timeout", "Container membership confirmation exceeded the list budget.", "list");
+        for depth in 0..=MAX_TRAVERSAL_DEPTH {
+            if visited.get() >= MAX_TRAVERSAL_NODES { return Err(list_scope_limit("node_limit")); }
+            visited.set(visited.get() + 1);
+            if budget.read("CompareElements", || is_window(&node))?.ok_or_else(timeout)? { return Ok(true); }
+            if depth == MAX_TRAVERSAL_DEPTH { return Err(list_scope_limit("depth_limit")); }
+            let Some(next) = budget.read("GetParentElement", || parent(&node))?.ok_or_else(timeout)? else { return Ok(false) };
+            node = next;
+        }
+        unreachable!()
+    }
+
+    fn uia_list_target(
+        target: &JsonObject, filter: ControlFilter<'_>, offset: usize, limit: usize, timeout_ms: u64,
+    ) -> Result<(Vec<Value>, JsonObject), ProviderError> {
+        let required = |key: &str| target.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+        let hash = required("windowHandleHash").ok_or_else(|| uia_error(
+            "unsupported_target", "Listing a UIA container requires windowHandleHash.", "list"))?;
+        let expected_id = required("runtimeIdHash").ok_or_else(|| uia_error(
+            "unsupported_target", "Listing a UIA container requires runtimeIdHash.", "list"))?;
+        let query_object = target_to_action_query(target);
+        let query = UiaQuery::from_object(&query_object)?;
+        let mut page = ControlPage { filter, unknown_filter: None, skip: offset, limit, controls: Vec::new() };
+        let mut search_attempted = false;
+        let visited = std::cell::Cell::new(0usize);
+        let root_lookup_visits = std::cell::Cell::new(0usize);
+        let payload = observe_search(|| {
+            let _com = ComGuard::init()?;
+            let automation = create_automation()?;
+            let started = Instant::now();
+            let budget_ms = timeout_ms.clamp(50, 5000);
+            let deadline = started + Duration::from_millis(budget_ms);
+            let mut identity_budget = TraversalBudget::new(deadline, Instant::now as fn() -> Instant);
+            let original = identity_budget.read("ContainerWindowIdentity", || Ok(visual_target_by_hash(hash)))?
+                .ok_or_else(|| uia_error("timeout", "Container window lookup exceeded the list budget.", "list"))?
+                .ok_or_else(stale_list_root)?;
+            search_attempted = true;
+            // Preserve cached selectors (including nameExact) without taking a new
+            // target snapshot or redirecting to a same-name peer.
+            let mut lookup = search_window_until(&automation, Some(hash), started, deadline,
+                UiaSearchScope::Subtree, 0, |node, budget| query.matches(node, budget))?;
+            visited.set(lookup.outcome.visited_nodes);
+            root_lookup_visits.set(lookup.outcome.visited_nodes);
+            let root_lookup_ms = started.elapsed().as_millis() as u64;
+            let Some(root) = lookup.outcome.found.take() else {
+                let mut error = if lookup.outcome.truncated_by_timeout {
+                    uia_error("timeout", "Container lookup exceeded the list budget.", "list")
+                } else if lookup.outcome.is_truncated() {
+                    uia_error("target_not_found", "Container lookup is incomplete; its absence is not established.", "list")
+                } else { stale_list_root() };
+                lookup.outcome.insert_evidence(&mut error.payload);
+                error.payload.insert("observationCompleted".into(), json!(false));
+                return Err(error);
+            };
+            let root_visits = lookup.outcome.visited_nodes;
+            let window_root = identity_budget.read("ElementFromHandle", || unsafe { automation.ElementFromHandle(original.0) }
+                .map_err(|error| ProviderError::unavailable(format!("Container window binding failed: {error}"))))?
+                .ok_or_else(|| uia_error("timeout", "Container window binding exceeded the list budget.", "list"))?;
+            let walker = identity_budget.read("ControlViewWalker", || unsafe { automation.ControlViewWalker() }
+                .map_err(|error| ProviderError::unavailable(format!("ControlViewWalker failed: {error}"))))?
+                .ok_or_else(|| uia_error("timeout", "Container walker setup exceeded the list budget.", "list"))?;
+            let outcome = list_with_identity(|| {
+                let identity_matches = identity_budget.read("ContainerIdentity", || Ok(
+                    TargetIdentity::capture(original.0) == Some(original.1)
+                        && visual_target_by_hash(hash) == Some(original)
+                        && element_runtime_id_hash(&root).ok().is_some_and(|id| id.eq_ignore_ascii_case(expected_id))
+                ))?.ok_or_else(|| uia_error("timeout", "Container identity confirmation exceeded the list budget.", "list"))?;
+                if !identity_matches { return Ok(false); }
+                let selectors_match = query.matches(&root, &mut identity_budget)?;
+                if Instant::now() >= deadline { return Err(uia_error("timeout", "Container selector confirmation exceeded the list budget.", "list")); }
+                if !selectors_match { return Ok(false); }
+                list_root_in_window(root.clone(), &mut identity_budget, &visited,
+                    |node| unsafe { automation.CompareElements(node, &window_root) }.map(|same| same.as_bool())
+                        .map_err(|error| ProviderError::unavailable(format!("Container window comparison failed: {error}"))),
+                    |node| {
+                        let mut raw = std::ptr::null_mut();
+                        let hr = unsafe { (Interface::vtable(&walker).GetParentElement)(Interface::as_raw(&walker), Interface::as_raw(node), &mut raw) };
+                        unsafe { element_from_walk_result(hr, raw) }
+                            .map_err(|error| ProviderError::unavailable(format!("Container parent lookup failed: {error}")))
+                    })
+            }, || {
+                let mut outcome = walk_breadth_first(root.clone(), UiaSearchScope::Descendants, 0,
+                    TraversalBudget::new(deadline, Instant::now as fn() -> Instant)
+                        .with_node_limit(MAX_TRAVERSAL_NODES.saturating_sub(visited.get())),
+                    |node, budget| page.visit_element(node, budget),
+                    |node, step| walk_element(&walker, node, step));
+                visited.set(visited.get() + outcome.visited_nodes);
+                outcome.finish_by(deadline, Instant::now());
+                outcome.check_read_error()?;
+                if outcome.truncated_by_timeout {
+                    let mut error = uia_error("timeout", "Container descendant scan exceeded the list budget.", "list");
+                    outcome.insert_evidence(&mut error.payload);
+                    return Err(error);
+                }
+                Ok(outcome)
+            })?;
+            let mut out = JsonObject::new();
+            page.insert_evidence(&outcome, &mut out);
+            out.insert("visitedNodes".into(), json!(visited.get()));
+            out.insert("rootLookupVisitedNodes".into(), json!(root_visits));
+            out.insert("descendantVisitedNodes".into(), json!(outcome.visited_nodes));
+            out.insert("identityVisitedNodes".into(), json!(visited.get() - root_visits - outcome.visited_nodes));
+            out.insert("uiaSearchTiming".into(), json!({"budgetMs":budget_ms,
+                "elapsedMs":started.elapsed().as_millis() as u64, "rootLookupMs":root_lookup_ms,
+                "scope":"root_lookup_descendants_and_identity_excludes_com_initialization"}));
+            let complete = out["searchComplete"] == true;
+            out.insert("uiaInitializationAttempted".into(), json!(true));
+            out.insert("uiaSearchAttempted".into(), json!(true));
+            out.insert("uiaStateIdentityMatched".into(), json!(true));
+            out.insert("observationCompleted".into(), json!(complete));
+            out.insert("observationStatus".into(), json!(if complete { "observed" } else { "incomplete" }));
+            out.insert("rootScope".into(), json!("target_descendants"));
+            out.insert("route".into(), json!("uia"));
+            out.insert("mode".into(), json!("rust-uia"));
+            Ok(out)
+        }).map_err(|mut error| {
+            error.payload.insert("uiaInitializationAttempted".into(), json!(true));
+            error.payload.insert("uiaSearchAttempted".into(), json!(search_attempted));
+            if root_lookup_visits.get() > 0 {
+                error.payload.insert("visitedNodes".into(), json!(visited.get()));
+                error.payload.insert("rootLookupVisitedNodes".into(), json!(root_lookup_visits.get()));
+            }
             error
         })?;
         Ok((page.controls, payload))
@@ -3866,6 +4056,82 @@ mod imp {
         use serde_json::json;
 
         use super::*;
+
+        #[test]
+        fn uia_list_identity_discards_rows_on_stale_or_late_confirmation() {
+            use std::cell::Cell;
+            for checks in [[false, true], [true, false], [true, true]] {
+                let calls = Cell::new(0);
+                let scanned = Cell::new(false);
+                let result = list_with_identity(|| {
+                    let index = calls.get(); calls.set(index + 1); Ok(checks[index])
+                }, || { scanned.set(true); Ok(vec!["private row"]) });
+                assert_eq!(scanned.get(), checks[0]);
+                if checks == [true, true] { assert_eq!(result.unwrap(), vec!["private row"]); }
+                else {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code, "stale_target");
+                    assert!(!serde_json::to_string(&error.payload).unwrap().contains("private row"));
+                }
+            }
+            let checks = Cell::new(0);
+            let late = list_with_identity(|| {
+                checks.set(checks.get() + 1);
+                if checks.get() == 2 { Err(uia_error("timeout", "Late confirmation", "list")) } else { Ok(true) }
+            }, || Ok(vec!["private row"])).unwrap_err();
+            assert_eq!(late.code, "timeout");
+            let scan_error = list_with_identity(|| Ok(true), || Err::<(), _>(ProviderError::unavailable("scan failed"))).unwrap_err();
+            assert_eq!(scan_error.message, "scan failed");
+        }
+
+        #[test]
+        fn uia_list_membership_requires_original_window_with_shared_limits() {
+            use std::cell::Cell;
+            let start = Instant::now();
+            let deadline = start + Duration::from_millis(50);
+            for parent_window in [1, 2] {
+                let mut budget = TraversalBudget::new(deadline, || start);
+                let visits = Cell::new(4);
+                let matches = list_root_in_window(0, &mut budget, &visits, |node| Ok(*node == 1),
+                    |node| Ok((*node == 0).then_some(parent_window))).unwrap();
+                assert_eq!(matches, parent_window == 1);
+                assert_eq!(visits.get(), 6);
+            }
+            let mut budget = TraversalBudget::new(deadline, || start);
+            let visits = Cell::new(MAX_TRAVERSAL_NODES);
+            let error = list_root_in_window(0, &mut budget, &visits, |_| panic!("exhausted comparison"),
+                |_| panic!("exhausted navigation")).unwrap_err();
+            assert_eq!(error.payload["truncationReason"], "node_limit");
+            assert_eq!(visits.get(), MAX_TRAVERSAL_NODES);
+            let now = Cell::new(start);
+            let mut budget = TraversalBudget::new(deadline, || now.get());
+            let error = list_root_in_window(0, &mut budget, &Cell::new(0), |_| { now.set(deadline); Ok(true) },
+                |_| panic!("late navigation")).unwrap_err();
+            assert_eq!(error.code, "timeout");
+            let mut budget = TraversalBudget::new(deadline, || start);
+            let error = list_root_in_window(0, &mut budget, &Cell::new(0), |_| Ok(false),
+                |node| Ok(Some(*node + 1))).unwrap_err();
+            assert_eq!(error.payload["truncationReason"], "depth_limit");
+        }
+
+        #[test]
+        fn uia_list_descendant_walk_honors_remaining_node_budget() {
+            let now = Instant::now();
+            for remaining in [0, 1, 3] {
+                let mut checked = Vec::new();
+                let outcome = walk_breadth_first(0, UiaSearchScope::Descendants, 0,
+                    TraversalBudget::new(now + Duration::from_secs(1), || now).with_node_limit(remaining),
+                    |node, _| { checked.push(*node); Ok(false) },
+                    |node, step| Ok(match (*node, step) {
+                        (0, WalkStep::FirstChild) => Some(1),
+                        (n, WalkStep::NextSibling) => Some(n + 1),
+                        _ => None,
+                    }));
+                assert_eq!(outcome.visited_nodes, remaining);
+                assert_eq!(outcome.truncation_reason(), Some("node_limit"));
+                assert_eq!(checked, (1..remaining).collect::<Vec<_>>());
+            }
+        }
 
         #[test]
         fn com_guard_supports_nested_initialization_safely() {
@@ -7521,7 +7787,7 @@ impl WaitReader {
 
 #[cfg(not(windows))]
 pub(crate) fn uia_list(
-    _window: &str, _filter: ControlFilter<'_>, _offset: usize, _limit: usize, _timeout_ms: u64,
+    _root: ControlListRoot<'_>, _filter: ControlFilter<'_>, _offset: usize, _limit: usize, _timeout_ms: u64,
 ) -> Result<(Vec<serde_json::Value>, crate::types::JsonObject), crate::providers::ProviderError> {
     Err(crate::providers::ProviderError::unavailable(
         "COM IUIAutomation provider is only available on Windows.",

@@ -105,12 +105,34 @@ impl Runtime {
 
     pub(super) fn target_list(
         &self, tool: &ToolDefinition, started_at: i64, args: &Value,
-        list: impl FnOnce(&str, uia::ControlFilter<'_>, usize, usize, u64) -> Result<(Vec<Value>, JsonObject), ProviderError>,
+        list: impl FnOnce(uia::ControlListRoot<'_>, uia::ControlFilter<'_>, usize, usize, u64) -> Result<(Vec<Value>, JsonObject), ProviderError>,
     ) -> JsonObject {
         if let Some(invalid) = window_read_validation_failure(tool, started_at, args) {
             return invalid;
         }
-        let window = args["windowHandleHash"].as_str().expect("validated window scope").trim();
+        let root_id = args["rootTargetId"].as_str().map(str::trim);
+        let root = if let Some(id) = root_id {
+            let target = self.get_target(id);
+            let code = if target.is_none() { "target_not_found" } else { "unsupported_target" };
+            let valid = target.as_ref().is_some_and(|target| {
+                target.get("kind").and_then(Value::as_str) == Some("uia")
+                    && ["windowHandleHash", "runtimeIdHash"].iter().all(|key| {
+                        target.get(*key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+                    })
+            });
+            if !valid {
+                let mut ev = JsonObject::new();
+                mark_target_read_not_attempted(&mut ev);
+                ev.insert("uiaSearchAttempted".into(), json!(false));
+                return failure(tool, started_at, code,
+                    "rootTargetId must identify a cached UIA target with window and runtime identity.",
+                    "Resolve the container with target.resolve kind=uia before listing its descendants.", ev, false);
+            }
+            target
+        } else { None };
+        let window = root.as_ref().and_then(|target| target.get("windowHandleHash"))
+            .or_else(|| args.get("windowHandleHash")).and_then(Value::as_str).expect("validated list scope").trim();
+        let scope = root.as_ref().map_or(uia::ControlListRoot::Window(window), uia::ControlListRoot::Target);
         let filter = uia::ControlFilter {
             control_type: args["controlType"].as_str().map(str::trim),
             class_name: args["className"].as_str().map(str::trim),
@@ -124,7 +146,7 @@ impl Runtime {
         let offset = args["offset"].as_f64().unwrap_or(0.0) as usize;
         let limit = args["limit"].as_f64().unwrap_or(20.0) as usize;
         let timeout = args["timeoutMs"].as_f64().unwrap_or(1000.0) as u64;
-        let (controls, mut payload) = match list(window, filter, offset, limit, timeout) {
+        let (controls, mut payload) = match list(scope, filter, offset, limit, timeout) {
             Ok(result) => result,
             Err(mut err) => {
                 err.payload.insert("targetStored".into(), json!(false));
@@ -132,6 +154,7 @@ impl Runtime {
                 err.payload.insert("searchComplete".into(), json!(false));
                 let next = match err.code.as_str() {
                     "timeout" => "Check window responsiveness and uiaSearchTiming before retrying target.list.",
+                    "stale_target" => "Resolve the intended container again in its original window before listing descendants.",
                     "target_not_found" => "Refresh window.list and use a current windowHandleHash.",
                     _ => "Check UI Automation availability and the target window before retrying.",
                 };
@@ -143,6 +166,7 @@ impl Runtime {
         payload.insert("nativeRuntime".into(), json!("rust"));
         let mut data = JsonObject::new();
         data.insert("windowHandleHash".into(), json!(window));
+        if let Some(id) = root_id { data.insert("rootTargetId".into(), json!(id)); }
         data.insert("offset".into(), json!(offset));
         if payload.get("truncationReason").and_then(Value::as_str) == Some("result_limit") {
             data.insert("nextOffset".into(), json!(offset + controls.len()));
@@ -3140,6 +3164,43 @@ mod tests {
     }
 
     #[test]
+    fn target_list_container_scope_requires_identity_and_preserves_cached_target() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("target.list").unwrap();
+        let target = json!({"kind":"uia","windowHandleHash":"fixture","runtimeIdHash":"root-runtime",
+            "name":"private container label","bounds":{"left":1,"top":2,"width":3,"height":4}});
+        runtime.set_target("root", target.as_object().unwrap().clone());
+        let before = runtime.cached_target("root").unwrap();
+        let result = runtime.target_list(&tool, 0, &json!({"rootTargetId":" root ","nameExact":"Save","offset":1,"limit":2}),
+            |root, filter, offset, limit, timeout| {
+                let uia::ControlListRoot::Target(actual) = root else { panic!("expected container scope") };
+                assert_eq!(actual, target.as_object().unwrap());
+                assert_eq!((filter.name, filter.exact_name, offset, limit, timeout), (Some("Save"), true, 1, 2, 1000));
+                Ok((vec![json!({"runtimeIdHash":"child"})], json!({"searchComplete":true}).as_object().unwrap().clone()))
+            });
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["data"]["windowHandleHash"], "fixture");
+        assert_eq!(result["data"]["rootTargetId"], "root");
+        assert_eq!(runtime.get_target("root"), Some(target.as_object().unwrap().clone()));
+        assert_eq!(runtime.cached_target("root").unwrap().stored_at, before.stored_at);
+        assert!(!serde_json::to_string(&result).unwrap().contains("private container label"));
+        for args in [json!({"rootTargetId":"missing"}), json!({"rootTargetId":"root","windowHandleHash":"fixture"}),
+            json!({"rootTargetId":""}), json!({"rootTargetId":42}), json!({"rootTargetId":" 	"})] {
+            let rejected = runtime.target_list(&tool, 0, &args, |_,_,_,_,_| panic!("invalid scope must not reach UIA"));
+            assert_eq!(rejected["ok"], false, "{rejected:?}");
+        }
+        for target in [json!({"kind":"dom","windowHandleHash":"w","runtimeIdHash":"r"}),
+            json!({"kind":"uia","windowHandleHash":"w"}), json!({"kind":"uia","runtimeIdHash":"r"}),
+            json!({"kind":"uia","windowHandleHash":"w","runtimeIdHash":" "})] {
+            runtime.set_target("invalid", target.as_object().unwrap().clone());
+            let rejected = runtime.target_list(&tool, 0, &json!({"rootTargetId":"invalid"}),
+                |_,_,_,_,_| panic!("invalid identity must not reach UIA"));
+            assert_eq!(rejected["error"]["code"], "unsupported_target");
+            assert_eq!(rejected["evidence"]["uiaSearchAttempted"], false);
+        }
+    }
+
+    #[test]
     fn target_list_scopes_the_provider_without_caching_or_summarizing_labels() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let tool = crate::catalog::tool_by_name("target.list").unwrap();
@@ -3157,7 +3218,7 @@ mod tests {
             (json!({"windowHandleHash":"fixture", "className":" bUtToN "}), (None, 0, 20, 1000)),
         ] {
             let result = runtime.target_list(&tool, crate::result::now_ms(), &args, |window, filter, offset, limit, timeout| {
-                assert_eq!(window, "fixture");
+                assert!(matches!(window, uia::ControlListRoot::Window("fixture")));
                 assert_eq!((filter.control_type, offset, limit, timeout), expected);
                 assert_eq!(filter.exact_name, args.get("nameExact").is_some());
                 assert_eq!(filter.automation_id, args["automationId"].as_str().map(str::trim));
