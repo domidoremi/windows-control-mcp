@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.93.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.94.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -22,7 +22,7 @@ Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows �
 
 ## 构建与配置
 
-需要 Git、支持 Rust 2024 的 Cargo、MSVC 构建工具和 stdio MCP 客户端。在 PowerShell 中运行：
+需要 Git、Rust 1.100+ 与 Cargo、MSVC 构建工具和 stdio MCP 客户端。在 PowerShell 中运行：
 
 ~~~powershell
 git clone https://github.com/domidoremi/windows-control-mcp.git
@@ -708,6 +708,18 @@ summary 不含识别文字；步骤回执只在 `ocrRead` 中保留元数据及 
 `combo` 和 `keys` 只能二选一。组合包含 2–5 键：不同修饰键家族（Ctrl、Alt、Shift、Win 及支持的别名）在前，末尾恰有一个支持的非修饰键。按指定顺序按下、逆序释放。拒绝 `targetId`；可选窗口哈希只在派发前核对前台窗口，不激活窗口或验证控件焦点。未指定哈希时发往当前焦点。OEM 标点依赖当前键盘布局。
 
 派发前采样请求键及所有修饰键，观察到按住状态即停止输入。`keyStateSampledCount` 和 `keysObservedDown` 仅描述非原子采样，不证明全局状态已知；零值也可能来自不可访问的桌面。`inputStateVerified` 始终为 false。SendInput 部分插入时保持失败，并仅尝试一次逆序释放全部请求键的批次。原始 `inputEventsRequested`／`inputEventsInserted` 与清理 `cleanupInputEventsRequested`／`cleanupInputEventsInserted`、`cleanupDispatchAcknowledged` 和 `pendingReleaseCount` 分开保留。零插入不发送清理。清理确认不改变原动作失败，不证明按键已释放。不得自动重放，继续前须检查应用和键盘状态；完整插入也仍为 `verified=false`。
+
+## 管理命令的后代进程
+
+`exec.run` 默认使用 `processScope=direct_child`，超时仅终止直接子进程。命令及其后代不得超出本次调用存活时，显式选择 Windows 专用的 `owned_tree`。进程以暂停状态创建，加入本次独占的 Job 并确认归属后才恢复运行；归属确认失败时不回退到无管理执行。
+
+```json
+{"argv":["cmd.exe","/D","/C","echo ready"],"processScope":"owned_tree","timeoutMs":5000}
+```
+
+直接子进程退出即结束命令主体，即使退出码为 0，也会终止 Job 内剩余进程；超时或等待失败同样执行清理。只有 Job 为空（`remainingOwnedProcesses=0`）且确认直接子进程退出，才返回 `treeCleanupCompleted=true`，终止 API 的 acknowledgement 不代表清理完成。命令结束后最多轮询清理状态 1500 ms，因此总耗时可超过 `timeoutMs`。未确认清理完成时不得成功；原始超时、非零退出错误保持优先，并保留清理诊断。摘要 evidence 与 audit 仅保留结构化清理状态，不记录 argv 或输出。创建进程后工作流失败，同一缓存幂等键不得再次启动命令。
+
+管理范围仅包括本次 Job 的成员，不涉及既有应用或通过外部代理创建的进程；这不是沙箱，也不会撤销已产生的影响。需要常驻的应用继续使用默认 scope。构建需要 Rust 1.100 或更新版本。
 
 ## 运行时控制
 
