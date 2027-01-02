@@ -1664,8 +1664,8 @@ mod tests {
             ("observe.waitFor", "/else/else/else/else/else/else/then/properties/query"),
         ] {
             let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
-            // DOM waiting wraps the existing native condition branches.
-            let path = if name == "observe.waitFor" { format!("/else{path}") } else { path.to_owned() };
+            // Clipboard and DOM waiting wrap the existing native condition branches.
+            let path = if name == "observe.waitFor" { format!("/else/else{path}") } else { path.to_owned() };
             let query = tool["inputSchema"].pointer(&path).unwrap();
             let exact = &query["properties"]["nameExact"];
             assert_eq!(exact["type"], "string", "{name}/{path}");

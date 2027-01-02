@@ -20,6 +20,9 @@ time.workspace = true
 windows.workspace = true
 windows-core.workspace = true
 
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = ["Win32_UI_Controls"] }
+
 [[test]]
 name = "exec-tree"
 path = "tests/exec_tree.rs"
