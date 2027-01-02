@@ -1586,7 +1586,13 @@ impl Runtime {
             return self.action_interact_validation_failure(tool, started_at, Some("$.action"),
                 "scrollIntoView requires a resolved UIA or DOM target and executionMode auto or semantic; no fallback is available.");
         }
-        if matches!(action, "setRangeValue" | "setToggleState" | "setScrollPercent" | "expand" | "collapse")
+        if action == "setToggleState"
+            && (!matches!(execution_mode, "auto" | "semantic") || !matches!(target_route, "uia" | "dom"))
+        {
+            return self.action_interact_validation_failure(tool, started_at, Some("$.action"),
+                "setToggleState requires a resolved UIA or native DOM checkbox target and executionMode auto or semantic; no fallback is available.");
+        }
+        if matches!(action, "setRangeValue" | "setScrollPercent" | "expand" | "collapse")
             && (!matches!(execution_mode, "auto" | "semantic") || target_route != "uia")
         {
             return self.action_interact_validation_failure(
@@ -1613,6 +1619,22 @@ impl Runtime {
                 return blocked;
             }
             return self.action_interact_intrusive(tool, started_at, planned);
+        }
+
+        if action == "setToggleState" && target_route == "dom"
+            && let (Some(t), Some(on)) = (target, toggle_state) {
+            return match dom::dom_set_toggle_state(t, on, timeout_ms) {
+                Ok(payload) => {
+                    let mut ev = JsonObject::new();
+                    ev.insert("provider".into(), json!("dom"));
+                    ev.insert("executionMode".into(), json!(execution_mode));
+                    ev.insert("nativeRuntime".into(), json!("rust"));
+                    copy_action_evidence(&payload, &mut ev);
+                    success(tool, started_at, payload, ev)
+                }
+                Err(err) => self.interaction_provider_failure(tool, started_at, &err, "dom-script",
+                    "Inspect the checkbox and page before retrying; do not automatically repeat a dispatched or unconfirmed click."),
+            };
         }
 
         // DOM scrolling is a semantic script, never CDP pointer/key input.
@@ -5436,11 +5458,18 @@ mod tests {
             assert_eq!(result["evidence"]["dispatched"], false);
             assert!(wake.is_none());
         }
-        for route in ["dom", "point", "ocr", "image"] {
+        for route in ["point", "ocr", "image"] {
             runtime.set_target("other", json!({"route":route}).as_object().unwrap().clone());
             let result = runtime.action_interact_dispatch_with_uia(&tool, 0,
                 json!({"action":"setToggleState","targetId":"other","toggleState":"on"}).as_object().unwrap(), &mut None, &ops);
             assert_eq!(result["error"]["code"], "validation_failed");
+        }
+        runtime.set_target("dom", json!({"route":"dom","wsUrl":"ws://127.0.0.1:1/page","selector":"#fixture"}).as_object().unwrap().clone());
+        for mode in ["background", "intrusive"] {
+            let result = runtime.action_interact_dispatch_with_uia(&tool, 0,
+                json!({"action":"setToggleState","targetId":"dom","toggleState":"on","executionMode":mode}).as_object().unwrap(), &mut None, &ops);
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["evidence"]["dispatched"], false);
         }
     }
 

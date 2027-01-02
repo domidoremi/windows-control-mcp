@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.94.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.95.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -368,7 +368,9 @@ ScrollPattern を公開する解決済みのウィンドウ限定 UIA ターゲ�
 
 ### チェックボックスやスイッチの状態を指定する
 
-TogglePattern を公開する解決済みのウィンドウ限定 UIA ターゲットに、`action.interact` と `{"action":"setToggleState","targetId":"<targetId>","toggleState":"on","executionMode":"semantic"}` を使用します。`toggleState` は必須で、`on`／`off` のみ受け付けます。他のアクションはこのフィールドを拒否します。auto/semantic のみ対応します。DOM、座標、OCR、画像ターゲットや background/intrusive は派発前に停止し、クリック、キー、メッセージ、システム入力へのフォールバックはありません。既存の `click` は引き続き状態を切り替えます。
+TogglePattern を公開する解決済みのウィンドウ限定 UIA ターゲット、またはネイティブ DOM チェックボックスに、`action.interact` と `{"action":"setToggleState","targetId":"<targetId>","toggleState":"on","executionMode":"semantic"}` を使用します。`toggleState` は必須で、`on`／`off` のみ受け付けます。他のアクションはこのフィールドを拒否します。auto/semantic のみ対応します。座標、OCR、画像ターゲットや background/intrusive は派発前に停止し、キー、メッセージ、システム入力へのフォールバックはありません。既存の `click` は引き続き状態を切り替えます。
+
+DOM はネイティブ `input[type=checkbox]` のみ対応します。無効なコントロール（無効 fieldset 内を含み、最初の legend は例外）、indeterminate、ラジオボタン、ARIA／カスタムコントロールは派発前に拒否します。同じページ評価で再検索して現在の状態を確認し、必要な場合のみ `HTMLElement.click()` を最大 1 回呼び出します。一致時はクリックも input/change イベントも発生しません。同一ノードの即時読み取りで、クリック後の `toggleStateVerified` または無操作の `toggleAlreadySatisfied` を決定します。キャンセル、同期的な差し戻し、ノード置換では再クリックしません。評価前後の page 同一性チェックは、同一ページのナビゲーションや後続の変更を防ぎません。フォーカス、スクロール、画面キャプチャ、入力へのフォールバックは追加しません。全体の `verified` は false のままです。不確実な派発は再試行前に確認し、ワークフローのリプレイは再クリックしません。
 
 UIA の既定値への置換を無効にした厳密な VT_I4 読み取りで、初期状態を on/off と確認する必要があります。不明または indeterminate では循環しません。初期状態が一致すれば Toggle を省略し、`noOp=true` と試行数 0 を返します。それ以外は最大 1 回だけ Toggle を試行し、三状態コントロールが indeterminate になっても繰り返しません。無操作時の `toggleAlreadySatisfied` は独立した再読み取りでの一致を要求します。`toggleStateVerified` は変更の応答確認、ウィンドウ／runtime 同一性、一致する事後状態を要求します。`toggleSetAcknowledged` は応答確認を別に記録し、全体の `verified` は false のままです。
 

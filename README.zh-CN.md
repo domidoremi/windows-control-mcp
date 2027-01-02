@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.94.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.95.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -368,7 +368,9 @@ DOM 的 `data.scrollValues[0]` 则返回原始 `scrollLeft`、`scrollTop`、`scr
 
 ### 指定复选框或开关状态
 
-对提供 TogglePattern 的已解析窗口限定 UIA 目标，调用 `action.interact` 并传入 `{"action":"setToggleState","targetId":"<targetId>","toggleState":"on","executionMode":"semantic"}`。`toggleState` 必填，仅接受 `on`／`off`；其他动作拒绝该字段。仅支持 auto/semantic。DOM、坐标、OCR、图像目标以及 background/intrusive 模式在派发前停止，不回退到点击、按键、消息或系统输入。现有 `click` 仍执行切换。
+对提供 TogglePattern 的已解析窗口限定 UIA 目标或原生 DOM 复选框，调用 `action.interact` 并传入 `{"action":"setToggleState","targetId":"<targetId>","toggleState":"on","executionMode":"semantic"}`。`toggleState` 必填，仅接受 `on`／`off`；其他动作拒绝该字段。仅支持 auto/semantic。坐标、OCR、图像目标以及 background/intrusive 模式在派发前停止，不回退到按键、消息或系统输入。现有 `click` 仍执行切换。
+
+DOM 仅支持原生 `input[type=checkbox]`。禁用控件（包括禁用 fieldset，保留首个 legend 例外）、indeterminate、单选按钮和 ARIA／自定义控件在派发前拒绝。同一次页面求值重新定位、检查当前状态，仅在不匹配时最多调用一次 `HTMLElement.click()`；已匹配时不点击、不发 input/change 事件。立即同节点读回分别决定点击后的 `toggleStateVerified` 或无操作的 `toggleAlreadySatisfied`；事件取消、同步改回及节点替换均不再次点击。求值前后检查 page 身份，但不阻止同页面导航或后续应用变化。不增加聚焦、滚动、截图或输入回退。整体 `verified` 保持 false。派发不确定时先检查再重试；工作流重放不再次点击。
 
 初态必须通过禁用 UIA 默认值替代的严格 VT_I4 读取确认为 on/off；未知或 indeterminate 初态不循环切换。初态已匹配时跳过 Toggle，返回 `noOp=true` 和零派发尝试；否则最多调用一次 Toggle，三态控件随后进入 indeterminate 时也不再次切换。无操作分支的 `toggleAlreadySatisfied` 要求独立复读仍匹配。`toggleStateVerified` 要求变更得到确认、窗口及 runtime 身份匹配且后态符合请求；`toggleSetAcknowledged` 单独记录确认。整体 `verified` 保持 false。
 

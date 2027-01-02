@@ -290,7 +290,7 @@ fn evaluate(ws: &str, script: &str) -> Value {
     .unwrap();
     assert!(
         result.get("exceptionDetails").is_none(),
-        "fixture script failed"
+        "fixture script failed: {result:?}"
     );
     result["result"]["value"].clone()
 }
@@ -587,6 +587,111 @@ fn dom_enabled_wait_real_browser() {
     fs::remove_dir(&root).unwrap();
     browser.cleanup().unwrap();
     println!("owned-browser-enabled-wait={{\"nativeStatesAndUnknownPassed\":true,\"fieldsetLegendPassed\":true,\"bothTransitionsPassed\":true,\"waitThenClickAndReplayPassed\":true,\"focusSelectionPreserved\":true,\"jobEmpty\":true,\"profileRemoved\":true}}");
+}
+
+#[test]
+#[ignore = "requires explicit WCM_TEST_BROWSER executable and an owned headless browser"]
+fn dom_toggle_state_real_browser() {
+    let executable = PathBuf::from(std::env::var_os("WCM_TEST_BROWSER").expect("explicit browser required"));
+    let mut browser = Browser::launch(&executable, r#"<!doctype html><meta charset="utf-8">
+<input id="keep"><input id="normal" type="checkbox">
+<input id="cancel" type="checkbox"><input id="revert" type="checkbox"><input id="replace" type="checkbox">
+<input id="disabled" type="checkbox" disabled><input id="mixed" type="checkbox">
+<input id="radio" type="radio"><div id="custom" role="checkbox" aria-checked="false"></div>
+<fieldset disabled><legend><input id="legend" type="checkbox"></legend><input id="fieldset" type="checkbox"></fieldset>
+<div style="height:2000px"></div><script>
+window.counts={click:0,input:0,change:0,key:0,focus:0,scroll:0};
+for(const event of Object.keys(counts))document.addEventListener(event==='key'?'keydown':event==='focus'?'focusin':event,()=>counts[event]++,true);
+document.querySelector('#mixed').indeterminate=true;
+document.querySelector('#cancel').addEventListener('click',e=>e.preventDefault());
+document.querySelector('#revert').addEventListener('click',e=>e.target.checked=false);
+document.querySelector('#replace').addEventListener('click',e=>e.target.replaceWith(e.target.cloneNode()));
+</script>"#);
+    let ws = browser.page_ws(&browser.endpoint());
+    let ready = Instant::now() + Duration::from_secs(10);
+    while evaluate(&ws, "document.readyState === 'complete' && Boolean(document.querySelector('#normal')) && typeof window.counts === 'object'") != true {
+        assert!(Instant::now() < ready);
+        thread::sleep(Duration::from_millis(25));
+    }
+    evaluate(&ws, "const keep=document.querySelector('#keep');keep.value='synthetic-private-input';keep.focus({preventScroll:true});keep.setSelectionRange(2,5);true");
+    let state = || evaluate(&ws, r#"(() => {const keep=document.querySelector('#keep');return {active:document.activeElement.id,selection:[keep.selectionStart,keep.selectionEnd],scroll:[scrollX,scrollY],counts:{...counts}}})()"#);
+    let baseline = state();
+    let root = std::env::temp_dir().join(format!("wcm-dom-toggle-browser-{}", crate::result::trace_id()));
+    fs::create_dir(&root).unwrap();
+    let runtime = crate::runtime::Runtime::new(RuntimeEnv::from([
+        ("WINDOWS_CONTROL_MCP_DOM_CDP_URL".into(), ws.clone()),
+        ("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER".into(), "1".into()),
+        ("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into()),
+        ("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), root.display().to_string()),
+    ]));
+    let resolve = |selector: &str| {
+        let result = runtime.run_tool("target.resolve", &json!({"kind":"dom","query":{"selector":selector}}));
+        assert_eq!(result["ok"], true, "{result:?}");
+        result["data"]["targetId"].clone()
+    };
+    let toggle = |target: &Value, on: bool| runtime.run_tool("action.interact",
+        &json!({"action":"setToggleState","targetId":target,"toggleState":if on {"on"} else {"off"},"executionMode":"semantic"}));
+    let normal = resolve("#normal");
+    for on in [true, false] {
+        let result = toggle(&normal, on);
+        assert_eq!(result["ok"], true, "{result:?}");
+        assert_eq!(result["evidence"]["dispatched"], true);
+        assert_eq!(result["evidence"]["toggleStateVerified"], true);
+        let before_noop = state();
+        let noop = toggle(&normal, on);
+        assert_eq!(noop["ok"], true, "{noop:?}");
+        assert_eq!(noop["evidence"]["dispatched"], false);
+        assert_eq!(noop["evidence"]["toggleAlreadySatisfied"], true);
+        assert_eq!(noop["evidence"]["toggleStateVerified"], false);
+        assert_eq!(state(), before_noop);
+    }
+    assert_eq!(state()["counts"]["click"], 2);
+    assert_eq!(state()["counts"]["input"], 2);
+    assert_eq!(state()["counts"]["change"], 2);
+    for selector in ["#disabled","#fieldset","#mixed","#radio","#custom"] {
+        let target = resolve(selector);
+        let before = state();
+        let result = toggle(&target, true);
+        assert_eq!(result["ok"], false, "{selector}: {result:?}");
+        assert_eq!(result["evidence"]["dispatched"], false);
+        assert_eq!(state(), before);
+    }
+    assert_eq!(toggle(&resolve("#legend"), true)["evidence"]["toggleStateVerified"], true);
+    for selector in ["#cancel","#revert"] {
+        let before = state()["counts"]["click"].as_u64().unwrap();
+        let result = toggle(&resolve(selector), true);
+        assert_eq!(result["ok"], true, "{result:?}");
+        assert_eq!(result["evidence"]["toggleSetAcknowledged"], true);
+        assert_eq!(result["evidence"]["toggleStateAfter"], "off");
+        assert_eq!(result["evidence"]["toggleStateVerified"], false);
+        assert_eq!(state()["counts"]["click"], before + 1);
+    }
+    let replaced = resolve("#replace");
+    let workflow = json!({"idempotencyKey":"owned-browser-toggle","steps":[
+        {"tool":"action.interact","arguments":{"action":"setToggleState","targetId":replaced,"toggleState":"on"}}
+    ]});
+    let result = runtime.run_tool("workflow.run", &workflow);
+    assert_eq!(result["ok"], false, "{result:?}");
+    assert_eq!(result["evidence"]["idempotencyKeyConsumed"], true);
+    let before_retry = state();
+    let retry = runtime.run_tool("workflow.run", &workflow);
+    assert_eq!(retry["evidence"]["degradedReason"], "prior_workflow_side_effect");
+    assert_eq!(state(), before_retry);
+    let mut workflow = json!({"idempotencyKey":"owned-browser-toggle-success","steps":[
+        {"tool":"action.interact","arguments":{"action":"setToggleState","targetId":normal,"toggleState":"on"}}
+    ]});
+    assert_eq!(runtime.run_tool("workflow.run", &workflow)["ok"], true);
+    let before_replay = state();
+    workflow["replayOnly"] = json!(true);
+    assert_eq!(runtime.run_tool("workflow.run", &workflow)["evidence"]["replayed"], true);
+    assert_eq!(state(), before_replay);
+    let after = state();
+    for key in ["active","selection","scroll"] { assert_eq!(after[key], baseline[key]); }
+    for key in ["key","focus","scroll"] { assert_eq!(after["counts"][key], baseline["counts"][key]); }
+    fs::remove_file(crate::audit::audit_log_path(runtime.env())).unwrap();
+    fs::remove_dir(&root).unwrap();
+    browser.cleanup().unwrap();
+    println!("owned-browser-toggle={{\"binaryTransitionsAndNoopPassed\":true,\"nativeBoundaryPassed\":true,\"cancelRevertReplacePassed\":true,\"workflowReplayPassed\":true,\"focusSelectionScrollPreserved\":true,\"jobEmpty\":true,\"profileRemoved\":true}}");
 }
 
 #[test]
