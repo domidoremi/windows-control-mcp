@@ -422,7 +422,7 @@ fn expected_impact_schema() -> Value {
 
 fn interaction_impact_schema() -> Value {
     let mut schema = expected_impact_schema();
-    schema["description"] = json!("For intrusive mode, review and include pointerClicked for click or keyboardInput for typeText and pressKey. Also provide acknowledgeIntrusive=true and a reason.");
+    schema["description"] = json!("For intrusive mode, review and include pointerClicked for click or keyboardInput for typeText, pressKey and hotkey. Also provide acknowledgeIntrusive=true and a reason.");
     schema
 }
 
@@ -1112,9 +1112,9 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     },
                     "windowHandleHash": {
                         "type": "string",
-                        "description": "Must match the window bound to targetId, if any, after trimming and ignoring ASCII case. Omit for DOM targets. Conflicts stop before wake, capture or dispatch. For intrusive typeText and pressKey, a supplied hash must match the foreground window just before SendInput. keyboardForegroundMatched does not verify control focus or delivery. For intrusive click, the supplied or target-bound hash must match the top-level window at the screen point before movement and before button input. Inspect pointerWindowMatched and pointerWindowCheckPhase. A match does not verify the recipient or outcome. No automatic activation or fallback."
+                        "description": "Must match the window bound to targetId, if any, after trimming and ignoring ASCII case. Omit for DOM targets. Conflicts stop before wake, capture or dispatch. For intrusive typeText, pressKey and hotkey, a supplied hash must match the foreground window just before SendInput. keyboardForegroundMatched does not verify control focus or delivery. For intrusive click, the supplied or target-bound hash must match the top-level window at the screen point before movement and before button input. Inspect pointerWindowMatched and pointerWindowCheckPhase. A match does not verify the recipient or outcome. No automatic activation or fallback."
                     },
-                    "targetId": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Omit when using only a window or coordinates. A supplied ID must resolve after trimming. Intrusive typeText and pressKey reject targetId because system keyboard input cannot address a specific element." },
+                    "targetId": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Omit when using only a window or coordinates. A supplied ID must resolve after trimming. Intrusive typeText, pressKey and hotkey reject targetId because system keyboard input cannot address a specific element." },
                     "x": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
                     "y": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
                     "toX": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
@@ -1142,9 +1142,10 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "key": { "type": "string" },
                     "keys": {
                         "type": "array",
+                        "description": "Hotkey key names. Intrusive mode accepts 2–5 keys: distinct modifier families first, exactly one non-modifier last, and no combo field. Samples requested keys and all modifiers before dispatch; an observed held key stops input. Sends one down/reverse-up batch. Partial insertion attempts one reverse key-up cleanup batch; check cleanup acknowledgements and pendingReleaseCount, never replay automatically. Samples and SendInput counts do not verify global key state, focus, delivery or application outcome.",
                         "items": { "type": "string" }
                     },
-                    "combo": { "type": "string" },
+                    "combo": { "type": "string", "description": "Hotkey keys separated by +. In intrusive mode, use either combo or keys, not both; the same bounded modifier-first rules apply. Example: Ctrl+Shift+S. No activation or automatic fallback." },
                     "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800 },
                     "minimizedStrategy": {
                         "type": "string",

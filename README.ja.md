@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.89.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.90.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -676,6 +676,14 @@ Toggle の応答確認後に明確な反対状態を読んだ場合、10 ms 間�
 
 これは書き込み直前の一度のバージョン確認であり、継続するロックや内容比較ではありません。番号は周回する可能性があり、遅延レンダリングでは増加が遅れ、呼び出し後に他のアプリが更新する可能性もあります。条件付き書き込みの成功時は `expectedSequenceNumber`、`observedSequenceNumber`、`sequenceMatched=true` を返します。observed 値は置換**前**の確認結果であり、次の書き込み用の番号ではありません。
 
+## 明示的に承認したキーボードショートカット
+
+前面のシステム入力には `action.interact` で `{"action":"hotkey","executionMode":"intrusive","combo":"Ctrl+Shift+S","windowHandleHash":"<windowHandleHash>"}` を指定できます。既存の承認、reason、`keyboardInput` を含む `expectedImpact` が必要です。拒否後に承認を自動追加しないでください。auto/semantic はシステム入力へフォールバックしません。
+
+`combo` と `keys` はどちらか一方のみです。2–5 キーで、異なる修飾キーファミリー（Ctrl、Alt、Shift、Win と対応する別名）を先に、対応する非修飾キーを最後に一つ指定します。順番に押して逆順に離します。`targetId` は拒否します。任意のウィンドウハッシュは送信直前の前面ウィンドウのみ照合し、アクティブ化や要素のフォーカス確認はしません。省略時は現在のフォーカスへ送信します。OEM 記号は現在のキーボード配列に依存します。
+
+要求キーと全修飾キーをサンプリングし、押下を観測すると送信を停止します。`keyStateSampledCount` と `keysObservedDown` は非原子的な観測のみで、全体の状態を保証しません。ゼロはデスクトップへのアクセス不可も表し、`inputStateVerified` は常に false です。部分挿入は失敗のまま、全要求キーを逆順に離すバッチを一回だけ試みます。元の `inputEventsRequested`／`inputEventsInserted` と、クリーンアップの `cleanupInputEventsRequested`／`cleanupInputEventsInserted`、`cleanupDispatchAcknowledged`、`pendingReleaseCount` は別に保持します。挿入ゼロではクリーンアップしません。クリーンアップの確認は元の操作成功やキー解放を保証しません。自動再実行せず、続行前に対象とキーボード状態を確認してください。全挿入でも `verified=false` です。
+
 ## 実行時制御
 
 - requestKey なしで observe.start の応答が届かない場合は、自動で再試行しないでください。成功するたびに別のセッションが作成され、上限に達すると既存のセッションが削除されることがあります。requestKey を指定した場合は、同じキーと同等のパラメーターでのみ再試行してください。キーは現在のランタイム内で有効で、セッションまたは追跡中のネイティブクリーンアップが残る間は固定されます。クリーンアップが未確認で再試行リースを保持できない場合、元の TTL が切れるまでキーを固定します。再起動後には引き継がれません。tools/list で observe.start、observe.snapshot、observe.events、observe.stop に付く destructiveHint=true は、ネイティブシグナルの取り出しを含む、セッションとその有限バッファの変更を示します。
@@ -693,8 +701,8 @@ Toggle の応答確認後に明確な反対状態を読んだ場合、10 ms 間�
 - Win32 バックグラウンドの typeText は CRLF、CR、LF ごとに復帰文字を 1 回送り、Enter キーのイベントは生成しません。キー操作には pressKey を使用します。Unicode ウィンドウにはサロゲートペアを含む UTF-16 の文字メッセージを順に送ります。キューの受付は入力結果を保証しません。途中で失敗したら、続行前に内容を確認してください。
 - DOM スクリプト、UIA 操作、Win32 バックグラウンドメッセージが失敗し、送信済みまたは送信の可能性がある場合は error.recoverable=false を返します。操作を繰り返さず、対象の状態と未解放のキーやボタンを確認してください。automation.step で検証だけが失敗した場合は actionResult.evidence.dispatched を確認し、観測だけを再試行します。スクリーンショットの失敗でクリックが取り消されることはありません。
 - x/y を省略した DOM ポインター操作では、action.interact は入力前と各押下前に、保存した中心点が現在の検索結果またはその子孫に当たるかを確認します。最後の確認は domHitTestPhase と domHitTestMatched に記録され、失敗時は以降の入力を止めます。dispatched=null なら移動や最初のクリックが済んでいる可能性があるため、再送せずページを確認してください。確認と入力は不可分ではなく、同一ノードの保証もありません。明示した x/y はビューポート座標で、この確認は行いません。
-- action.interact で executionMode=intrusive を使う場合、影響を確認してから acknowledgeIntrusive=true、reason、expectedImpact 配列を指定してください。click には "pointerClicked"、typeText と pressKey には "keyboardInput" が必要です。intrusive_ack_required が返った場合は既存の影響を上書きせずに見直し、承認の自動入力や自動再試行を避けてください。
-- システムのキーボード入力は要素を指定できません。action.interact の intrusive typeText と pressKey は targetId を拒否します。特定の要素には対応するセマンティック操作を使用してください。windowHandleHash を指定すると、SendInput の直前にフォーカスを移さず前面ウィンドウを確認します。keyboardForegroundMatched が false（不一致）または null（取得不可）の場合は送信しません。一致しても要素のフォーカスや入力の到達は保証されず、確認と送信の間に状態が変わることがあります。ウィンドウを指定しない場合は現在のフォーカスに送信します。
+- action.interact で executionMode=intrusive を使う場合、影響を確認してから acknowledgeIntrusive=true、reason、expectedImpact 配列を指定してください。click には "pointerClicked"、typeText、pressKey と hotkey には "keyboardInput" が必要です。intrusive_ack_required が返った場合は既存の影響を上書きせずに見直し、承認の自動入力や自動再試行を避けてください。
+- システムのキーボード入力は要素を指定できません。action.interact の intrusive typeText、pressKey と hotkey は targetId を拒否します。特定の要素には対応するセマンティック操作を使用してください。windowHandleHash を指定すると、SendInput の直前にフォーカスを移さず前面ウィンドウを確認します。keyboardForegroundMatched が false（不一致）または null（取得不可）の場合は送信しません。一致しても要素のフォーカスや入力の到達は保証されず、確認と送信の間に状態が変わることがあります。ウィンドウを指定しない場合は現在のフォーカスに送信します。
 - action.interact の intrusive クリックは画面ピクセル座標での左クリックのみ対応します。DOM 対象には画面座標 x と y の明示が必要です。他のボタン、クライアント座標、DOM の境界のみの指定では、承認要求やカーソル移動の前に validation_failed を返します。
 - intrusive クリックでは、明示または対象に紐づいた windowHandleHash があれば、移動前とボタン入力直前に物理画面座標の最上位ウィンドウを照合します。pointerWindowMatched が false（不一致）または null（取得不可）ならクリックしません。その場合、pointerWindowCheckPhase が before_move なら移動前、before_click ならカーソルが既に移動した可能性があります。自動再実行はしないでください。照合とクリックの間に状態が変わる可能性があり、一致しても特定のコントロールへの到達は保証されません。
 - Win32 のシステム入力は移動後にカーソル位置を確認し、読み取り失敗時や座標不一致時はクリックを送りません。確認とクリックは原子的ではありません。inputEventsRequested と inputEventsInserted は文字数ではなく SendInput のイベント数です。一部のみ送信した場合は dispatched=null、送信完了後の読み取り失敗では dispatched=true を保持します。どちらもアプリでの結果を証明しません。再送せず、対象とキーやボタンの状態を確認してください。

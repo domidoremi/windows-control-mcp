@@ -920,6 +920,17 @@ impl Runtime {
             "verified",
             "inputEventsRequested",
             "inputEventsInserted",
+            "keyStateSampledCount",
+            "keysObservedDown",
+            "hotkeyKeyCount",
+            "cleanupInputEventsRequested",
+            "cleanupInputEventsInserted",
+            "cleanupAttempted",
+            "cleanupPrimitiveAttempts",
+            "cleanupPrimitiveAcknowledgements",
+            "cleanupDispatchAcknowledged",
+            "pendingReleaseCount",
+            "inputStateVerified",
             "alreadyForeground",
             "x",
             "y",
@@ -1033,7 +1044,7 @@ impl Runtime {
         let required_impact = if tool.name == "action.interact" {
             match args.get("action").and_then(Value::as_str).map(str::trim) {
                 Some("click") => Some("pointerClicked"),
-                Some("typeText" | "pressKey") => Some("keyboardInput"),
+                Some("typeText" | "pressKey" | "hotkey") => Some("keyboardInput"),
                 _ => return invalid("$.action", "Unsupported intrusive action.interact action."),
             }
         } else if tool.risk == ToolRisk::Intrusive {
@@ -1758,7 +1769,12 @@ mod tests {
             "dispatchStage":"acknowledged", "dispatchPrimitiveAttempts":1,
             "dispatchPrimitiveAcknowledgements":1, "partialDispatchPossible":false,
             "inputEventsRequested":4, "inputEventsInserted":4, "keyboardInput":true,
-            "keyboardForegroundMatched":true, "windowHandleHash":"fixture"
+            "keyboardForegroundMatched":true, "windowHandleHash":"fixture",
+            "keyStateSampledCount":12, "keysObservedDown":0, "hotkeyKeyCount":2,
+            "cleanupAttempted":false, "cleanupPrimitiveAttempts":0,
+            "cleanupPrimitiveAcknowledgements":0, "cleanupDispatchAcknowledged":null,
+            "cleanupInputEventsRequested":0, "cleanupInputEventsInserted":0,
+            "pendingReleaseCount":0, "inputStateVerified":false
         });
         let evidence = rt.intrusive_action_evidence(receipt.as_object().unwrap());
         for (key, value) in receipt.as_object().unwrap() {
@@ -1820,6 +1836,7 @@ mod tests {
                 ("click", "pointerClicked", "keyboardInput"),
                 ("typeText", "keyboardInput", "pointerClicked"),
                 (" pressKey ", "keyboardInput", "pointerMoved"),
+                ("hotkey", "keyboardInput", "pointerClicked"),
             ] {
                 let mut args = json!({
                     "executionMode":"intrusive", "action":action,

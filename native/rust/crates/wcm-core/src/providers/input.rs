@@ -1,6 +1,40 @@
 pub(crate) enum KeyboardAction<'a> {
     Type(&'a str),
     Key(&'a str),
+    Hotkey(Vec<super::bg_input::VirtualKeySpec>),
+}
+
+pub(crate) fn validate_hotkey(keys: &[String]) -> Result<Vec<super::bg_input::VirtualKeySpec>, String> {
+    if !(2..=5).contains(&keys.len()) {
+        return Err("Intrusive hotkey requires 2 to 5 keys: modifiers followed by one non-modifier.".into());
+    }
+    let mut specs = Vec::with_capacity(keys.len());
+    let mut families = Vec::new();
+    for (index, key) in keys.iter().enumerate() {
+        let spec = super::bg_input::parse_virtual_key(key)
+            .ok_or_else(|| format!("Intrusive hotkey key {} is unsupported.", index + 1))?;
+        if specs.iter().any(|prior: &super::bg_input::VirtualKeySpec| prior.vk == spec.vk) {
+            return Err("Intrusive hotkey must not repeat a virtual key.".into());
+        }
+        if spec.is_modifier != (index + 1 < keys.len()) {
+            return Err("Intrusive hotkey requires modifiers first and exactly one non-modifier last.".into());
+        }
+        if spec.is_modifier {
+            let family = match spec.vk {
+                0x10 | 0xA0 | 0xA1 => "shift",
+                0x11 | 0xA2 | 0xA3 => "control",
+                0x12 | 0xA4 | 0xA5 => "alt",
+                0x5B | 0x5C => "windows",
+                _ => return Err("Intrusive hotkey contains an unsupported modifier.".into()),
+            };
+            if families.contains(&family) {
+                return Err("Intrusive hotkey must not repeat a modifier family, including left/right aliases.".into());
+            }
+            families.push(family);
+        }
+        specs.push(spec);
+    }
+    Ok(specs)
 }
 
 #[cfg(windows)]
@@ -10,7 +44,7 @@ mod imp {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
         KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN,
-        MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEINPUT, GetAsyncKeyState, SendInput, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN,
         VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
         VK_SPACE, VK_TAB, VK_UP,
     };
@@ -266,6 +300,26 @@ mod imp {
         });
     }
 
+    fn hotkey_inputs(keys: &[super::super::bg_input::VirtualKeySpec], release_only: bool) -> Vec<INPUT> {
+        let event = |key: &super::super::bg_input::VirtualKeySpec, up| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(key.vk),
+                    dwFlags: (if key.extended { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) })
+                        | (if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }),
+                    ..Default::default()
+                },
+            },
+        };
+        let mut inputs = Vec::with_capacity(keys.len() * if release_only { 1 } else { 2 });
+        if !release_only {
+            inputs.extend(keys.iter().map(|key| event(key, false)));
+        }
+        inputs.extend(keys.iter().rev().map(|key| event(key, true)));
+        inputs
+    }
+
     fn push_unicode(inputs: &mut Vec<INPUT>, unit: u16) {
         inputs.push(INPUT {
             r#type: INPUT_KEYBOARD,
@@ -293,13 +347,25 @@ mod imp {
         action: KeyboardAction<'_>,
         expected_window: Option<&str>,
         foreground: impl FnOnce() -> isize,
-        send: impl FnOnce(&[INPUT]) -> usize,
+        send: impl FnMut(&[INPUT]) -> usize,
+    ) -> Result<JsonObject, ProviderError> {
+        keyboard_action_with_state(action, expected_window, foreground,
+            |vk| (unsafe { GetAsyncKeyState(i32::from(vk)) }) < 0, send)
+    }
+
+    fn keyboard_action_with_state(
+        action: KeyboardAction<'_>,
+        expected_window: Option<&str>,
+        foreground: impl FnOnce() -> isize,
+        mut key_down: impl FnMut(u16) -> bool,
+        mut send: impl FnMut(&[INPUT]) -> usize,
     ) -> Result<JsonObject, ProviderError> {
         let mut data = JsonObject::new();
         data.insert("keyboardInput".into(), json!(false));
         data.insert("pointerMoved".into(), json!(false));
         input_action("win32-intrusive-sendinput", data, |progress, payload| {
             let mut inputs = Vec::new();
+            let mut hotkey = None;
             match action {
                 KeyboardAction::Type(text) => {
                     payload.insert("action".into(), json!("type"));
@@ -328,6 +394,36 @@ mod imp {
                         ));
                     }
                 }
+                KeyboardAction::Hotkey(keys) => {
+                    payload.insert("action".into(), json!("hotkey"));
+                    payload.insert("hotkeyKeyCount".into(), json!(keys.len()));
+                    payload.insert("inputStateVerified".into(), json!(false));
+                    payload.insert("cleanupAttempted".into(), json!(false));
+                    payload.insert("cleanupPrimitiveAttempts".into(), json!(0));
+                    payload.insert("cleanupPrimitiveAcknowledgements".into(), json!(0));
+                    payload.insert("cleanupInputEventsRequested".into(), json!(0));
+                    payload.insert("cleanupInputEventsInserted".into(), json!(0));
+                    payload.insert("cleanupDispatchAcknowledged".into(), Value::Null);
+                    payload.insert("pendingReleaseCount".into(), json!(0));
+                    inputs = hotkey_inputs(&keys, false);
+                    hotkey = Some(keys);
+                }
+            }
+            if let Some(keys) = &hotkey {
+                // This is a non-atomic sample, not a claim that global keyboard state is known.
+                let mut sampled = vec![0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
+                for key in keys {
+                    if !sampled.contains(&key.vk) { sampled.push(key.vk); }
+                }
+                let held = sampled.iter().filter(|&&vk| key_down(vk)).count();
+                payload.insert("keyStateSampledCount".into(), json!(sampled.len()));
+                payload.insert("keysObservedDown".into(), json!(held));
+                if held > 0 {
+                    payload.insert("degradedReason".into(), json!("keyboard_keys_observed_down"));
+                    return Err(ProviderError::new("permission_boundary",
+                        "A requested key or modifier was sampled as held. No hotkey was sent; release keys and inspect keyboard state before retrying.",
+                        JsonObject::new()));
+                }
             }
             // Sample after preparing the batch. SendInput cannot bind to a window or control.
             if let Some(expected) = expected_window {
@@ -347,7 +443,30 @@ mod imp {
                 }
                 payload.insert("windowHandleHash".into(), json!(expected));
             }
-            dispatch_batch(progress, payload, &inputs, send)
+            let result = dispatch_batch(progress, payload, &inputs, |batch| send(batch));
+            if let Some(keys) = hotkey {
+                let inserted = payload.get("inputEventsInserted").and_then(Value::as_u64).unwrap_or(0);
+                if result.is_err() && inserted > 0 {
+                    // A count does not identify an inserted prefix. Release every requested key once.
+                    let releases = hotkey_inputs(&keys, true);
+                    payload.insert("cleanupAttempted".into(), json!(true));
+                    payload.insert("cleanupPrimitiveAttempts".into(), json!(1));
+                    payload.insert("cleanupInputEventsRequested".into(), json!(releases.len()));
+                    let cleanup = progress.call("SendInput.release", true, || {
+                        let sent = send(&releases);
+                        payload.insert("cleanupInputEventsInserted".into(), json!(sent));
+                        if sent == releases.len() { return Ok(()); }
+                        let mut evidence = JsonObject::new();
+                        if sent == 0 { evidence.insert("dispatched".into(), json!(false)); }
+                        Err(ProviderError::new("permission_boundary", "Hotkey release batch was not fully acknowledged.", evidence))
+                    });
+                    payload.insert("cleanupDispatchAcknowledged".into(), json!(cleanup.is_ok()));
+                    payload.insert("cleanupPrimitiveAcknowledgements".into(), json!(usize::from(cleanup.is_ok())));
+                    // Incomplete cleanup cannot identify which keys remain down.
+                    payload.insert("pendingReleaseCount".into(), json!(if cleanup.is_ok() { 0 } else { keys.len() }));
+                }
+            }
+            result
         })
     }
 
@@ -369,6 +488,158 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn chord() -> Vec<super::super::super::bg_input::VirtualKeySpec> {
+            super::super::validate_hotkey(&["Ctrl".into(), "Shift".into(), "Home".into()]).unwrap()
+        }
+
+        fn input_key(input: &INPUT) -> (u16, KEYBD_EVENT_FLAGS) {
+            assert_eq!(input.r#type, INPUT_KEYBOARD);
+            let key = unsafe { input.Anonymous.ki };
+            (key.wVk.0, key.dwFlags)
+        }
+
+        #[test]
+        fn intrusive_hotkey_orders_presses_and_reverse_releases_with_extended_flags() {
+            for (tokens, expected) in [
+                (vec!["Ctrl", "A"], vec![0x11, 0x41, 0x41, 0x11]),
+                (vec!["Ctrl", "Shift", "S"], vec![0x11, 0x10, 0x53, 0x53, 0x10, 0x11]),
+            ] {
+                let keys = super::super::validate_hotkey(&tokens.into_iter().map(String::from).collect::<Vec<_>>()).unwrap();
+                let observed: Vec<_> = hotkey_inputs(&keys, false).iter().map(input_key).collect();
+                assert_eq!(observed.iter().map(|key| key.0).collect::<Vec<_>>(), expected);
+                for (index, key) in observed.iter().enumerate() {
+                    assert_eq!(key.1.contains(KEYEVENTF_KEYUP), index >= keys.len());
+                }
+            }
+            let keys = chord();
+            let inputs = hotkey_inputs(&keys, false);
+            let observed: Vec<_> = inputs.iter().map(input_key).collect();
+            assert_eq!(observed, vec![
+                (0x11, KEYBD_EVENT_FLAGS(0)), (0x10, KEYBD_EVENT_FLAGS(0)),
+                (0x24, KEYEVENTF_EXTENDEDKEY),
+                (0x24, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+                (0x10, KEYEVENTF_KEYUP), (0x11, KEYEVENTF_KEYUP),
+            ]);
+            let release: Vec<_> = hotkey_inputs(&keys, true).iter().map(input_key).collect();
+            assert_eq!(release, observed[3..]);
+            let right = super::super::validate_hotkey(&["RCtrl".into(), "RAlt".into(), "Delete".into()]).unwrap();
+            for input in hotkey_inputs(&right, false) {
+                assert!(input_key(&input).1.contains(KEYEVENTF_EXTENDEDKEY));
+            }
+        }
+
+        #[test]
+        fn intrusive_hotkey_full_and_zero_insertions_do_not_run_cleanup() {
+            for sent in [0, 6] {
+                let mut calls = 0;
+                let result = keyboard_action_with_state(KeyboardAction::Hotkey(chord()), None,
+                    || unreachable!(), |_| false, |inputs| {
+                        calls += 1;
+                        assert_eq!(inputs.len(), 6);
+                        sent
+                    });
+                assert_eq!(result.is_ok(), sent == 6);
+                let payload = result.unwrap_or_else(|error| error.payload);
+                assert_eq!(calls, 1);
+                assert_eq!(payload["inputEventsRequested"], 6);
+                assert_eq!(payload["inputEventsInserted"], sent);
+                assert_eq!(payload["dispatched"], sent == 6);
+                assert_eq!(payload["dispatchPrimitiveAttempts"], 1);
+                assert_eq!(payload["cleanupAttempted"], false);
+                assert_eq!(payload["cleanupInputEventsRequested"], 0);
+                assert_eq!(payload["pendingReleaseCount"], 0);
+                assert_eq!(payload["inputStateVerified"], false);
+                assert_eq!(payload["verified"], false);
+            }
+        }
+
+        #[test]
+        fn intrusive_hotkey_partial_input_releases_the_whole_chord_without_hiding_failure() {
+            for inserted in 1..6 {
+                for released in [0, 2, 3] {
+                    let mut calls = 0;
+                    let error = keyboard_action_with_state(KeyboardAction::Hotkey(chord()), None,
+                        || unreachable!(), |_| false, |inputs| {
+                            calls += 1;
+                            if calls == 1 {
+                                assert_eq!(inputs.len(), 6);
+                                inserted
+                            } else {
+                                assert_eq!(calls, 2);
+                                let keys: Vec<_> = inputs.iter().map(input_key).collect();
+                                assert_eq!(keys.iter().map(|key| key.0).collect::<Vec<_>>(), [0x24, 0x10, 0x11]);
+                                assert!(keys.iter().all(|key| key.1.contains(KEYEVENTF_KEYUP)));
+                                released
+                            }
+                        }).unwrap_err();
+                    assert_eq!(calls, 2);
+                    assert_eq!(error.code, "permission_boundary");
+                    assert!(error.message.contains(&format!("{inserted} of 6")));
+                    let payload = error.payload;
+                    assert_eq!(payload["inputEventsRequested"], 6);
+                    assert_eq!(payload["inputEventsInserted"], inserted);
+                    assert_eq!(payload["dispatched"], Value::Null);
+                    assert_eq!(payload["dispatchStage"], "partial_or_unconfirmed");
+                    assert_eq!(payload["partialDispatchPossible"], true);
+                    assert_eq!(payload["dispatchPrimitiveAttempts"], 2);
+                    assert_eq!(payload["dispatchPrimitiveAcknowledgements"], usize::from(released == 3));
+                    assert_eq!(payload["cleanupAttempted"], true);
+                    assert_eq!(payload["cleanupPrimitiveAttempts"], 1);
+                    assert_eq!(payload["cleanupPrimitiveAcknowledgements"], usize::from(released == 3));
+                    assert_eq!(payload["cleanupInputEventsRequested"], 3);
+                    assert_eq!(payload["cleanupInputEventsInserted"], released);
+                    assert_eq!(payload["cleanupDispatchAcknowledged"], released == 3);
+                    assert_eq!(payload["pendingReleaseCount"], if released == 3 { 0 } else { 3 });
+                    assert_eq!(payload["inputStateVerified"], false);
+                    assert_eq!(payload["verified"], false);
+                }
+            }
+        }
+
+        #[test]
+        fn intrusive_hotkey_samples_all_modifiers_and_requested_keys_before_dispatch() {
+            for held in [0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x24] {
+                let mut sampled = Vec::new();
+                let error = keyboard_action_with_state(KeyboardAction::Hotkey(chord()), Some("bound"),
+                    || panic!("foreground sampled after a held-key rejection"),
+                    |key| { sampled.push(key); key == held },
+                    |_| panic!("unexpected SendInput")).unwrap_err();
+                assert_eq!(sampled.len(), 12);
+                assert!(sampled.contains(&held));
+                assert_eq!(error.payload["keysObservedDown"], 1);
+                assert_eq!(error.payload["keyStateSampledCount"], 12);
+                assert_eq!(error.payload["dispatched"], false);
+                assert_eq!(error.payload["dispatchPrimitiveAttempts"], 0);
+                assert_eq!(error.payload["cleanupAttempted"], false);
+                assert_eq!(error.payload["inputStateVerified"], false);
+            }
+        }
+
+        #[test]
+        fn intrusive_hotkey_checks_the_foreground_after_key_state_sampling() {
+            let expected = hash_handle(42);
+            for hwnd in [0, 43, 42] {
+                let sampled = std::cell::Cell::new(0);
+                let foreground_checked = std::cell::Cell::new(false);
+                let result = keyboard_action_with_state(KeyboardAction::Hotkey(chord()), Some(&expected),
+                    || {
+                        assert_eq!(sampled.get(), 12);
+                        foreground_checked.set(true);
+                        hwnd
+                    },
+                    |_| { sampled.set(sampled.get() + 1); false },
+                    |inputs| {
+                        assert_eq!(hwnd, 42);
+                        assert!(foreground_checked.get());
+                        inputs.len()
+                    });
+                assert_eq!(result.is_ok(), hwnd == 42);
+                let payload = result.unwrap_or_else(|error| error.payload);
+                assert_eq!(payload["keyboardForegroundMatched"], if hwnd == 0 { Value::Null } else { json!(hwnd == 42) });
+                assert_eq!(payload["dispatchPrimitiveAttempts"], usize::from(hwnd == 42));
+            }
+        }
 
         #[test]
         fn keyboard_counts_inserted_events_without_confirming_text_or_replaying() {
@@ -618,6 +889,35 @@ pub(crate) fn keyboard_input(
     match action {
         KeyboardAction::Type(text) => keyboard_type(text),
         KeyboardAction::Key(key) => keyboard_key(key),
+        KeyboardAction::Hotkey(_) => Err(crate::providers::ProviderError::unavailable(
+            "Win32 keyboard provider is only available on Windows.",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::validate_hotkey;
+
+    #[test]
+    fn intrusive_hotkey_validation_accepts_bounded_modifier_chords() {
+        for keys in [vec!["Ctrl", "A"], vec!["Ctrl", "Shift", "S"],
+            vec!["RCtrl", "RAlt", "Delete"], vec!["Ctrl", "Alt", "Shift", "Win", "F5"]] {
+            let keys: Vec<String> = keys.into_iter().map(String::from).collect();
+            assert_eq!(validate_hotkey(&keys).unwrap().len(), keys.len());
+        }
+    }
+
+    #[test]
+    fn intrusive_hotkey_validation_rejects_shape_unknown_keys_and_duplicate_families() {
+        for keys in [vec![], vec!["A"], vec!["Ctrl", "Alt", "Shift", "Win", "A", "B"],
+            vec!["Ctrl", "unknown"], vec!["Ctrl", ""], vec!["A", "Ctrl"], vec!["Ctrl", "Shift"],
+            vec!["A", "B"], vec!["Ctrl", "A", "B"], vec!["Ctrl", "Ctrl", "A"],
+            vec!["Ctrl", "RCtrl", "A"], vec!["Shift", "RShift", "A"],
+            vec!["Alt", "RAlt", "A"], vec!["LWin", "RWin", "A"]] {
+            let keys: Vec<String> = keys.into_iter().map(String::from).collect();
+            assert!(validate_hotkey(&keys).is_err(), "{keys:?}");
+        }
     }
 }
 

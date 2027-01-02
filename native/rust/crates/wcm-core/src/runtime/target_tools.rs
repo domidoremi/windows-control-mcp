@@ -2203,7 +2203,7 @@ impl Runtime {
                 };
                 Ok(IntrusiveAction::Click(x, y, window_hash))
             }
-            "typeText" | "pressKey" if target.is_some() => {
+            "typeText" | "pressKey" | "hotkey" if target.is_some() => {
                 let mut result = self.action_interact_validation_failure(
                     tool, started_at, Some("$.targetId"),
                     "Intrusive keyboard input cannot address a targetId. Use a supported semantic action for the element.",
@@ -2231,9 +2231,20 @@ impl Runtime {
                 };
                 Ok(IntrusiveAction::Keyboard(command, window_hash))
             }
+            "hotkey" => {
+                let path = if args.contains_key("keys") { "$.keys" } else { "$.combo" };
+                let keys = if args.contains_key("keys") && args.contains_key("combo") {
+                    Err("Intrusive hotkey requires either keys or combo, not both.".to_string())
+                } else {
+                    extract_hotkey_args(args)
+                };
+                let chord = keys.and_then(|keys| input::validate_hotkey(&keys)).map_err(|message|
+                    self.action_interact_validation_failure(tool, started_at, Some(path), &message))?;
+                Ok(IntrusiveAction::Keyboard(input::KeyboardAction::Hotkey(chord), window_hash))
+            }
             other => Err(self.action_interact_validation_failure(
                 tool, started_at, Some("$.action"),
-                &format!("Intrusive executionMode currently supports click, typeText, and pressKey (got '{other}')."),
+                &format!("Intrusive executionMode currently supports click, typeText, pressKey, and hotkey (got '{other}')."),
             )),
         }
     }
@@ -2509,7 +2520,6 @@ fn parse_interact_integer_arg(
     })
 }
 
-#[cfg(windows)]
 fn extract_hotkey_args(args: &JsonObject) -> Result<Vec<String>, String> {
     if let Some(value) = args.get("keys") {
         let invalid = || "action.interact(hotkey).keys must be an array of non-empty strings.".to_string();
@@ -6754,7 +6764,7 @@ mod tests {
             if route != "dom" {
                 target["windowHandleHash"] = json!("synthetic");
             }
-            for (action, field, value) in [("typeText", "text", "sample"), ("pressKey", "key", "Enter")] {
+            for (action, field, value) in [("typeText", "text", "sample"), ("pressKey", "key", "Enter"), ("hotkey", "combo", "Ctrl+A")] {
                 let args = json!({"executionMode":"intrusive", "action":action, "targetId":"saved", field:value});
                 // Only validate arguments, never call the system input provider.
                 let Err(result) = runtime.plan_intrusive_action(
@@ -6768,6 +6778,34 @@ mod tests {
                 assert_eq!(ev["dispatchPrimitiveAttempts"], 0);
                 assert_eq!(ev["fallbackAttempted"], false);
             }
+        }
+    }
+
+    #[test]
+    fn intrusive_hotkey_validates_before_authorization_and_keeps_the_window_guard() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("action.interact").unwrap();
+        for shape in [json!({"keys":[" Ctrl "," a "]}), json!({"combo":" Ctrl + a "})] {
+            let mut args = shape.as_object().unwrap().clone();
+            args.insert("windowHandleHash".into(), json!(" ABC "));
+            let plan = runtime.plan_intrusive_action(&tool, 0, "hotkey", &args,
+                (None, interaction_window_hash(&args))).unwrap();
+            let IntrusiveAction::Keyboard(input::KeyboardAction::Hotkey(keys), hash) = plan
+                else { panic!("expected hotkey plan") };
+            assert_eq!(hash, Some("ABC"));
+            assert_eq!(keys.iter().map(|key| key.vk).collect::<Vec<_>>(), [0x11, 0x41]);
+        }
+        for shape in [json!({}), json!({"keys":[]}), json!({"keys":["Ctrl",""]}),
+            json!({"keys":["Ctrl",42]}), json!({"keys":"Ctrl+A"}),
+            json!({"combo":"Ctrl++A"}), json!({"combo":"A+Ctrl"}),
+            json!({"combo":"Ctrl+RCtrl+A"}), json!({"combo":"Ctrl+Unknown"}),
+            json!({"keys":["Ctrl","A"],"combo":"Ctrl+A"})] {
+            let args = shape.as_object().unwrap();
+            let Err(result) = runtime.plan_intrusive_action(&tool, 0, "hotkey", args, (None, None))
+                else { panic!("invalid hotkey accepted: {shape}") };
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["evidence"]["dispatched"], false);
+            assert_eq!(result["evidence"]["dispatchPrimitiveAttempts"], 0);
         }
     }
 
@@ -6790,6 +6828,7 @@ mod tests {
                 match keyboard {
                     input::KeyboardAction::Type(text) => assert_eq!(text, " A "),
                     input::KeyboardAction::Key(key) => assert_eq!(key, "Enter"),
+                    input::KeyboardAction::Hotkey(_) => panic!("expected single key or text"),
                 }
             }
         }

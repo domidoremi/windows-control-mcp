@@ -223,7 +223,7 @@ pub fn parse_virtual_key(raw: &str) -> Option<VirtualKeySpec> {
         "ctrl" | "control" | "lctrl" => (0x11, false, true, false),
         "rctrl" => (0xA3, true, true, false),
         "shift" | "lshift" => (0x10, false, true, false),
-        "rshift" => (0xA1, true, true, false),
+        "rshift" => (0xA1, false, true, false),
         "alt" | "menu" | "lalt" => (0x12, false, true, true),
         "ralt" => (0xA5, true, true, true),
         "win" | "meta" | "super" | "lwin" => (0x5B, true, true, false),
@@ -2493,6 +2493,7 @@ mod tests {
         assert_eq!(parse_virtual_key("a").map(|k| k.vk), Some(0x41));
         assert_eq!(parse_virtual_key("F12").map(|k| k.vk), Some(0x7B));
         assert_eq!(parse_virtual_key("ArrowRight").map(|k| k.extended), Some(true));
+        assert_eq!(parse_virtual_key("RShift").map(|k| k.extended), Some(false));
         assert!(parse_virtual_key("UnknownKeyName").is_none());
 
         assert_eq!(
