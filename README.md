@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.94.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.95.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -368,7 +368,9 @@ Setting the same value again can still have side effects. Use workflow.run below
 
 ### Set a checkbox or switch state
 
-For a resolved window-scoped UIA target exposing TogglePattern, call `action.interact` with `{"action":"setToggleState","targetId":"<targetId>","toggleState":"on","executionMode":"semantic"}`. `toggleState` accepts only `on` or `off`, is required for this action and rejected by other actions. Only auto/semantic are supported. DOM, coordinate, OCR and image targets and background/intrusive modes stop before dispatch; no click, key, message or input fallback occurs. Existing `click` still toggles.
+For a resolved window-scoped UIA target exposing TogglePattern or a native DOM checkbox, call `action.interact` with `{"action":"setToggleState","targetId":"<targetId>","toggleState":"on","executionMode":"semantic"}`. `toggleState` accepts only `on` or `off`, is required for this action and rejected by other actions. Only auto/semantic are supported. Coordinate, OCR and image targets and background/intrusive modes stop before dispatch; no key, message or system-input fallback occurs. Existing `click` still toggles.
+
+DOM supports only native `input[type=checkbox]`. It rejects disabled controls (including disabled fieldsets, with the first-legend exception), indeterminate controls, radio buttons and ARIA/custom controls before dispatch. One page evaluation resolves the locator, checks the current state and calls `HTMLElement.click()` at most once only when necessary. A matching state performs no click or input/change events. Immediate same-node readback determines `toggleStateVerified` after a click, or `toggleAlreadySatisfied` after a no-op; cancellation, synchronous reversion and replacement are not retried. Page identity is checked before/after evaluation; this does not prevent same-page navigation or later application changes. No focus, scroll, screenshot or input fallback is added. Overall `verified` remains false. Inspect uncertain dispatch before retrying; workflow replay never clicks again.
 
 Strict VT_I4 reads with UIA defaults disabled must establish an initial on/off state. Unknown or indeterminate states stop without cycling. A matching initial state skips Toggle and reports `noOp=true` with zero dispatch attempts; otherwise at most one Toggle call is attempted, even if a three-state control subsequently reports indeterminate. An independent second sample determines `toggleAlreadySatisfied` for a no-op. `toggleStateVerified` requires an acknowledged mutation, matching window/runtime identity and the requested after-state. `toggleSetAcknowledged` records acknowledgement separately. Overall `verified` remains false.
 

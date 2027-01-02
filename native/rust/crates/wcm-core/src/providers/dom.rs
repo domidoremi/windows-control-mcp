@@ -2393,6 +2393,143 @@ fn dom_scroll_into_view_dispatch(
     Ok(out)
 }
 
+/// Ensure a native checkbox's binary state without a read/click race between
+/// separate requests. No pointer, keyboard, focus or scroll fallback is used.
+pub fn dom_set_toggle_state(target: &JsonObject, on: bool, timeout_ms: u64) -> Result<JsonObject, ProviderError> {
+    observe_action(target, "dom-script", "dom_toggle_readback", |dispatch| {
+        dom_set_toggle_dispatch(target, on, timeout_ms, dispatch)
+    }).map_err(dom_action_error)
+}
+
+fn dom_toggle_error(code: &str, reason: &str, out: &JsonObject) -> ProviderError {
+    let mut payload = out.clone();
+    payload.insert("degradedReason".into(), json!(reason));
+    ProviderError::new(code, "DOM checkbox state could not be confirmed.", payload)
+}
+
+fn dom_toggle_page(ws: &str, deadline: CdpDeadline, out: &mut JsonObject) -> Result<String, ProviderError> {
+    let mut written = false;
+    let response = ws_cdp_call_inner(ws, "Target.getTargetInfo", json!({}), deadline, &mut written);
+    out.insert("cdpCallElapsedMs".into(), json!(deadline.started.elapsed().as_millis()));
+    out.insert("cdpCallDeadlineExceeded".into(), json!(deadline.remaining().is_err()));
+    let response = response.map_err(|_| dom_toggle_error("provider_unavailable", "dom_toggle_page_unavailable", out))?;
+    let info = &response["targetInfo"];
+    if info["type"] == "page" && let Some(id) = info["targetId"].as_str().filter(|id| !id.trim().is_empty()) {
+        return Ok(id.to_owned());
+    }
+    Err(dom_toggle_error("provider_unavailable", "dom_toggle_page_invalid", out))
+}
+
+fn dom_set_toggle_dispatch(
+    target: &JsonObject, on: bool, timeout_ms: u64, dispatch: &mut DispatchProgress,
+) -> Result<JsonObject, ProviderError> {
+    let expected = if on { "on" } else { "off" };
+    let mut out = json!({"provider":"dom", "action":"setToggleState",
+        "expectedToggleState":expected, "toggleStateBefore":null, "toggleStateAfter":null,
+        "toggleChangeObserved":null, "toggleSetAcknowledged":false,
+        "toggleStateVerified":false, "toggleAlreadySatisfied":false,
+        "domTargetMatchedAfter":null, "timeoutMs":timeout_ms}).as_object().cloned().unwrap_or_default();
+    if !(50..=5000).contains(&timeout_ms) {
+        return Err(dom_toggle_error("validation_failed", "dom_toggle_timeout_invalid", &out));
+    }
+    let Some(ws) = target.get("wsUrl").and_then(Value::as_str).filter(|ws| ws.starts_with("ws://")) else {
+        return Err(dom_toggle_error("validation_failed", "dom_toggle_target_invalid", &out));
+    };
+    if parse_loopback_host_port(ws).is_err() || ["selector","text","role"].iter().any(|key|
+        target.get(*key).is_some_and(|value| !value.is_string())) {
+        return Err(dom_toggle_error("validation_failed", "dom_toggle_target_invalid", &out));
+    }
+    let query = |key: &str| target.get(key).and_then(Value::as_str).unwrap_or("");
+    let (selector, text, role) = (query("selector"), query("text"), query("role"));
+    if [selector, text, role].iter().all(|value| value.trim().is_empty()) {
+        return Err(dom_toggle_error("validation_failed", "dom_toggle_locator_invalid", &out));
+    }
+    let deadline = CdpDeadline::new(Duration::from_millis(timeout_ms).min(CDP_TIMEOUT));
+    out.insert("cdpCallTimeoutMs".into(), json!(deadline.budget.as_millis()));
+    let page = dom_toggle_page(ws, deadline, &mut out)?;
+    // Unfiltered direct WebSocket resolution uses a placeholder, not a CDP ID.
+    if target.get("pageId").and_then(Value::as_str).filter(|id| !matches!(*id, "page" | "direct"))
+        .is_some_and(|id| id != page) {
+        return Err(dom_toggle_error("stale_target", "dom_toggle_page_changed", &out));
+    }
+    let preamble = dom_match_js_preamble(selector, text, role, "el");
+    let requery = dom_match_js_preamble(selector, text, role, "current");
+    let expression = format!(r#"(() => {{
+{preamble}
+  const reject = reason => ({{ok:false, reason, dispatched:false}});
+  if (!el || !el.isConnected || el.ownerDocument !== document) return reject('stale_target');
+  if (!(el instanceof HTMLInputElement) || el.type !== 'checkbox' || el.indeterminate || el.matches(':disabled'))
+    return reject('unsupported_target');
+  const expected = {on};
+  const before = el.checked;
+  const clicked = before !== expected;
+  if (clicked) {{
+    try {{ el.click(); }} catch {{ return {{ok:false, reason:'provider_action_failed', dispatched:null}}; }}
+  }}
+  let matched = null, after = null;
+  try {{
+    matched = el.isConnected && el.ownerDocument === document && el instanceof HTMLInputElement
+      && el.type === 'checkbox' && (() => {{
+{requery}
+        return current === el;
+      }})();
+    if (matched && !el.indeterminate) after = el.checked;
+  }} catch {{ matched = null; }}
+  return {{ok:true, dispatched:clicked, before, after, matched}};
+}})()"#);
+    let mut written = false;
+    let response = ws_cdp_call_inner(ws, "Runtime.evaluate",
+        json!({"expression":expression, "returnByValue":true, "silent":true}), deadline, &mut written);
+    out.insert("cdpRequestWriteAttempted".into(), json!(written));
+    out.insert("cdpCallElapsedMs".into(), json!(deadline.started.elapsed().as_millis()));
+    out.insert("cdpCallDeadlineExceeded".into(), json!(deadline.remaining().is_err()));
+    let response = match response {
+        Ok(response) => response,
+        Err(_) => return dispatch.call("Runtime.evaluate", true, ||
+            Err(dom_toggle_error("provider_unavailable", "dom_toggle_transport_failed", &out))),
+    };
+    let sample = response.get("result").filter(|result| result.get("type").and_then(Value::as_str) == Some("object")
+        && result.get("subtype").is_none()).and_then(|result| result.get("value")).and_then(Value::as_object);
+    if response.get("exceptionDetails").is_none() && let Some(sample) = sample {
+        if sample.get("ok") == Some(&json!(false)) && sample.get("dispatched") == Some(&json!(false))
+            && let Some(reason @ ("stale_target" | "unsupported_target")) = sample.get("reason").and_then(Value::as_str) {
+            return Err(dom_toggle_error(reason, "dom_toggle_rejected_before_dispatch", &out));
+        }
+        let before = sample.get("before").and_then(Value::as_bool);
+        let clicked = sample.get("dispatched").and_then(Value::as_bool);
+        if sample.get("ok") == Some(&json!(true)) && before.is_some() && clicked == before.map(|value| value != on) {
+            if clicked == Some(true) {
+                dispatch.call("HTMLElement.click", true, || Ok(()))?;
+                out.insert("toggleSetAcknowledged".into(), json!(true));
+            } else {
+                out.insert("noOp".into(), json!(true));
+                out.insert("noOpReason".into(), json!("toggle_already_satisfied_at_precheck"));
+            }
+            // Confirm the same page before publishing any sampled control state.
+            if dom_toggle_page(ws, deadline, &mut out)? != page {
+                return Err(dom_toggle_error("stale_target", "dom_toggle_page_changed", &out));
+            }
+            let matched = sample.get("matched").and_then(Value::as_bool);
+            out.insert("domTargetMatchedAfter".into(), json!(matched));
+            if matched != Some(true) {
+                return Err(dom_toggle_error(if matched == Some(false) { "stale_target" } else { "provider_unavailable" },
+                    "dom_toggle_node_identity_unconfirmed", &out));
+            }
+            let after = sample.get("after").and_then(Value::as_bool).filter(|_| matched == Some(true));
+            let name = |value: bool| if value { "on" } else { "off" };
+            out.insert("domTargetMatchedAfter".into(), json!(matched));
+            out.insert("toggleStateBefore".into(), json!(before.map(name)));
+            out.insert("toggleStateAfter".into(), json!(after.map(name)));
+            out.insert("toggleChangeObserved".into(), json!(before.zip(after).map(|(a,b)| a != b)));
+            out.insert("toggleStateVerified".into(), json!(clicked == Some(true) && after == Some(on)));
+            out.insert("toggleAlreadySatisfied".into(), json!(clicked == Some(false) && after == Some(on)));
+            return Ok(out);
+        }
+    }
+    dispatch.call("Runtime.evaluate", true, ||
+        Err(dom_toggle_error("provider_unavailable", "dom_toggle_response_invalid", &out)))
+}
+
 pub fn dom_action(
     target: &JsonObject,
     action: &str,
@@ -3918,6 +4055,143 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dom_toggle_routes_binary_state_and_keeps_noop_separate_from_dispatch() {
+        for mode in ["auto", "semantic"] {
+            for (before, after, on) in [(false, json!(true), true), (true,json!(false),false),
+                (true,json!(true),true), (false,json!(false),true), (false,Value::Null,true)] {
+                let clicked = before != on;
+                let mock = MockCdp::start(vec![Some(dom_wait_info("original")),
+                    Some(json!({"result":{"type":"object","value":{"ok":true,"dispatched":clicked,
+                        "before":before,"after":after,"matched":true,"private":"synthetic-private-page"}}})),
+                    Some(dom_wait_info("original"))]);
+                let runtime = direct_page_runtime(&mock);
+                let mut target = mock.target.clone();
+                target.insert("pageId".into(), json!("direct"));
+                runtime.set_target("checkbox", target);
+                let result = runtime.run_tool("action.interact", &json!({"action":"setToggleState",
+                    "targetId":"checkbox","toggleState":if on {"on"} else {"off"},"executionMode":mode}));
+                assert_eq!(result["ok"],true,"{result:?}");
+                for level in ["summary","standard","debug"] {
+                    let view = crate::result::apply_evidence_level(result.clone(),Some(level),None);
+                    assert!(!serde_json::to_string(&view).unwrap().contains("synthetic-private"));
+                    assert_eq!(view["evidence"]["dispatched"],clicked);
+                    assert_eq!(view["evidence"]["toggleSetAcknowledged"],clicked);
+                    assert_eq!(view["evidence"]["toggleStateVerified"],clicked && after.as_bool() == Some(on));
+                    assert_eq!(view["evidence"]["toggleAlreadySatisfied"],!clicked && after.as_bool() == Some(on));
+                    assert_eq!(view["evidence"]["verified"],false);
+                    assert_eq!(view["evidence"]["route"],"dom-script");
+                }
+                let requests = mock.finish();
+                assert_eq!(requests.len(),3);
+                let script=requests[1]["params"]["expression"].as_str().unwrap();
+                assert_eq!(script.matches("el.click()").count(),1);
+                assert!(script.contains("el.matches(':disabled')"));
+                assert!(script.contains("current === el"));
+                for forbidden in [".focus(","scrollIntoView(","dispatchEvent(","Input."] { assert!(!script.contains(forbidden)); }
+            }
+        }
+    }
+
+    #[test]
+    fn dom_toggle_workflow_replays_without_reading_or_repeating_a_click() {
+        for (name, sample, failed) in [
+            ("changed", Some(json!({"result":{"type":"object","value":{"ok":true,"dispatched":true,"before":false,"after":true,"matched":true}}})), false),
+            ("noop", Some(json!({"result":{"type":"object","value":{"ok":true,"dispatched":false,"before":true,"after":true,"matched":true}}})), false),
+            ("unknown", None, true),
+            ("replaced", Some(json!({"result":{"type":"object","value":{"ok":true,"dispatched":true,"before":false,"after":null,"matched":false}}})), true),
+        ] {
+            let root = std::env::temp_dir().join(format!("wcm-dom-toggle-{}", crate::result::trace_id()));
+            std::fs::create_dir(&root).unwrap();
+            let mut replies = vec![Some(dom_wait_info("original")), sample];
+            if name != "unknown" { replies.push(Some(dom_wait_info("original"))); }
+            replies.push(None);
+            let mock = MockCdp::start(replies);
+            let mut env = direct_page_env(&mock);
+            env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), root.display().to_string());
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+            let runtime = crate::runtime::Runtime::new(env);
+            runtime.set_target("checkbox", mock.target.clone());
+            let mut args = json!({"idempotencyKey":"dom-toggle","steps":[
+                {"tool":"action.interact","arguments":{"action":"setToggleState","targetId":"checkbox","toggleState":"on"}}
+            ]});
+            let first = runtime.run_tool("workflow.run", &args);
+            if !failed { args["replayOnly"] = json!(true); }
+            let replay = runtime.run_tool("workflow.run", &args);
+            assert_eq!(first["ok"], !failed, "{name}: {first:?}");
+            assert_eq!(replay["evidence"]["stepsRun"], 0, "{name}: {replay:?}");
+            if failed {
+                assert_eq!(first["evidence"]["idempotencyKeyConsumed"], true);
+                assert_eq!(replay["evidence"]["degradedReason"], "prior_workflow_side_effect");
+            } else {
+                assert_eq!(replay["evidence"]["replayed"], true);
+                let receipt = &first["evidence"]["stepReceipts"]["0"]["result"]["evidence"];
+                assert_eq!(receipt["toggleAlreadySatisfied"], name == "noop");
+                assert_eq!(receipt["toggleStateVerified"], name == "changed");
+            }
+            assert_eq!(mock.finish().len(), if name == "unknown" {2} else {3});
+            let audit = std::fs::read_to_string(crate::audit::audit_log_path(runtime.env())).unwrap();
+            assert_eq!(audit.lines().count(), 1);
+            std::fs::remove_file(crate::audit::audit_log_path(runtime.env())).unwrap();
+            std::fs::remove_dir(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn dom_toggle_deadline_includes_final_page_confirmation() {
+        let responses = vec![
+            Some(json!({"id":1,"result":dom_wait_info("original")})),
+            Some(json!({"id":1,"result":{"result":{"type":"object","value":{"ok":true,"dispatched":true,"before":false,"after":true,"matched":true}}}})),
+            Some(json!({"id":1,"result":dom_wait_info("original")})),
+        ];
+        let mock = MockCdp::start_raw_with_method_delay(responses, Duration::from_millis(180), "Target.getTargetInfo");
+        let error = dom_set_toggle_state(&mock.target, true, 300).unwrap_err();
+        assert_eq!(error.payload["toggleSetAcknowledged"], true);
+        assert_eq!(error.payload["cdpCallDeadlineExceeded"], true);
+        assert!(error.payload["cdpCallElapsedMs"].as_u64().unwrap() >= 300);
+        assert_eq!(error.payload["toggleStateAfter"], Value::Null);
+        assert_eq!(mock.finish().len(), 3);
+    }
+
+    #[test]
+    fn dom_toggle_rejects_before_dispatch_and_retains_unknown_mutations() {
+        let mock = MockCdp::start(vec![Some(dom_wait_info("actual-page"))]);
+        let mut target = mock.target.clone();
+        target.insert("pageId".into(), json!("other-page"));
+        let error = dom_set_toggle_state(&target, true, 500).unwrap_err();
+        assert_eq!(error.code, "stale_target");
+        assert_eq!(error.payload["dispatched"], false);
+        assert_eq!(mock.finish().len(), 1);
+        for reason in ["stale_target","unsupported_target"] {
+            let mock=MockCdp::start(vec![Some(dom_wait_info("original")),Some(json!({"result":{"type":"object",
+                "value":{"ok":false,"dispatched":false,"reason":reason}}}))]);
+            let error=dom_set_toggle_state(&mock.target,true,500).unwrap_err();
+            assert_eq!(error.code,reason);
+            assert_eq!(error.payload["dispatched"],false);
+            assert_eq!(mock.finish().len(),2);
+        }
+        for response in [None,Some(json!({"exceptionDetails":{"text":"synthetic-private-error"}})),
+            Some(json!({"result":{"type":"object","value":{"ok":true,"dispatched":true,"before":true}}}))] {
+            let mock=MockCdp::start(vec![Some(dom_wait_info("original")),response]);
+            let error=dom_set_toggle_state(&mock.target,true,500).unwrap_err();
+            assert_eq!(error.payload["dispatched"],Value::Null);
+            assert_eq!(error.payload["partialDispatchPossible"],true);
+            assert_eq!(error.payload["toggleStateAfter"],Value::Null);
+            assert!(!serde_json::to_string(&error.payload).unwrap().contains("synthetic-private"));
+            assert_eq!(mock.finish().len(),2);
+        }
+        for after_page in [Some(dom_wait_info("changed")),None] {
+            let mock=MockCdp::start(vec![Some(dom_wait_info("original")),Some(json!({"result":{"type":"object",
+                "value":{"ok":true,"dispatched":true,"before":false,"after":true,"matched":true}}})),after_page]);
+            let error=dom_set_toggle_state(&mock.target,true,500).unwrap_err();
+            assert_eq!(error.payload["toggleSetAcknowledged"],true);
+            assert_eq!(error.payload["toggleStateBefore"],Value::Null);
+            assert_eq!(error.payload["toggleStateAfter"],Value::Null);
+            assert_eq!(error.payload["toggleStateVerified"],false);
+            assert_eq!(mock.finish().len(),3);
+        }
+    }
+
+    #[test]
     fn dom_scroll_into_view_routes_semantically_with_bounded_private_readback() {
         for mode in ["auto", "semantic"] {
             for (matched, before, after) in [
@@ -4092,6 +4366,10 @@ mod tests {
         }
 
         fn start_raw_with_evaluation_delay(responses: Vec<Option<Value>>, delay: Duration) -> Self {
+            Self::start_raw_with_method_delay(responses, delay, "Runtime.evaluate")
+        }
+
+        fn start_raw_with_method_delay(responses: Vec<Option<Value>>, delay: Duration, method: &'static str) -> Self {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let addr = listener.local_addr().unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -4136,7 +4414,7 @@ mod tests {
                     ).as_bytes()).unwrap();
                     let request = ws_read_raw_frame(&mut reader, 65536).unwrap();
                     let request: Value = serde_json::from_slice(&request.payload).unwrap();
-                    if request["method"] == "Runtime.evaluate" {
+                    if request["method"] == method {
                         thread::sleep(delay);
                     }
                     requests.push(request);
