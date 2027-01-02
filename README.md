@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.92.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.93.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -319,6 +319,12 @@ The text path skips input/textarea/select/option, editable regions, script/style
 `timeoutMs` accepts 50–5000 (default 1000); DOM uses a client CDP I/O budget of `min(timeoutMs,2500)` milliseconds. This does not cancel remote JavaScript or establish a hard browser execution deadline. Late samples are discarded. Workflow `targetFromStep` accepts a DOM resolve source with the same restrictions; replay returns historical receipts without re-querying or retaining value text.
 
 ### Wait for a web element or state
+
+Use `condition=dom_enabled` or `dom_disabled` to wait for native HTML enabled state before a separate explicit action. Polls read `:enabled`/`:disabled`, including disabled fieldsets and the first-legend exception. Missing elements and non-applicable elements such as a plain div keep waiting; neither means disabled. Complete samples return `isEnabled` and `enabledObservation` (`observed`, `not_found` or `not_exposed`). This does not infer `aria-disabled`, visibility or clickability. The wait pins the page, re-queries the locator and rejects late or failed samples, without clicking, focusing, scrolling, capturing or changing attributes. Workflow replay returns history without another page read. Native session/window bindings and state-expectation arguments are rejected.
+
+```json
+{"condition":"dom_enabled","query":{"selector":"#submit"},"timeoutMs":3000}
+```
 
 Use `condition=dom_expansion_state` with `expectedExpansionState=expanded` or `collapsed` to wait for a disclosure or ARIA panel. Each poll reads native `details.open` first, otherwise exact `aria-expanded="true"/"false"` on an HTMLElement. Missing elements, absent/invalid ARIA and non-HTML elements keep waiting and never count as `collapsed`. Complete samples report `expansionState` and `expansionStateObservation` (`observed`, `not_found` or `not_exposed`); failed or late reads cannot match. No expand/collapse action, focus, capture or CSS inference occurs. The page is pinned but the locator is re-queried, so replacement nodes can match. Native session/window bindings and UIA-only states are rejected. Workflow replay returns history without checking the page again.
 

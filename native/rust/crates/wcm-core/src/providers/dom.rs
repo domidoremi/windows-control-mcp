@@ -1092,7 +1092,11 @@ enum DomWaitSample<'a> {
     Presence,
     Value(&'a str),
     Expansion,
+    Enabled,
 }
+
+// Shared by target.read and waits; unsupported elements retain an unknown state.
+const DOM_ENABLED_STATE_JS: &str = "(() => { const disabled = el.matches(':disabled'), enabled = el.matches(':enabled'); return disabled || enabled ? !disabled : null; })()";
 
 // Shared by target.read and waits: native details state takes precedence over ARIA.
 const DOM_EXPANSION_STATE_JS: &str = "(() => { if (el instanceof HTMLDetailsElement) return el.open ? 'expanded' : 'collapsed'; const ariaExpanded = el instanceof HTMLElement ? el.getAttribute('aria-expanded') : null; return ariaExpanded === 'true' ? 'expanded' : ariaExpanded === 'false' ? 'collapsed' : null; })()";
@@ -1110,6 +1114,12 @@ pub(crate) struct DomWaitReader {
 fn dom_wait_error(code: &str, reason: &str, out: &JsonObject) -> ProviderError {
     let mut payload = out.clone();
     payload.insert("found".into(), Value::Null);
+    if payload.contains_key("isEnabled") {
+        payload.insert("isEnabled".into(), Value::Null);
+        if payload.get("enabledObservation").and_then(Value::as_str) == Some("observed") {
+            payload.insert("enabledObservation".into(), json!("unavailable"));
+        }
+    }
     if payload.contains_key("expansionState") {
         payload.insert("expansionState".into(), Value::Null);
         if payload.get("expansionStateObservation").and_then(Value::as_str) == Some("observed") {
@@ -1211,6 +1221,25 @@ fn dom_wait_select_page(
     selected.ok_or_else(|| dom_wait_error("target_not_found", "dom_wait_page_not_found", out))
 }
 
+fn dom_wait_enabled_sample(response: &Value, out: &mut JsonObject) -> Result<bool, ProviderError> {
+    let sample = response.get("result")
+        .filter(|result| result["type"] == "object" && result.get("subtype").is_none())
+        .and_then(|result| result.get("value")).and_then(Value::as_object)
+        .filter(|sample| sample.len() == 2 && sample.contains_key("found") && sample.contains_key("isEnabled"))
+        .ok_or_else(|| dom_wait_error("provider_unavailable", "dom_wait_response_invalid", out))?;
+    let found = sample["found"].as_bool();
+    let enabled = &sample["isEnabled"];
+    if found.is_none() || !(enabled.is_null() || enabled.is_boolean())
+        || (found == Some(false) && !enabled.is_null())
+    {
+        return Err(dom_wait_error("provider_unavailable", "dom_wait_response_invalid", out));
+    }
+    out.insert("isEnabled".into(), enabled.clone());
+    out.insert("enabledObservation".into(), json!(if found == Some(false) { "not_found" }
+        else if enabled.is_null() { "not_exposed" } else { "observed" }));
+    Ok(found.unwrap())
+}
+
 fn dom_wait_expansion_sample(response: &Value, out: &mut JsonObject) -> Result<bool, ProviderError> {
     let sample = response.get("result")
         .filter(|result| result["type"] == "object" && result.get("subtype").is_none())
@@ -1296,6 +1325,12 @@ impl DomWaitReader {
         self.read_sample(env, query, DomWaitSample::Expansion, budget)
     }
 
+    pub(crate) fn enabled_state(
+        &mut self, env: &RuntimeEnv, query: &JsonObject, budget: Duration,
+    ) -> Result<JsonObject, ProviderError> {
+        self.read_sample(env, query, DomWaitSample::Enabled, budget)
+    }
+
     fn read_sample(
         &mut self, env: &RuntimeEnv, query: &JsonObject, sample: DomWaitSample<'_>, budget: Duration,
     ) -> Result<JsonObject, ProviderError> {
@@ -1317,6 +1352,10 @@ impl DomWaitReader {
         if matches!(sample, DomWaitSample::Expansion) {
             out.insert("expansionState".into(), Value::Null);
             out.insert("expansionStateObservation".into(), json!("unavailable"));
+        }
+        if matches!(sample, DomWaitSample::Enabled) {
+            out.insert("isEnabled".into(), Value::Null);
+            out.insert("enabledObservation".into(), json!("unavailable"));
         }
         let mut result: Result<JsonObject, ProviderError> = (|| {
             if matches!(sample, DomWaitSample::Value(value) if value.chars().count() > 16384) {
@@ -1354,6 +1393,12 @@ impl DomWaitReader {
             let preamble = dom_match_js_preamble(field("selector"), field("text"), field("role"), "el");
             let expression = match sample {
                 DomWaitSample::Presence => format!("(() => {{\n{preamble}\n  return Boolean(el);\n}})()"),
+                DomWaitSample::Enabled => format!(r#"(() => {{
+{preamble}
+  if (!el) return {{found:false, isEnabled:null}};
+  const isEnabled = {DOM_ENABLED_STATE_JS};
+  return {{found:true, isEnabled}};
+}})()"#),
                 DomWaitSample::Expansion => format!(r#"(() => {{
 {preamble}
   if (!el) return {{found:false, expansionState:null}};
@@ -1393,6 +1438,7 @@ impl DomWaitReader {
             let found = match sample {
                 DomWaitSample::Value(_) => dom_wait_value_sample(&response, &mut out)?,
                 DomWaitSample::Expansion => dom_wait_expansion_sample(&response, &mut out)?,
+                DomWaitSample::Enabled => dom_wait_enabled_sample(&response, &mut out)?,
                 DomWaitSample::Presence => response["result"]["value"].as_bool()
                     .filter(|_| response["result"]["type"] == "boolean")
                     .ok_or_else(|| dom_wait_error("provider_unavailable", "dom_wait_response_invalid", &out))?,
@@ -1947,15 +1993,13 @@ pub fn dom_read(
   if (!el) return {{ found: false }};
   const input = el instanceof HTMLInputElement;
   const textarea = el instanceof HTMLTextAreaElement;
-  const disabled = el.matches(':disabled');
-  const enabled = el.matches(':enabled');
   const readonlyInput = input && ![
     'hidden', 'range', 'color', 'checkbox', 'radio', 'file',
     'submit', 'image', 'reset', 'button'
   ].includes(el.type);
   const sample = {{
     found: true,
-    isEnabled: disabled || enabled ? !disabled : null,
+    isEnabled: {DOM_ENABLED_STATE_JS},
     isReadOnly: textarea || readonlyInput ? el.readOnly : null,
     isSelected: el instanceof HTMLOptionElement ? el.selected : null,
     toggleState: input && ['checkbox', 'radio'].includes(el.type)
@@ -4147,6 +4191,167 @@ mod tests {
 
     fn dom_wait_sample(found: bool) -> Value {
         json!({"result":{"type":"boolean", "value":found}})
+    }
+
+    fn dom_enabled_wait_sample(found: bool, enabled: Value) -> Value {
+        json!({"result":{"type":"object", "value":{"found":found,"isEnabled":enabled}}})
+    }
+
+    #[test]
+    fn dom_enabled_wait_requeries_missing_unknown_and_both_states_without_actions() {
+        let mut responses = vec![Some(dom_wait_info("original"))];
+        for (found, enabled) in [(false, Value::Null), (true, Value::Null), (true, json!(false)), (true, json!(true))] {
+            responses.extend([Some(dom_wait_info("original")), Some(dom_enabled_wait_sample(found, enabled)),
+                Some(dom_wait_info("original"))]);
+        }
+        let mock = MockCdp::start(responses);
+        let mut reader = DomWaitReader::default();
+        let query = json!({"selector":"#fixture"});
+        for (found, enabled, observation) in [(false, Value::Null, "not_found"), (true, Value::Null, "not_exposed"),
+            (true, json!(false), "observed"), (true, json!(true), "observed")] {
+            let result = reader.enabled_state(&direct_page_env(&mock), query.as_object().unwrap(), Duration::from_secs(2)).unwrap();
+            assert_eq!(result["found"], found);
+            assert_eq!(result["isEnabled"], enabled);
+            assert_eq!(result["enabledObservation"], observation);
+            assert_eq!(result["observationCompleted"], true);
+            for key in ["targetStored", "dispatched", "verified", "captureAttempted", "minimizedWakeAttempted"] {
+                assert_eq!(result[key], false, "{key}");
+            }
+            for key in ["target", "text", "value", "selector", "pageTitle", "pageUrl", "wsUrl"] {
+                assert!(!result.contains_key(key), "{key}");
+            }
+        }
+        let requests = mock.finish();
+        assert_eq!(requests.len(), 13);
+        for request in requests.iter().filter(|request| request["method"] == "Runtime.evaluate") {
+            let script = request["params"]["expression"].as_str().unwrap();
+            assert!(script.contains(DOM_ENABLED_STATE_JS));
+            for forbidden in [".click(", ".focus(", "dispatchEvent", "aria-disabled", "getComputedStyle", ".disabled =", ".value"] {
+                assert!(!script.contains(forbidden), "{forbidden}");
+            }
+        }
+    }
+
+    #[test]
+    fn dom_enabled_wait_runtime_requires_observed_matching_boolean() {
+        for (condition, expected) in [("dom_enabled", true), ("dom_disabled", false)] {
+            let mut responses = vec![Some(dom_wait_info("original"))];
+            for (found, enabled) in [(false, Value::Null), (true, Value::Null),
+                (true, json!(!expected)), (true, json!(expected))] {
+                responses.extend([Some(dom_wait_info("original")), Some(dom_enabled_wait_sample(found, enabled)),
+                    Some(dom_wait_info("original"))]);
+            }
+            let mock = MockCdp::start(responses);
+            let result = direct_page_runtime(&mock).run_tool("observe.waitFor", &json!({
+                "condition":condition,"query":{"selector":"#fixture"},"timeoutMs":2500,"intervalMs":50
+            }));
+            assert_eq!(result["ok"], true, "{result:?}");
+            for part in ["data", "evidence"] {
+                assert_eq!(result[part]["attempts"], 4);
+                assert_eq!(result[part]["isEnabled"], expected);
+                assert_eq!(result[part]["enabledObservation"], "observed");
+                assert_eq!(result[part]["conditionVerified"], true);
+                assert_eq!(result[part]["dispatched"], false);
+                assert_eq!(result[part]["verified"], false);
+            }
+            assert_eq!(mock.finish().len(), 13);
+            for found in [false, true] {
+                let mock = MockCdp::start(vec![Some(dom_wait_info("original")), Some(dom_wait_info("original")),
+                    Some(dom_enabled_wait_sample(found, Value::Null)), Some(dom_wait_info("original"))]);
+                let result = direct_page_runtime(&mock).run_tool("observe.waitFor", &json!({
+                    "condition":condition,"query":{"selector":"#fixture"},"timeoutMs":500,"intervalMs":2000
+                }));
+                assert_eq!(result["error"]["code"], "timeout", "{result:?}");
+                assert_eq!(result["evidence"]["conditionVerified"], false);
+                assert_eq!(result["evidence"]["isEnabled"], Value::Null);
+                assert_eq!(mock.finish().len(), 4);
+            }
+        }
+    }
+
+    #[test]
+    fn dom_enabled_wait_workflow_waits_before_click_and_replays_without_cdp() {
+        let root = std::env::current_dir().unwrap().join(format!("wcm-dom-enabled-wait-{}", crate::result::trace_id()));
+        std::fs::create_dir(&root).unwrap();
+        let mock = MockCdp::start(vec![Some(dom_wait_info("original")), Some(dom_wait_info("original")),
+            Some(dom_enabled_wait_sample(true, json!(true))), Some(dom_wait_info("original")),
+            Some(json!({"result":{"value":{"tagName":"BUTTON"}}})),
+            Some(json!({"result":{"value":{"ok":true,"dispatched":true}}})), None]);
+        let mut env = direct_page_env(&mock);
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), root.display().to_string());
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into());
+        let runtime = crate::runtime::Runtime::new(env);
+        let args = json!({"idempotencyKey":"dom-enabled-then-click","steps":[
+            {"tool":"observe.waitFor","arguments":{"condition":"dom_enabled","query":{"selector":"#fixture"},"timeoutMs":2000}},
+            {"tool":"automation.step","arguments":{"resolve":{"kind":"dom","query":{"selector":"#fixture"}},"action":{"type":"click"}}}
+        ]});
+        let first = runtime.run_tool("workflow.run", &args);
+        let replay = runtime.run_tool("workflow.run", &args);
+        let requests = mock.finish();
+        assert_eq!(first["ok"], true, "{first:?}");
+        std::fs::remove_file(crate::audit::audit_log_path(runtime.env())).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        assert_eq!(first["evidence"]["stepsRun"], 2);
+        let receipt = &first["evidence"]["stepReceipts"]["0"]["result"];
+        assert_eq!(receipt["evidence"]["isEnabled"], true);
+        assert_eq!(receipt["evidence"]["enabledObservation"], "observed");
+        assert_eq!(receipt["evidence"]["conditionVerified"], true);
+        assert_eq!(replay["ok"], true, "{replay:?}");
+        assert_eq!(replay["evidence"]["replayed"], true);
+        assert_eq!(replay["evidence"]["stepsRun"], 0);
+        assert!(replay["evidence"].get("stepReceipts").is_none());
+        assert_eq!(requests.len(), 6);
+        assert!(requests[2]["params"]["expression"].as_str().unwrap().contains(DOM_ENABLED_STATE_JS));
+        assert!(requests[5]["params"]["expression"].as_str().unwrap().contains("el.click()"));
+    }
+
+    #[test]
+    fn dom_enabled_wait_rejects_invalid_samples_and_clears_failed_identity() {
+        let mut extra = dom_enabled_wait_sample(true, json!(true));
+        extra["result"]["value"]["text"] = json!("synthetic-private");
+        for response in [dom_enabled_wait_sample(false, json!(false)), dom_enabled_wait_sample(true, json!("true")),
+            extra, dom_wait_sample(true), json!({"exceptionDetails":{"text":"synthetic-private"}})] {
+            let mock = MockCdp::start(vec![Some(dom_wait_info("original")), Some(dom_wait_info("original")), Some(response)]);
+            let error = DomWaitReader::default().enabled_state(&direct_page_env(&mock),
+                json!({"selector":"#fixture"}).as_object().unwrap(), Duration::from_secs(2)).unwrap_err();
+            assert_eq!(error.code, "provider_unavailable");
+            assert_eq!(error.payload["isEnabled"], Value::Null);
+            assert_eq!(error.payload["observationCompleted"], false);
+            assert!(!serde_json::to_string(&error.payload).unwrap().contains("synthetic-private"));
+            assert_eq!(mock.finish().len(), 3);
+        }
+        for after in [Some(dom_wait_info("replacement")), None] {
+            let mock = MockCdp::start(vec![Some(dom_wait_info("original")), Some(dom_wait_info("original")),
+                Some(dom_enabled_wait_sample(true, json!(true))), after]);
+            let error = DomWaitReader::default().enabled_state(&direct_page_env(&mock),
+                json!({"selector":"#fixture"}).as_object().unwrap(), Duration::from_secs(2)).unwrap_err();
+            assert_eq!(error.payload["domPageIdentityPhase"], "after_read");
+            assert_eq!(error.payload["isEnabled"], Value::Null);
+            assert_eq!(error.payload["enabledObservation"], "unavailable");
+            assert_eq!(mock.finish().len(), 4);
+        }
+    }
+
+    #[test]
+    fn dom_enabled_wait_rejects_late_samples_and_does_not_read_on_zero_budget() {
+        let responses = [dom_wait_info("original"), dom_wait_info("original"), dom_enabled_wait_sample(true, json!(true))]
+            .into_iter().map(|result| Some(json!({"id":1,"result":result}))).collect();
+        let mock = MockCdp::start_raw_with_evaluation_delay(responses, Duration::from_millis(350));
+        let result = direct_page_runtime(&mock).run_tool("observe.waitFor", &json!({
+            "condition":"dom_enabled","query":{"selector":"#fixture"},"timeoutMs":150,"intervalMs":50
+        }));
+        assert_eq!(result["ok"], false, "{result:?}");
+        assert_eq!(result["evidence"]["conditionVerified"], false);
+        assert_ne!(result["evidence"]["isEnabled"], true);
+        mock.finish();
+        let error = DomWaitReader::default().enabled_state(&RuntimeEnv::new(),
+            json!({"selector":"#fixture"}).as_object().unwrap(), Duration::ZERO).unwrap_err();
+        assert_eq!(error.payload["liveReadAttempted"], false);
+        assert_eq!(error.payload["isEnabled"], Value::Null);
+        let complete = json!({"found":true,"isEnabled":true,"enabledObservation":"observed"});
+        let error = dom_wait_error("provider_unavailable", "dom_wait_deadline_exceeded", complete.as_object().unwrap());
+        assert_eq!(error.payload["isEnabled"], Value::Null);
+        assert_eq!(error.payload["enabledObservation"], "unavailable");
     }
 
     fn dom_expansion_wait_sample(found: bool, state: Value) -> Value {

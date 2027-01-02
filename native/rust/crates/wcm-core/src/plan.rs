@@ -1316,7 +1316,7 @@ pub fn build_workflow_plan_checked(
         }
         if step.tool == "observe.waitFor"
             && matches!(step.arguments.get("condition").and_then(Value::as_str),
-                Some("dom_present" | "dom_absent" | "dom_value_equals" | "dom_expansion_state"))
+                Some("dom_present" | "dom_absent" | "dom_value_equals" | "dom_expansion_state" | "dom_enabled" | "dom_disabled"))
         {
             for (field, bound) in [("sessionFromStep", step.session_from_step.is_some()),
                 ("windowFromStep", step.window_from_step.is_some())] {
@@ -1606,7 +1606,7 @@ mod tests {
             ("sessionFromStep",json!({"tool":"observe.start","arguments":{"windowHandleHash":"w"}})),
             ("windowFromStep",json!({"tool":"window.list","arguments":{"className":"Dialog"}})),
         ] {
-            for condition in ["dom_present","dom_absent","dom_value_equals","dom_expansion_state"] {
+            for condition in ["dom_present","dom_absent","dom_value_equals","dom_expansion_state","dom_enabled","dom_disabled"] {
                 let mut args = json!({"steps":[source,{"tool":"observe.waitFor","arguments":wait_args}]});
                 args["steps"][1][binding] = json!(0);
                 args["steps"][1]["arguments"]["condition"] = json!(condition);

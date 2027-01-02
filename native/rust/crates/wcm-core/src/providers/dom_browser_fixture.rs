@@ -492,6 +492,105 @@ fn dom_read_scroll_real_browser() {
 
 #[test]
 #[ignore = "requires explicit WCM_TEST_BROWSER executable and an owned headless browser"]
+fn dom_enabled_wait_real_browser() {
+    let executable = PathBuf::from(std::env::var_os("WCM_TEST_BROWSER")
+        .expect("set WCM_TEST_BROWSER to an absolute Chrome executable"));
+    let mut browser = Browser::launch(&executable, r#"<!doctype html><meta charset="utf-8">
+<input id="keep"><button id="ready">synthetic-private-ready</button><button id="blocked" disabled>blocked</button>
+<fieldset disabled><legend><button id="legend">legend exemption</button></legend><button id="inherited">inherited</button></fieldset>
+<div id="unknown" role="button" aria-disabled="false">synthetic-private-unknown</div>
+<button id="changing" disabled>changing</button><button id="workflow" disabled>workflow</button>
+<script>window.counts={click:0,key:0,focus:0,input:0,change:0};for(const [event,key] of [['click','click'],['keydown','key'],['focusin','focus'],['input','input'],['change','change']])document.addEventListener(event,()=>counts[key]++);window.workflowClicks=0;document.querySelector('#workflow').addEventListener('click',()=>workflowClicks++);</script>"#);
+    let ws = browser.page_ws(&browser.endpoint());
+    let ready = Instant::now() + Duration::from_secs(10);
+    while evaluate(&ws, "document.readyState") != "complete" {
+        assert!(Instant::now() < ready);
+        thread::sleep(Duration::from_millis(25));
+    }
+    evaluate(&ws, "const input=document.querySelector('#keep');input.value='synthetic-private-input';input.focus();input.setSelectionRange(2,5);true");
+    let state = || evaluate(&ws, "(() => {const input=document.querySelector('#keep');return {active:document.activeElement.id,counts:{...counts},selection:[input.selectionStart,input.selectionEnd],workflowClicks,scroll:[scrollX,scrollY]}})()");
+    let root = std::env::temp_dir().join(format!("wcm-dom-enabled-workflow-{}", crate::result::trace_id()));
+    fs::create_dir(&root).unwrap();
+    let runtime = crate::runtime::Runtime::new(RuntimeEnv::from([
+        ("WINDOWS_CONTROL_MCP_DOM_CDP_URL".into(), ws.clone()),
+        ("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER".into(), "1".into()),
+        ("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW".into(), "1".into()),
+        ("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), root.display().to_string()),
+    ]));
+    let wait = |selector: &str, enabled: bool, timeout: u64| runtime.run_tool("observe.waitFor", &json!({
+        "condition":if enabled {"dom_enabled"} else {"dom_disabled"},"query":{"selector":selector},
+        // Stable unknown/missing cases need one complete negative sample, not a final CDP read at the deadline.
+        "timeoutMs":timeout,"intervalMs":if timeout == 500 {2000} else {50},"evidenceLevel":"standard"
+    }));
+    for (selector, enabled, matches) in [("#ready", true, true), ("#blocked", false, true),
+        ("#inherited", false, true), ("#legend", true, true),
+        ("#unknown", false, false), ("#unknown", true, false),
+        ("#missing", false, false), ("#missing", true, false)] {
+        let before = state();
+        let result = wait(selector, enabled, if matches {2500} else {500});
+        assert_eq!(result["ok"], matches, "{selector}: {result:?}");
+        assert_eq!(result["evidence"]["conditionVerified"], matches);
+        if matches {
+            assert_eq!(result["evidence"]["isEnabled"], enabled);
+            assert_eq!(result["evidence"]["enabledObservation"], "observed");
+        } else {
+            assert_eq!(result["error"]["code"], "timeout", "{result:?}");
+            assert_eq!(result["evidence"]["isEnabled"], Value::Null);
+            assert_eq!(result["evidence"]["enabledObservation"], if selector == "#missing" {"not_found"} else {"not_exposed"});
+        }
+        for key in ["verified", "dispatched", "captureAttempted", "minimizedWakeAttempted"] {
+            assert_eq!(result["evidence"][key], false, "{result:?}");
+        }
+        assert_eq!(state(), before);
+        let encoded = serde_json::to_string(&result).unwrap();
+        assert!(!encoded.contains("synthetic-private"));
+    }
+    for enabled in [true, false] {
+        evaluate(&ws, &format!("document.querySelector('#changing').disabled={enabled};setTimeout(()=>document.querySelector('#changing').disabled={},350);true", !enabled));
+        let before = state();
+        let result = wait("#changing", enabled, 2500);
+        assert_eq!(result["ok"], true, "{result:?}");
+        assert_eq!(result["evidence"]["isEnabled"], enabled);
+        assert!(result["evidence"]["attempts"].as_u64().unwrap() > 1);
+        assert_eq!(state(), before);
+    }
+    let workflow = |key: &str, selector: &str| json!({"idempotencyKey":key,"steps":[
+        {"tool":"observe.waitFor","arguments":{"condition":"dom_enabled","query":{"selector":selector},"timeoutMs":2500,"intervalMs":50}},
+        {"tool":"automation.step","arguments":{"resolve":{"kind":"dom","query":{"selector":"#workflow"}},"action":{"type":"click"}}}
+    ]});
+    let before = state();
+    evaluate(&ws, "setTimeout(()=>document.querySelector('#workflow').disabled=false,350);true");
+    let args = workflow("owned-enabled-then-click", "#workflow");
+    let first = runtime.run_tool("workflow.run", &args);
+    assert_eq!(first["ok"], true, "{first:?}");
+    assert_eq!(first["evidence"]["stepsRun"], 2);
+    assert_eq!(evaluate(&ws, "workflowClicks"), 1);
+    let mut after = state();
+    assert_eq!(after["counts"]["click"].as_u64().unwrap(), before["counts"]["click"].as_u64().unwrap() + 1);
+    after["counts"]["click"] = before["counts"]["click"].clone();
+    after["workflowClicks"] = before["workflowClicks"].clone();
+    assert_eq!(after, before);
+    evaluate(&ws, "document.querySelector('#workflow').disabled=true;true");
+    let before = state();
+    let replay = runtime.run_tool("workflow.run", &args);
+    assert_eq!(replay["ok"], true, "{replay:?}");
+    assert_eq!(replay["evidence"]["replayed"], true);
+    assert_eq!(replay["evidence"]["stepsRun"], 0);
+    assert_eq!(state(), before);
+    let mut blocked = workflow("owned-unknown-blocks-click", "#unknown");
+    blocked["steps"][0]["arguments"]["timeoutMs"] = json!(500);
+    let result = runtime.run_tool("workflow.run", &blocked);
+    assert_eq!(result["ok"], false, "{result:?}");
+    assert_eq!(result["evidence"]["failedStepIndex"], 0);
+    assert_eq!(state(), before);
+    fs::remove_file(crate::audit::audit_log_path(runtime.env())).unwrap();
+    fs::remove_dir(&root).unwrap();
+    browser.cleanup().unwrap();
+    println!("owned-browser-enabled-wait={{\"nativeStatesAndUnknownPassed\":true,\"fieldsetLegendPassed\":true,\"bothTransitionsPassed\":true,\"waitThenClickAndReplayPassed\":true,\"focusSelectionPreserved\":true,\"jobEmpty\":true,\"profileRemoved\":true}}");
+}
+
+#[test]
+#[ignore = "requires explicit WCM_TEST_BROWSER executable and an owned headless browser"]
 fn dom_read_expansion_state_real_browser() {
     let executable = PathBuf::from(
         std::env::var_os("WCM_TEST_BROWSER")

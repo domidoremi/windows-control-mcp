@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.92.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.93.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -319,6 +319,12 @@ input/textarea/select/option、編集可能領域、script/style/template/noscri
 `timeoutMs` は `min(timeoutMs,2500)` ミリ秒のクライアント CDP I/O 予算です。リモート JavaScript の停止やブラウザー実行の厳密な期限は保証しません。期限後のサンプルは破棄します。ワークフローの `targetFromStep` も同じ制約で DOM 解決元を受け付けます。リプレイは再検索せず、値本文を保持しない過去のレシートを返します。
 
 ### Web 要素・状態を待つ
+
+`condition=dom_enabled` または `dom_disabled` でネイティブ HTML の有効状態を待機し、その後に別の明示的操作を実行します。`:enabled`/`:disabled` を読み取り、disabled な fieldset と最初の legend の例外を含みます。要素不在や通常の div など状態が適用されない要素では待機を続け、無効状態と判定しません。完了標本は `isEnabled` と `enabledObservation`（`observed`、`not_found`、`not_exposed`）を返します。`aria-disabled`、可視性、クリック可能性は推論しません。ページを固定してロケーターを再検索し、失敗・期限後の標本は一致しません。クリック、フォーカス、スクロール、画面取得、属性変更は行いません。workflow replay は履歴を返し、ページを再読しません。ネイティブセッション/ウィンドウのバインドと状態期待値の引数は拒否します。
+
+```json
+{"condition":"dom_enabled","query":{"selector":"#submit"},"timeoutMs":3000}
+```
 
 `condition=dom_expansion_state` と `expectedExpansionState=expanded` または `collapsed` で折り畳みパネルを待機します。各標本ではネイティブの `details.open` を優先し、その他の HTMLElement では厳密な `aria-expanded="true"/"false"` のみを読みます。要素不在、ARIA の欠落・無効値、非 HTML 要素では待機を続け、`collapsed` と判定しません。完了した標本は `expansionState` と `expansionStateObservation`（`observed`、`not_found`、`not_exposed`）を返し、失敗・期限後の読み取りは一致しません。展開・折り畳み操作、フォーカス、画面取得、CSS 推論は行いません。ページを固定し、ロケーターを再検索するため、置換ノードも一致できます。ネイティブセッション・ウィンドウのバインドと UIA 固有状態は拒否します。workflow replay は履歴のみを返し、ページを再確認しません。
 

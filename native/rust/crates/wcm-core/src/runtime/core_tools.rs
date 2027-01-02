@@ -1846,6 +1846,8 @@ impl Runtime {
                 | "dom_absent"
                 | "dom_value_equals"
                 | "dom_expansion_state"
+                | "dom_enabled"
+                | "dom_disabled"
         ) {
             return self.wait_validation_failure(
                 tool,
@@ -2362,6 +2364,7 @@ impl Runtime {
                     "dom_present" | "dom_absent" => dom_reader.read(&self.env, &query, deadline.saturating_duration_since(Instant::now())),
                     "dom_value_equals" => dom_reader.value_equals(&self.env, &query, expected_value, deadline.saturating_duration_since(Instant::now())),
                     "dom_expansion_state" => dom_reader.expansion_state(&self.env, &query, deadline.saturating_duration_since(Instant::now())),
+                    "dom_enabled" | "dom_disabled" => dom_reader.enabled_state(&self.env, &query, deadline.saturating_duration_since(Instant::now())),
                     "uia_value_equals" => uia_reader.value_equals(&query, expected_value, timeout_ms.min(800))
                         .and_then(uia_wait_observation),
                     _ => {
@@ -3501,7 +3504,7 @@ fn older_visual_frame(error: &crate::providers::ProviderError) -> bool {
 }
 
 pub(super) fn dom_wait_condition(condition: &str) -> bool {
-    matches!(condition, "dom_present" | "dom_absent" | "dom_value_equals" | "dom_expansion_state")
+    matches!(condition, "dom_present" | "dom_absent" | "dom_value_equals" | "dom_expansion_state" | "dom_enabled" | "dom_disabled")
 }
 
 fn evaluate_dom_wait_observation(
@@ -3512,7 +3515,20 @@ fn evaluate_dom_wait_observation(
         && payload.get("searchComplete").and_then(Value::as_bool) == Some(true)
         && let Some(found) = payload.get("found").and_then(Value::as_bool)
     {
-        if condition == "dom_expansion_state" {
+        if matches!(condition, "dom_enabled" | "dom_disabled") {
+            let state = payload.get("isEnabled");
+            let observation = payload.get("enabledObservation").and_then(Value::as_str);
+            if state == Some(&Value::Null)
+                && ((!found && observation == Some("not_found"))
+                    || (found && observation == Some("not_exposed"))) {
+                return Ok((false, payload));
+            }
+            if found && observation == Some("observed")
+                && let Some(enabled) = state.and_then(Value::as_bool)
+            {
+                return Ok((enabled == (condition == "dom_enabled"), payload));
+            }
+        } else if condition == "dom_expansion_state" {
             let state = payload.get("expansionState");
             let observation = payload.get("expansionStateObservation").and_then(Value::as_str);
             if state == Some(&Value::Null)
@@ -3530,16 +3546,18 @@ fn evaluate_dom_wait_observation(
         } else if condition != "dom_value_equals" {
             return Ok((found == (condition == "dom_present"), payload));
         }
-        let observation = payload.get("valueObservation").and_then(Value::as_str);
-        if !found && observation == Some("not_found")
-            && payload.get("valueMatches") == Some(&Value::Null)
-        {
-            return Ok((false, payload));
-        }
-        if found && observation == Some("observed")
-            && let Some(matched) = payload.get("valueMatches").and_then(Value::as_bool)
-        {
-            return Ok((matched, payload));
+        if condition == "dom_value_equals" {
+            let observation = payload.get("valueObservation").and_then(Value::as_str);
+            if !found && observation == Some("not_found")
+                && payload.get("valueMatches") == Some(&Value::Null)
+            {
+                return Ok((false, payload));
+            }
+            if found && observation == Some("observed")
+                && let Some(matched) = payload.get("valueMatches").and_then(Value::as_bool)
+            {
+                return Ok((matched, payload));
+            }
         }
     }
     Err(crate::providers::ProviderError::new("provider_unavailable",
@@ -4007,6 +4025,48 @@ mod tests {
     }
 
     #[test]
+    fn dom_enabled_wait_requires_complete_boolean_state_and_retains_diagnostics() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        for condition in ["dom_enabled", "dom_disabled"] {
+            for enabled in [false, true] {
+                let payload = json!({"found":true,"searchComplete":true,"observationCompleted":true,
+                    "isEnabled":enabled,"enabledObservation":"observed","dispatched":false,"verified":false});
+                let (matched, retained) = evaluate_dom_wait_observation(condition, Ok(payload.as_object().unwrap().clone())).unwrap();
+                assert_eq!(matched, enabled == (condition == "dom_enabled"));
+                if matched {
+                    let result = runtime.wait_for_matched(&tool, now_ms(), condition, 1, Instant::now(), retained);
+                    for level in ["summary", "standard", "debug"] {
+                        let filtered = crate::result::apply_evidence_level(result.clone(), Some(level), None);
+                        assert_eq!(filtered["evidence"]["isEnabled"], enabled);
+                        assert_eq!(filtered["evidence"]["enabledObservation"], "observed");
+                        assert_eq!(filtered["evidence"]["conditionVerified"], true);
+                        assert_eq!(filtered["evidence"]["verified"], false);
+                        assert_eq!(filtered["evidence"]["dispatched"], false);
+                    }
+                }
+            }
+            for (found, observation) in [(false, "not_found"), (true, "not_exposed")] {
+                let payload = json!({"found":found,"searchComplete":true,"observationCompleted":true,
+                    "isEnabled":null,"enabledObservation":observation});
+                assert!(!evaluate_dom_wait_observation(condition, Ok(payload.as_object().unwrap().clone())).unwrap().0);
+            }
+            let valid = json!({"found":true,"searchComplete":true,"observationCompleted":true,
+                "isEnabled":true,"enabledObservation":"observed"});
+            for (key, value) in [("found",json!(false)), ("searchComplete",json!(false)),
+                ("observationCompleted",json!(false)), ("isEnabled",Value::Null),
+                ("isEnabled",json!("true")), ("enabledObservation",json!("unavailable"))] {
+                let mut payload = valid.clone(); payload[key] = value;
+                // An unrelated comparison cannot make an invalid enabled-state sample match.
+                payload["valueMatches"] = json!(true); payload["valueObservation"] = json!("observed");
+                assert!(evaluate_dom_wait_observation(condition, Ok(payload.as_object().unwrap().clone())).is_err());
+            }
+            let error = crate::providers::ProviderError::new("target_not_found", "page exited", valid.as_object().unwrap().clone());
+            assert!(evaluate_dom_wait_observation(condition, Err(error)).is_err());
+        }
+    }
+
+    #[test]
     fn dom_expansion_wait_validates_state_and_scope_before_provider_access() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let valid = json!({"condition":"dom_expansion_state","expectedExpansionState":"expanded","query":{"selector":"#tree"}});
@@ -4054,7 +4114,7 @@ mod tests {
     #[test]
     fn dom_wait_validates_query_scope_and_provider_gate_without_target_cache_writes() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
-        for condition in ["dom_present","dom_absent"] {
+        for condition in ["dom_present","dom_absent","dom_enabled","dom_disabled"] {
             let valid = json!({"condition":condition,"query":{"selector":"#saved"}});
             let blocked = runtime.run_tool("observe.waitFor", &valid);
             assert_eq!(blocked["error"]["code"], "capability_disabled");
@@ -4070,6 +4130,14 @@ mod tests {
                 let mut args = valid.clone(); args[field] = json!("must-not-be-looked-up");
                 let invalid = runtime.run_tool("observe.waitFor", &args);
                 assert_eq!(invalid["error"]["code"], "validation_failed");
+            }
+            for (field, value) in [("expectedExpansionState",json!("expanded")),
+                ("expectedToggleState",json!("on")), ("expectedValue",json!("")),
+                ("minimumRangeValue",json!(0))] {
+                let mut args = valid.clone(); args[field] = value;
+                let invalid = runtime.run_tool("observe.waitFor", &args);
+                assert_eq!(invalid["error"]["code"], "validation_failed");
+                assert_eq!(invalid["evidence"]["attempts"], 0);
             }
         }
         assert!(runtime.state.read().unwrap().targets.is_empty());
