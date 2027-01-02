@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.89.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.90.0](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -676,6 +676,14 @@ Toggle 已确认但读到明确相反状态时，按 10 ms 间隔进行只读复
 
 这是一次写入前的版本检查，不是长期锁或内容相等判断。序号可能回绕，延迟呈现可能推迟递增，其他应用也可能在调用结束后更新剪贴板。条件写入成功时返回 `expectedSequenceNumber`、`observedSequenceNumber` 和 `sequenceMatched=true`；observed 值描述替换**之前**的检查，不能作为下一次写入的序号。
 
+## 显式授权的组合快捷键
+
+前台系统输入可使用 `action.interact`：`{"action":"hotkey","executionMode":"intrusive","combo":"Ctrl+Shift+S","windowHandleHash":"<windowHandleHash>"}`。仍须满足既有确认、reason 和包含 `keyboardInput` 的 `expectedImpact`；拒绝后不得自动补确认。auto/semantic 不回退到系统输入。
+
+`combo` 和 `keys` 只能二选一。组合包含 2–5 键：不同修饰键家族（Ctrl、Alt、Shift、Win 及支持的别名）在前，末尾恰有一个支持的非修饰键。按指定顺序按下、逆序释放。拒绝 `targetId`；可选窗口哈希只在派发前核对前台窗口，不激活窗口或验证控件焦点。未指定哈希时发往当前焦点。OEM 标点依赖当前键盘布局。
+
+派发前采样请求键及所有修饰键，观察到按住状态即停止输入。`keyStateSampledCount` 和 `keysObservedDown` 仅描述非原子采样，不证明全局状态已知；零值也可能来自不可访问的桌面。`inputStateVerified` 始终为 false。SendInput 部分插入时保持失败，并仅尝试一次逆序释放全部请求键的批次。原始 `inputEventsRequested`／`inputEventsInserted` 与清理 `cleanupInputEventsRequested`／`cleanupInputEventsInserted`、`cleanupDispatchAcknowledged` 和 `pendingReleaseCount` 分开保留。零插入不发送清理。清理确认不改变原动作失败，不证明按键已释放。不得自动重放，继续前须检查应用和键盘状态；完整插入也仍为 `verified=false`。
+
 ## 运行时控制
 
 - 未提供 requestKey 时，observe.start 回执丢失后不要自动重试：每次成功调用都会新建会话，达到容量上限时可能淘汰其他会话。提供 requestKey 后，只能使用相同 key 和等价参数重试；key 在当前运行时内有效，并在会话或已跟踪的原生清理租约仍存在时保持绑定。若清理未确认且没有可用重试租约，key 将保持绑定至原 TTL 到期；运行时重启后不保留。tools/list 将 observe.start、observe.snapshot、observe.events 和 observe.stop 标记为 destructiveHint=true，涵盖会话及其有界缓冲区的变更，包括取走原生信号。
@@ -693,8 +701,8 @@ Toggle 已确认但读到明确相反状态时，按 10 ms 间隔进行只读复
 - Win32 后台 typeText 把每个 CRLF、CR 或 LF 作为一个回车字符发送，不额外模拟按键。要按回车键，请使用 pressKey。向 Unicode 窗口按顺序发送 UTF-16 字符消息，支持表情和扩展汉字。入队成功不代表文本已写入，部分发送后请先检查控件内容。
 - DOM 脚本、UIA 操作或 Win32 后台消息失败时，若动作已派发或可能已派发，返回 error.recoverable=false。不要重复执行，请检查目标状态及待释放的按键或按钮。automation.step 仅核验失败时，检查 actionResult.evidence.dispatched，只重试观测。截图失败不会撤销点击。
 - 对未指定 x/y 的 DOM 指针操作，action.interact 在输入前和每次按下前检查原中心点是否仍命中当前查询匹配的元素或其子元素。domHitTestPhase 和 domHitTestMatched 记录最后一次检查。检查失败会停止后续输入；若 dispatched=null，移动或第一次点击可能已经发生，应检查页面，不要重放。检查与输入并非原子操作，也不能证明节点身份未变。显式 x/y 是视口坐标，不做此检查。
-- action.interact 使用 executionMode=intrusive 时，先核对影响，再提供 acknowledgeIntrusive=true、reason 和 expectedImpact 数组。click 须包含 "pointerClicked"，typeText 和 pressKey 须包含 "keyboardInput"。遇到 intrusive_ack_required 时，复核已声明的影响，不要覆盖已有列表、自动补确认或自动重试。
-- 系统键盘输入不能指定控件。action.interact 的 intrusive typeText 和 pressKey 拒绝 targetId；如需操作特定控件，请使用支持该控件的语义操作。只指定 windowHandleHash 时，在 SendInput 前检查前台窗口，不会切换焦点。keyboardForegroundMatched 为 false（不匹配）或 null（无法读取）时不发送按键；为 true 也不证明控件有焦点或收到了输入。检查与发送并非原子操作。未指定窗口时，输入仍发往当前焦点。
+- action.interact 使用 executionMode=intrusive 时，先核对影响，再提供 acknowledgeIntrusive=true、reason 和 expectedImpact 数组。click 须包含 "pointerClicked"，typeText、pressKey 和 hotkey 须包含 "keyboardInput"。遇到 intrusive_ack_required 时，复核已声明的影响，不要覆盖已有列表、自动补确认或自动重试。
+- 系统键盘输入不能指定控件。action.interact 的 intrusive typeText、pressKey 和 hotkey 拒绝 targetId；如需操作特定控件，请使用支持该控件的语义操作。只指定 windowHandleHash 时，在 SendInput 前检查前台窗口，不会切换焦点。keyboardForegroundMatched 为 false（不匹配）或 null（无法读取）时不发送按键；为 true 也不证明控件有焦点或收到了输入。检查与发送并非原子操作。未指定窗口时，输入仍发往当前焦点。
 - action.interact 的 intrusive 点击只支持屏幕像素坐标下的左键。DOM 目标须显式提供屏幕坐标 x 和 y。其他按键、客户区坐标或仅有 DOM 边界时，在请求授权或移动光标前返回 validation_failed。
 - intrusive 点击如有显式指定或目标绑定的 windowHandleHash，在移动前和发送鼠标按键前分别核对物理屏幕点命中的顶层窗口。pointerWindowMatched 为 false（不匹配）或 null（无法读取）时不点击。此时 pointerWindowCheckPhase 为 before_move 表示尚未移动，为 before_click 表示光标可能已经移动，请勿自动重放。核对与点击并非原子操作，匹配也不证明具体控件收到输入。
 - Win32 系统输入在移动后检查光标位置。读取失败或坐标不符时不发送点击；检查与点击并非原子操作。inputEventsRequested 和 inputEventsInserted 统计 SendInput 事件数，不是字符数。部分分发返回 dispatched=null；分发完成后回读失败仍保留 dispatched=true。两者均不能证明应用达到了预期结果。遇到这两种失败时，先检查目标及按键状态，不要重复执行。

@@ -2501,6 +2501,93 @@ mod tests {
     }
 
     #[test]
+    fn intrusive_hotkey_stdio_valid_chords_stop_at_the_acknowledgement_gate() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        for chord in [json!({"keys":["Ctrl","A"]}), json!({"combo":"Ctrl+Shift+S"})] {
+            let mut args = chord;
+            args["action"] = json!("hotkey");
+            args["executionMode"] = json!("intrusive");
+            args["evidenceLevel"] = json!("standard");
+            // Never provide acknowledgement: even a regression cannot authorize system input.
+            let request = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":"action.interact", "arguments":args}});
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(response["result"]["isError"], true);
+            let blocked = &response["result"]["structuredContent"];
+            assert_eq!(blocked["error"]["code"], "intrusive_ack_required");
+            let evidence = blocked["evidence"].as_object().unwrap();
+            assert_eq!(evidence["requiredImpact"], "keyboardInput");
+            assert_eq!(evidence["recoverySummary"]["nextInputPath"], "acknowledgeIntrusive");
+            assert_eq!(evidence["executionSummary"]["stepsRun"], 0);
+            assert_interaction_not_started(evidence, "unacknowledged intrusive hotkey");
+        }
+    }
+
+    #[test]
+    fn intrusive_hotkey_stdio_bad_chords_fail_validation_before_approval_or_dispatch() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        for (mut args, path) in [
+            (json!({"keys":["A"]}), "$.keys"),
+            (json!({"keys":["A","Ctrl"]}), "$.keys"),
+            (json!({"keys":["Ctrl","Shift"]}), "$.keys"),
+            (json!({"keys":["Ctrl","RCtrl","A"]}), "$.keys"),
+            (json!({"keys":["Ctrl","unsupported"]}), "$.keys"),
+            (json!({"keys":["Ctrl","A"],"combo":"Ctrl+A"}), "$.keys"),
+            (json!({"combo":"Ctrl++A"}), "$.combo"),
+            (json!({"combo":"Ctrl+A+B"}), "$.combo"),
+            (json!({}), "$.combo"),
+        ] {
+            args["action"] = json!("hotkey");
+            args["executionMode"] = json!("intrusive");
+            args["evidenceLevel"] = json!("standard");
+            let request = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":"action.interact", "arguments":args}});
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(response["result"]["isError"], true);
+            let rejected = &response["result"]["structuredContent"];
+            assert_eq!(rejected["error"]["code"], "validation_failed", "{args}");
+            let evidence = rejected["evidence"].as_object().unwrap();
+            assert_eq!(evidence["inputPath"], path, "{args}");
+            assert_interaction_not_started(evidence, "invalid intrusive hotkey");
+            assert!(evidence.get("recoverySummary").is_none());
+        }
+    }
+
+    #[test]
+    fn intrusive_hotkey_impact_suggestion_and_authorization_remain_schema_compatible() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let tool = wcm_core::tool_by_name("action.interact").unwrap();
+        for chord in [json!({"keys":["Ctrl","A"]}), json!({"combo":"Ctrl+Shift+S"})] {
+            let mut args = chord;
+            args["action"] = json!("hotkey");
+            args["executionMode"] = json!("intrusive");
+            args["acknowledgeIntrusive"] = json!(true);
+            args["reason"] = json!("synthetic permission-check fixture");
+            // Only call the permission checker, never run_tool or the MCP dispatcher.
+            let blocked = runtime.intrusive_action_preflight(&tool, 0, args.as_object().unwrap()).unwrap();
+            assert_eq!(blocked["error"]["code"], "intrusive_ack_required");
+            assert_eq!(blocked["evidence"]["requiredImpact"], "keyboardInput");
+            assert_eq!(blocked["evidence"]["recoverySummary"]["nextInputPath"], "expectedImpact");
+            assert_eq!(blocked["evidence"]["recoverySummary"]["nextInputValue"], json!(["keyboardInput"]));
+            assert_interaction_not_started(blocked["evidence"].as_object().unwrap(), "missing hotkey impact");
+            args["expectedImpact"] = json!(["pointerClicked"]);
+            let wrong = runtime.intrusive_action_preflight(&tool, 0, args.as_object().unwrap()).unwrap();
+            assert_eq!(wrong["evidence"]["requiredImpact"], "keyboardInput");
+            assert_eq!(wrong["evidence"]["recoverySummary"]["nextInputFeasible"], false);
+            assert_interaction_not_started(wrong["evidence"].as_object().unwrap(), "incorrect hotkey impact");
+            args["expectedImpact"] = blocked["evidence"]["recoverySummary"]["nextInputValue"].clone();
+            assert!(schema_validation::validate_mcp_tool_arguments(&tool, &args).is_none());
+            assert!(runtime.intrusive_action_preflight(&tool, 0, args.as_object().unwrap()).is_none());
+        }
+    }
+
+    #[test]
     fn action_interact_intrusive_preflight_preserves_block_reason_and_dispatch_state() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);
