@@ -3299,6 +3299,103 @@ mod tests {
     }
 
     #[test]
+    fn workflow_ocr_read_window_binding_stdio_previews_line_and_word_pages_without_capture() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let tools = server.handle(json!(0), "tools/list", &json!({}));
+        let workflow = tools["result"]["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["name"] == "workflow.run").unwrap();
+        let binding = workflow["inputSchema"]["properties"]["steps"]["items"]["properties"]
+            ["windowFromStep"]["description"].as_str().unwrap();
+        assert!(binding.contains("ocr.read"));
+        let description = workflow["description"].as_str().unwrap();
+        assert!(description.contains("ocrReads"));
+        assert!(description.contains("ocrReadSummaries"));
+        for source in [
+            json!({"tool":"window.list","arguments":{"processName":"Editor","offset":0}}),
+            json!({"tool":"observe.waitFor","arguments":{
+                "condition":"window_present","query":{"titleExact":"Report"}
+            }}),
+        ] {
+            for granularity in ["line", "word"] {
+                let args = json!({"dryRun":true,"evidenceLevel":"standard","steps":[source,
+                    {"tool":"ocr.read","windowFromStep":0,"arguments":{
+                        "granularity":granularity,"language":"en-US","offset":2,"limit":10,
+                        "region":{"left":0,"top":5,"width":100,"height":50}
+                    }}
+                ]});
+                let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":"workflow.run","arguments":args}});
+                let mut output = Vec::new();
+                server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+                let response: Value = serde_json::from_slice(&output).unwrap();
+                assert_eq!(response["result"]["isError"], false, "{response}");
+                let result = &response["result"]["structuredContent"];
+                assert_eq!(result["ok"], true, "{result}");
+                assert_eq!(result["data"]["windowBindings"], json!({"1":0}));
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert_eq!(result["evidence"]["dispatched"], false);
+                assert_ne!(result["evidence"]["captureAttempted"], true);
+                assert!(result["data"].get("ocrReads").is_none());
+            }
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
+    fn workflow_ocr_read_window_binding_stdio_preflights_patched_arguments_before_steps() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let base = json!({"evidenceLevel":"standard","steps":[
+            {"tool":"window.list","arguments":{"titleExact":"Report"}},
+            {"tool":"ocr.read","windowFromStep":0,"arguments":{
+                "granularity":"line","offset":0,"limit":10,
+                "region":{"left":0,"top":0,"width":100,"height":50}
+            }}
+        ]});
+        for dry_run in [true, false] {
+            for (invalid, path) in [
+                (json!({"granularity":"words"}), "granularity"),
+                (json!({"granularity":null}), "granularity"),
+                (json!({"offset":-1}), "offset"),
+                (json!({"offset":0.5}), "offset"),
+                (json!({"offset":u64::from(u32::MAX) + 1}), "offset"),
+                (json!({"region":null}), "region"),
+                (json!({"region":{"left":0,"top":0,"width":0,"height":50}}), "region.width"),
+                (json!({"region":{"left":-1,"top":0,"width":100,"height":50}}), "region.left"),
+            ] {
+                for via_patch in [false, true] {
+                    let mut args = base.clone();
+                    args["dryRun"] = json!(dry_run);
+                    if via_patch {
+                        args["recoveryPatches"] = json!([{"stepIndex":1,"arguments":invalid}]);
+                    } else {
+                        args["steps"][1]["arguments"].as_object_mut().unwrap()
+                            .extend(invalid.as_object().unwrap().clone());
+                    }
+                    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                        "params":{"name":"workflow.run","arguments":args}});
+                    let mut output = Vec::new();
+                    server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+                    let response: Value = serde_json::from_slice(&output).unwrap();
+                    assert_eq!(response["result"]["isError"], true);
+                    let rejected = &response["result"]["structuredContent"];
+                    assert_eq!(rejected["error"]["code"], "validation_failed", "{rejected}");
+                    let evidence = &rejected["evidence"];
+                    assert_eq!(evidence["inputPath"], format!("$.steps[1].arguments.{path}"), "{rejected}");
+                    assert_eq!(evidence["stepsRun"], 0);
+                    assert_eq!(evidence["dispatched"], false);
+                    assert_eq!(evidence["captureAttempted"], false);
+                    assert_eq!(evidence["minimizedWakeAttempted"], false);
+                }
+            }
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
+    }
+
+    #[test]
     fn ocr_read_rejects_invalid_direct_and_workflow_inputs_before_capture() {
         let audit_dir = WorkflowAuditDir::new();
         let runtime = Runtime::new(audit_dir.runtime_env());

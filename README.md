@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.90.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.91.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -515,6 +515,21 @@ Use `windowFromStep` on `target.list` to discover the window and its controls in
 The source must find exactly one window in a complete search; a filtered `window_present` wait can also supply it. Omit explicit window hashes, `targetId` and session bindings on the list step. Fresh successful standard/debug responses return `data.controlLists["1"]` with `windowHandleHash`, `controls`, `count`, pagination and completeness fields. Use a row's `runtimeIdHash` and that window hash with `target.resolve(kind="uia")`. Rows are live samples, not cached targets; check each page's `searchComplete` and `truncated`. Use a new discovery request for another page.
 
 Summary responses and step receipts omit rows. Receipts retain page metadata under `controlList`. Audit and the idempotency cache never retain rows. Replay does not enumerate again and returns only historical `controlListSummaries` with `controlsOmitted=true`, not `controlLists`; its offsets are historical. If the first reply is lost, use a new read-only request to obtain current rows. A failed workflow does not return earlier lists. No input, focus, selection, value read or fallback is added.
+
+### Read text from a discovered window
+
+Set `windowFromStep` on `ocr.read` to read the window found in the same workflow. Replace the process filter; this preview does not capture a frame. Set `dryRun:false` to read.
+
+```json
+{"dryRun":true,"evidenceLevel":"standard","steps":[
+  {"tool":"window.list","arguments":{"processName":"Editor"}},
+  {"tool":"ocr.read","windowFromStep":0,"arguments":{"granularity":"line","limit":10}}
+]}
+```
+
+The source must be a filtered first-page `window.list` or a `window_present` wait, complete with exactly one match. Omit explicit window hashes, target IDs and session bindings on the OCR step. Fresh successful standard/debug responses return the direct OCR page in `data.ocrReads["1"]`, including `lines` or `words`, coordinates and pagination. Add `region` to crop before recognition or use `granularity:"word"` to read words. Each new page request captures again; it is not a stable snapshot.
+
+Summary responses omit recognized text. Step receipts retain only `ocrRead` metadata with `textOmitted=true`; audit and the idempotency cache never retain the text. Replay returns historical `ocrReadSummaries` with `textOmitted=true`, not `ocrReads`, without capturing again. After a lost reply, issue a new read-only request for current text. Failed workflows do not return earlier OCR pages. This adds no input, focus changes, wake, screenshot files or cached targets. Actual OCR still requires a usable frame and an available Windows OCR language.
 
 ### Find a control without starting a session
 
