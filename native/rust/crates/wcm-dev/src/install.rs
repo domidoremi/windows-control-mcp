@@ -95,36 +95,61 @@ pub fn default_claude_config_path() -> PathBuf {
         .join("claude_desktop_config.json")
 }
 
-pub fn default_codex_config_path() -> PathBuf {
+pub fn default_codex_config_path() -> Result<PathBuf, String> {
+    let codex_home = env::var("CODEX_HOME").ok();
     let home = env::var("USERPROFILE")
         .or_else(|_| env::var("HOME"))
-        .unwrap_or_default();
-    PathBuf::from(home).join(".codex").join("config.toml")
+        .ok();
+    codex_config_path_from_env(codex_home.as_deref(), home.as_deref())
+}
+
+fn codex_config_path_from_env(codex_home: Option<&str>, home: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(value) = codex_home.filter(|value| !value.is_empty()) {
+        let path = Path::new(value);
+        let metadata = fs::metadata(path).map_err(|err| format!("inspect CODEX_HOME: {err}"))?;
+        if !metadata.is_dir() {
+            return Err("CODEX_HOME must point to an existing directory".to_owned());
+        }
+        return path.canonicalize().map(|path| path.join("config.toml"))
+            .map_err(|err| format!("canonicalize CODEX_HOME: {err}"));
+    }
+    let home = home.filter(|value| !value.is_empty())
+        .ok_or_else(|| "Could not find the Codex home directory".to_owned())?;
+    std::path::absolute(Path::new(home).join(".codex").join("config.toml"))
+        .map_err(|err| format!("resolve default Codex config path: {err}"))
+}
+
+pub(crate) fn codex_client_target(config_path: &Path, default_selected: bool) -> ClientTargetInfo {
+    ClientTargetInfo {
+        client: "codex".to_owned(),
+        config_format: "codex-toml".to_owned(),
+        server_name: SERVER_NAME.to_owned(),
+        default_config_path: default_selected,
+        default_config_path_kind: "codex-config-toml".to_owned(),
+        config_path: config_path.to_string_lossy().to_string(),
+        session_reload_required: true,
+        current_session_inspected: false,
+    }
 }
 
 pub fn client_target(config_path: &Path) -> ClientTargetInfo {
     let default_claude = default_claude_config_path();
-    let default_codex = default_codex_config_path();
+    let default_codex = default_codex_config_path().ok();
     let norm = normalize_path_text(&config_path.to_string_lossy());
     let default_claude_selected = !default_claude.as_os_str().is_empty()
         && norm == normalize_path_text(&default_claude.to_string_lossy());
-    let default_codex_selected = !default_codex.as_os_str().is_empty()
-        && norm == normalize_path_text(&default_codex.to_string_lossy());
+    let default_codex_selected = default_codex.as_ref().is_some_and(|path|
+        norm == normalize_path_text(&path.to_string_lossy()));
     let is_toml = config_path
         .extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.eq_ignore_ascii_case("toml"))
         .unwrap_or(false);
-    let codex_selected = default_codex_selected || is_toml;
+    if default_codex_selected || is_toml {
+        return codex_client_target(config_path, default_codex_selected);
+    }
 
-    let (client, format, default_kind, default_selected) = if codex_selected {
-        (
-            "codex".to_owned(),
-            "codex-toml".to_owned(),
-            "codex-config-toml".to_owned(),
-            default_codex_selected,
-        )
-    } else if default_claude_selected {
+    let (client, format, default_kind, default_selected) = if default_claude_selected {
         (
             "claude-desktop".to_owned(),
             "mcpServers-json".to_owned(),
@@ -683,6 +708,39 @@ fn commit_config(pending: &Path, path: &Path, existing: bool) -> io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_home_resolves_existing_directories_and_relative_paths_without_creating_config() -> io::Result<()> {
+        let root = seed_install_root()?;
+        let home = root.to_str().unwrap();
+        let expected = root.canonicalize()?.join("config.toml");
+        assert_eq!(codex_config_path_from_env(Some(home), None).unwrap(), expected);
+        assert!(!expected.exists());
+        assert_eq!(codex_config_path_from_env(Some("."), None).unwrap(),
+            env::current_dir()?.canonicalize()?.join("config.toml"));
+        let default_home = root.join("missing-user-home");
+        for override_value in [None, Some("")] {
+            assert_eq!(codex_config_path_from_env(override_value, default_home.to_str()).unwrap(),
+                default_home.join(".codex/config.toml"));
+        }
+        assert!(!default_home.exists());
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn codex_home_rejects_invalid_overrides_without_home_fallback() -> io::Result<()> {
+        let root = seed_install_root()?;
+        let file = root.join("not-a-directory");
+        fs::write(&file, b"synthetic")?;
+        let missing = root.join("missing");
+        for value in [file.to_str().unwrap(), missing.to_str().unwrap(), "  "] {
+            assert!(codex_config_path_from_env(Some(value), root.to_str()).unwrap_err().contains("CODEX_HOME"));
+        }
+        assert!(codex_config_path_from_env(None, None).is_err());
+        assert!(codex_config_path_from_env(Some(""), Some("")).is_err());
+        assert!(!root.join(".codex").exists());
+        fs::remove_dir_all(root)
+    }
 
     fn seed_install_root() -> io::Result<PathBuf> {
         let root = env::temp_dir().join(format!("wcm-install-runtime-{}", wcm_core::trace_id()));

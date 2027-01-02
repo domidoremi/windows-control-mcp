@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.101.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.102.0](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -71,6 +71,8 @@ Claude Desktop などの mcpServers クライアントは JSON で同じ実行�
 ~~~
 
 `--client` は `auto`（既定）または `codex` のみを受け付け、ASCII の大文字と小文字を区別しません。不正な値は `--config-path` 指定時も設定を読む前に終了コード 2 を返します。明示した設定パスが優先され、既存の JSON/TOML 形式判定は変わりません。Rust 呼び出し側は `ClientConfigOptions.client` の文字列を `ConfigClient::Auto` または `ConfigClient::Codex` に移行する必要があります。
+
+`--config-path` を省略した `--client codex` は、空でない `CODEX_HOME` があれば `CODEX_HOME/config.toml`、それ以外はユーザーディレクトリの `.codex/config.toml` を確認します。カスタムホームは既存のディレクトリである必要があります。相対パスはチェックの作業ディレクトリを基準に解決し、前後の空白は除去しません。不正なホームは `configStatus="path-error"` と `config_path_invalid` を返し（`--strict` では終了コード 1）、フォールバックもファイルへの書き込みも行いません。`CODEX_HOME` が不正でも明示的な `--config-path` は使用できます。既定の `auto` クライアントと `install-client` の動作は変わりません。Rust の `default_codex_config_path()` 呼び出し側は、新しい戻り値 `Result<PathBuf, String>` を処理する必要があります。
 
 このチェックでは、プロジェクト内の `native/rust/target/debug` または `native/rust/target/release` にある `windows-control-mcp-native.exe` を自動認識します。別の場所にある場合は、`--entrypoint-path '<path-to-exe>'` を追加し、サーバーの実行ファイルのフルパスを指定します。`--strict` を指定すると、問題が見つかった場合に終了コード 1 を返します。
 

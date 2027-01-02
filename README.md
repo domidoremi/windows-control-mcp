@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.101.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.102.0](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -71,6 +71,8 @@ For a read-only check, replace `<client-config-path>` with the path to your clie
 ~~~
 
 `--client` accepts only `auto` (the default) or `codex`, ignoring ASCII case. Invalid values return exit code 2 before reading any configuration, including with `--config-path`. An explicit configuration path takes precedence; its existing JSON/TOML format detection is unchanged. Rust callers must set `ClientConfigOptions.client` with `ConfigClient::Auto` or `ConfigClient::Codex` instead of a string.
+
+Without `--config-path`, `--client codex` checks `CODEX_HOME/config.toml` when `CODEX_HOME` is nonempty; otherwise it uses the user's `.codex/config.toml`. A custom home must be an existing directory. Relative paths resolve from the check's working directory, and whitespace is not trimmed. An invalid custom home returns `configStatus="path-error"` with `config_path_invalid` (exit code 1 with `--strict`), without falling back or writing files. An explicit `--config-path` remains usable with an invalid `CODEX_HOME`. The default `auto` client and `install-client` behavior are unchanged. Rust callers of `default_codex_config_path()` must now handle `Result<PathBuf, String>`.
 
 The check recognizes `windows-control-mcp-native.exe` in this project’s `native/rust/target/debug` or `native/rust/target/release` directory. For a custom location, append `--entrypoint-path '<path-to-exe>'` with the full path to the server executable. `--strict` returns exit code 1 if the check finds issues.
 
