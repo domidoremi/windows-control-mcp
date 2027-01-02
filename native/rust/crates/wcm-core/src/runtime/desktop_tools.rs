@@ -14,7 +14,10 @@ use crate::types::{JsonObject, ToolDefinition};
 
 use super::{Runtime, SCREENSHOT_MIN_INTERVAL_MS, extract_xy};
 
-const PNG_EVIDENCE_FIELDS: [&str; 8] = [
+const PNG_EVIDENCE_FIELDS: [&str; 11] = [
+    "saveFileRequested",
+    "fileSaved",
+    "pngSource",
     "captureOutputCompleted",
     "pngReadAttempted",
     "pngReadCompleted",
@@ -32,15 +35,7 @@ fn prepare_screenshot_pixels<R: Read>(
     open: impl FnOnce() -> std::io::Result<R>,
 ) -> Result<JsonObject, ProviderError> {
     // Called only after the provider reported a completed PNG output.
-    let digest = payload.remove("pngSha256");
-    payload.insert("captureOutputCompleted".to_string(), json!(true));
-    payload.insert("pngReadAttempted".to_string(), json!(include_pixels));
-    payload.insert("pngReadCompleted".to_string(), json!(false));
-    payload.insert("pngBytesRead".to_string(), json!(0));
-    payload.insert("pngByteBudget".to_string(), json!(byte_budget));
-    payload.insert("pngInlinePrepared".to_string(), json!(false));
-    payload.insert("pngReadError".to_string(), Value::Null);
-    payload.insert("pngReadFailureReason".to_string(), Value::Null);
+    let digest = initialize_png_output(&mut payload, include_pixels, byte_budget, true);
     if !include_pixels {
         return Ok(payload);
     }
@@ -49,6 +44,38 @@ fn prepare_screenshot_pixels<R: Read>(
     // One sentinel byte distinguishes an exact-size PNG from an over-budget prefix.
     let read = open().and_then(|reader| reader.take(byte_budget as u64 + 1).read_to_end(&mut bytes));
     payload.insert("pngBytesRead".to_string(), json!(bytes.len()));
+    prepare_inline_png(payload, &bytes, digest, byte_budget, read, true)
+}
+
+fn initialize_png_output(
+    payload: &mut JsonObject, include_pixels: bool, byte_budget: usize, file_source: bool,
+) -> Option<Value> {
+    let digest = payload.remove("pngSha256");
+    payload.insert("saveFileRequested".into(), json!(file_source));
+    payload.insert("fileSaved".into(), json!(file_source));
+    payload.insert("pngSource".into(), json!(if file_source { "file" } else { "memory" }));
+    payload.insert("captureOutputCompleted".to_string(), json!(true));
+    payload.insert("pngReadAttempted".to_string(), json!(include_pixels && file_source));
+    payload.insert("pngReadCompleted".to_string(), json!(false));
+    payload.insert("pngBytesRead".to_string(), json!(0));
+    payload.insert("pngByteBudget".to_string(), json!(byte_budget));
+    payload.insert("pngInlinePrepared".to_string(), json!(false));
+    payload.insert("pngReadError".to_string(), Value::Null);
+    payload.insert("pngReadFailureReason".to_string(), Value::Null);
+    digest
+}
+
+fn prepare_memory_screenshot_pixels(
+    mut payload: JsonObject, bytes: Vec<u8>, byte_budget: usize,
+) -> Result<JsonObject, ProviderError> {
+    let digest = initialize_png_output(&mut payload, true, byte_budget, false);
+    prepare_inline_png(payload, &bytes, digest, byte_budget, Ok(bytes.len()), false)
+}
+
+fn prepare_inline_png(
+    mut payload: JsonObject, bytes: &[u8], digest: Option<Value>, byte_budget: usize,
+    read: std::io::Result<usize>, file_source: bool,
+) -> Result<JsonObject, ProviderError> {
     let expected = payload.get("bytes").and_then(Value::as_u64);
     let (code, reason, message) = match read {
         Err(error) => (
@@ -67,15 +94,15 @@ fn prepare_screenshot_pixels<R: Read>(
         Ok(_) if bytes.is_empty() || expected != Some(bytes.len() as u64) => (
             "provider_unavailable",
             "inline_png_size_mismatch",
-            format!("Could not confirm the saved PNG size after reading {} bytes.", bytes.len()),
+            format!("Could not confirm the captured PNG size after reading {} bytes.", bytes.len()),
         ),
         Ok(_) if digest.as_ref().and_then(Value::as_str) != Some(format!("{:x}", Sha256::digest(&bytes)).as_str()) => (
             "provider_unavailable",
             "inline_png_content_mismatch",
-            "Could not match the inline PNG to the bytes written by the capture provider.".into(),
+            "Could not match the inline PNG to the bytes produced by the capture provider.".into(),
         ),
         Ok(_) => {
-            payload.insert("pngReadCompleted".to_string(), json!(true));
+            payload.insert("pngReadCompleted".to_string(), json!(file_source));
             payload.insert("pngInlinePrepared".to_string(), json!(true));
             payload.insert("pngBase64".to_string(), json!(BASE64_STANDARD.encode(&bytes)));
             return Ok(payload);
@@ -94,7 +121,17 @@ fn prepare_screenshot_output<R: Read>(
     open: impl FnOnce() -> std::io::Result<R>,
     sample_after: impl FnOnce() -> window::SessionSnapshot,
 ) -> Result<JsonObject, ProviderError> {
-    let mut result = prepare_screenshot_pixels(payload, before_inline_capture.is_some(), MAX_PNG_BYTES, open);
+    observe_screenshot_output(
+        prepare_screenshot_pixels(payload, before_inline_capture.is_some(), MAX_PNG_BYTES, open),
+        before_inline_capture, sample_after,
+    )
+}
+
+fn observe_screenshot_output(
+    mut result: Result<JsonObject, ProviderError>,
+    before_inline_capture: Option<window::SessionSnapshot>,
+    sample_after: impl FnOnce() -> window::SessionSnapshot,
+) -> Result<JsonObject, ProviderError> {
     if let Some(before) = before_inline_capture {
         let outer = sample_after().observation_since(before);
         let payload = match &mut result {
@@ -871,6 +908,20 @@ impl Runtime {
                 );
             }
         };
+        let save_file = match args.get("saveFile") {
+            None => true,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return screenshot_validation_failure(
+                self, tool, started_at, "$.saveFile",
+                "screenshot.capture.saveFile must be a boolean.", None,
+            ),
+        };
+        if !save_file && !include_pixels {
+            return screenshot_validation_failure(
+                self, tool, started_at, "$.saveFile",
+                "saveFile=false requires includePixels=true or a direct MCP includeImage=true request.", None,
+            );
+        }
         let capture_cursor = match args.get("captureCursor") {
             None => false,
             Some(Value::Bool(flag)) => *flag,
@@ -1062,13 +1113,17 @@ impl Runtime {
         };
 
         if let Some(target) = dom_target {
-                let runtime_dir = crate::audit::runtime_dir(&self.env);
-                let out_path = runtime_dir
+                let out_path = save_file.then(|| crate::audit::runtime_dir(&self.env)
                     .join("screenshots")
-                    .join(format!("dom_{}.png", trace_id()));
+                    .join(format!("dom_{}.png", trace_id())));
                 let before_session = window::SessionSnapshot::capture();
-                return match dom::dom_screenshot(&target, &out_path) {
-                    Ok(mut payload) => {
+                let capture = if let Some(path) = &out_path {
+                    dom::dom_screenshot(&target, path).map(|payload| (payload, None))
+                } else {
+                    dom::dom_screenshot_in_memory(&target).map(|(payload, bytes)| (payload, Some(bytes)))
+                };
+                return match capture {
+                    Ok((mut payload, memory_png)) => {
                         payload.insert("captureCursorRequested".to_string(), json!(capture_cursor));
                         payload.insert("wgcCursorSettingAcknowledged".to_string(), Value::Null);
                         window::SessionSnapshot::capture().observation_since(before_session).attach(&mut payload, true);
@@ -1080,13 +1135,22 @@ impl Runtime {
                         payload.insert("minimizedWakeApplied".to_string(), json!(false));
                         self.set_screenshot_time(now_ms(), Some(Instant::now()));
                         drop(reservation);
-                        let payload = match prepare_screenshot_output(
-                            payload, include_pixels.then_some(before_session), || File::open(&out_path),
-                            window::SessionSnapshot::capture,
-                        ) {
+                        let output = if let Some(bytes) = memory_png {
+                            observe_screenshot_output(
+                                prepare_memory_screenshot_pixels(payload, bytes, MAX_PNG_BYTES),
+                                Some(before_session), window::SessionSnapshot::capture,
+                            )
+                        } else {
+                            prepare_screenshot_output(
+                                payload, include_pixels.then_some(before_session),
+                                || File::open(out_path.as_ref().expect("saved DOM PNG path")),
+                                window::SessionSnapshot::capture,
+                            )
+                        };
+                        let payload = match output {
                             Ok(payload) => payload,
                             Err(err) => return self.windows_provider_failure(tool, started_at, &err,
-                                "Inspect the completed capture path and pngReadError; omit includePixels and includeImage for metadata-only output."),
+                                "Inspect the capture output evidence and pngReadError; use saveFile=true without includePixels or includeImage for metadata-only output."),
                         };
                         let mut ev = JsonObject::new();
                         ev.insert("provider".to_string(), json!("dom"));
@@ -1104,6 +1168,8 @@ impl Runtime {
                         success(tool, started_at, payload, ev)
                     }
                     Err(mut err) => {
+                        err.payload.insert("saveFileRequested".into(), json!(save_file));
+                        err.payload.entry("fileSaved".to_string()).or_insert(json!(false));
                         err.payload.insert("captureCursorRequested".to_string(), json!(capture_cursor));
                         err.payload.insert("wgcCursorSettingAcknowledged".to_string(), Value::Null);
                         err.payload.insert("minimizedStrategy".to_string(), json!(minimized_strategy.as_str()));
@@ -1119,34 +1185,46 @@ impl Runtime {
                 };
         }
 
-        let out_path = crate::audit::runtime_dir(&self.env)
+        let out_path = save_file.then(|| crate::audit::runtime_dir(&self.env)
             .join("screenshots")
-            .join(format!("shot_{}.png", trace_id()));
+            .join(format!("shot_{}.png", trace_id())));
 
         let before_inline_capture = include_pixels.then(window::SessionSnapshot::capture);
-        match screenshot::screenshot_capture_with_region(
-            &window_hash,
-            &out_path,
-            screenshot::CaptureOptions {
-                minimized_strategy,
-                capture_cursor,
-            },
-            region,
-        ) {
-            Ok(payload) => {
+        let options = screenshot::CaptureOptions { minimized_strategy, capture_cursor };
+        let capture = if let Some(path) = &out_path {
+            screenshot::screenshot_capture_with_region(&window_hash, path, options, region)
+                .map(|payload| (payload, None))
+        } else {
+            screenshot::screenshot_capture_in_memory_with_region(&window_hash, options, region)
+                .map(|(payload, bytes)| (payload, Some(bytes)))
+        };
+        match capture {
+            Ok((payload, memory_png)) => {
                 self.set_screenshot_time(now_ms(), Some(Instant::now()));
                 drop(reservation);
-                let payload = match prepare_screenshot_output(
-                    payload, before_inline_capture, || File::open(&out_path), window::SessionSnapshot::capture,
-                ) {
+                let output = if let Some(bytes) = memory_png {
+                    observe_screenshot_output(
+                        prepare_memory_screenshot_pixels(payload, bytes, MAX_PNG_BYTES),
+                        before_inline_capture, window::SessionSnapshot::capture,
+                    )
+                } else {
+                    prepare_screenshot_output(
+                        payload, before_inline_capture,
+                        || File::open(out_path.as_ref().expect("saved native PNG path")),
+                        window::SessionSnapshot::capture,
+                    )
+                };
+                let payload = match output {
                     Ok(payload) => payload,
                     Err(err) => return self.windows_provider_failure(tool, started_at, &err,
-                        "Inspect the completed capture path and pngReadError; omit includePixels and includeImage for metadata-only output."),
+                        "Inspect the capture output evidence and pngReadError; use saveFile=true without includePixels or includeImage for metadata-only output."),
                 };
                 let evidence = window_capture_evidence(&payload);
                 success(tool, started_at, payload, evidence)
             }
-            Err(err) => {
+            Err(mut err) => {
+                err.payload.insert("saveFileRequested".into(), json!(save_file));
+                err.payload.entry("fileSaved".to_string()).or_insert(json!(false));
                 // Region bounds can only be validated after paying for a full native frame.
                 if region.is_some() && err.payload.get("captureFrameReadbackCompleted") == Some(&Value::Bool(true)) {
                     self.set_screenshot_time(now_ms(), Some(Instant::now()));
@@ -1571,6 +1649,52 @@ mod tests {
         .as_object()
         .unwrap()
         .clone()
+    }
+
+    #[test]
+    fn screenshot_memory_pixels_validates_budget_and_digest_without_file_readback() {
+        let png = b"provider-validated-png";
+        let fixture = || {
+            let mut payload = captured_png_payload("dom");
+            payload.remove("path");
+            payload.insert("bytes".into(), json!(png.len()));
+            payload.insert("pngSha256".into(), json!(format!("{:x}", Sha256::digest(png))));
+            payload
+        };
+        let before = window::SessionSnapshot { foreground: Some(11), cursor: Some((3, 5)) };
+        let payload = observe_screenshot_output(
+            prepare_memory_screenshot_pixels(fixture(), png.to_vec(), png.len()), Some(before),
+            || window::SessionSnapshot { cursor: Some((4, 5)), ..before },
+        ).unwrap();
+        for field in ["saveFileRequested", "fileSaved", "pngReadAttempted", "pngReadCompleted"] {
+            assert_eq!(payload[field], false, "{field}");
+        }
+        assert_eq!(payload["pngSource"], "memory");
+        assert_eq!(payload["pngBytesRead"], 0);
+        assert_eq!(payload["pngInlinePrepared"], true);
+        assert_eq!(payload["cursorPreserved"], false);
+        assert!(!payload.contains_key("path"));
+        assert!(!payload.contains_key("pngSha256"));
+        assert_eq!(BASE64_STANDARD.decode(payload["pngBase64"].as_str().unwrap()).unwrap(), png);
+        let tool = crate::catalog::tool_by_name("screenshot.capture").unwrap();
+        let result = success(&tool, now_ms(), payload.clone(), window_capture_evidence(&payload));
+        let summary = crate::result::apply_evidence_level(result, Some("summary"), None);
+        assert_eq!(summary["summary"]["fileSaved"], false);
+        assert_eq!(summary["summary"]["pngSource"], "memory");
+        assert!(!serde_json::to_string(&summary).unwrap().contains(payload["pngBase64"].as_str().unwrap()));
+        for (bytes, budget, reason) in [
+            (png.to_vec(), png.len() - 1, "inline_png_budget_exceeded"),
+            (vec![], png.len(), "inline_png_size_mismatch"),
+            (vec![1; png.len()], png.len(), "inline_png_content_mismatch"),
+        ] {
+            let error = prepare_memory_screenshot_pixels(fixture(), bytes, budget).unwrap_err();
+            assert_eq!(error.payload["pngReadFailureReason"], reason);
+            assert_eq!(error.payload["fileSaved"], false);
+            assert_eq!(error.payload["pngReadAttempted"], false);
+            assert_eq!(error.payload["pngInlinePrepared"], false);
+            assert!(!error.payload.contains_key("pngBase64"));
+            assert!(!error.payload.contains_key("path"));
+        }
     }
 
     #[test]

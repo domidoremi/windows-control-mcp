@@ -300,21 +300,40 @@ mod imp {
         payload.insert("printWindowResampled".to_string(), json!(source != output));
     }
 
-    struct PngWriter {
-        file: File,
+    struct PngWriter<W> {
+        writer: W,
         digest: Sha256,
     }
 
-    impl Write for PngWriter {
+    impl<W: Write> Write for PngWriter<W> {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            let written = self.file.write(bytes)?;
+            let written = self.writer.write(bytes)?;
             self.digest.update(&bytes[..written]);
             Ok(written)
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
-            self.file.flush()
+            self.writer.flush()
         }
+    }
+
+    struct BoundedPngBuffer {
+        bytes: Vec<u8>,
+        limit: usize,
+        exceeded: bool,
+    }
+
+    impl Write for BoundedPngBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+                self.exceeded = true;
+                return Err(std::io::Error::other("Encoded PNG exceeds the inline byte budget."));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
     }
 
     #[cfg(test)]
@@ -329,7 +348,11 @@ mod imp {
     }
 
     fn write_rgba_png_to_file(file: File, width: u32, height: u32, rgba: &[u8]) -> Result<String, ProviderError> {
-        let mut output = PngWriter { file, digest: Sha256::new() };
+        write_rgba_png_to_writer(file, width, height, rgba)
+    }
+
+    fn write_rgba_png_to_writer(writer: impl Write, width: u32, height: u32, rgba: &[u8]) -> Result<String, ProviderError> {
+        let mut output = PngWriter { writer, digest: Sha256::new() };
         let writer = BufWriter::new(&mut output);
         let mut encoder = png::Encoder::new(writer, width, height);
         encoder.set_color(png::ColorType::Rgba);
@@ -1219,8 +1242,13 @@ mod imp {
         error
     }
 
-    struct FileCaptureOutput<'a> {
-        path: &'a Path,
+    enum CaptureDestination<'a> {
+        File(&'a Path),
+        Memory { png: RefCell<Option<Vec<u8>>>, byte_budget: usize },
+    }
+
+    struct CaptureOutput<'a> {
+        destination: CaptureDestination<'a>,
         region: Option<CaptureRegion>,
         target_matches: &'a dyn Fn() -> Option<bool>,
         defer_commit: bool,
@@ -1304,7 +1332,7 @@ mod imp {
         }
     }
 
-    impl FileCaptureOutput<'_> {
+    impl CaptureOutput<'_> {
         fn write_frame(
             &self, mut bounds: NormalizedBounds, mut all_black: bool,
             rgba: &mut Vec<u8>, progress: &mut JsonObject,
@@ -1341,7 +1369,30 @@ mod imp {
             self.discard_pending().map_err(|error| {
                 ProviderError::unavailable(format!("cleanup previous temporary PNG failed: {error}"))
             })?;
-            let (path, file) = create_capture_temp(self.path).map_err(|mut error| {
+            let path = match &self.destination {
+                CaptureDestination::Memory { png, byte_budget } => {
+                    let mut buffer = BoundedPngBuffer { bytes: Vec::new(), limit: *byte_budget, exceeded: false };
+                    let encoded = write_rgba_png_to_writer(&mut buffer, width, height, rgba);
+                    if buffer.exceeded {
+                        let mut error = ProviderError::new("budget_exceeded",
+                            "Encoded PNG exceeds the inline byte budget.", JsonObject::new());
+                        error.payload.insert("captureStage".into(), json!("output_encode"));
+                        error.payload.insert("degradedReason".into(), json!("inline_png_budget_exceeded"));
+                        error.payload.insert("pngByteBudget".into(), json!(byte_budget));
+                        error.payload.insert("captureOutputCompleted".into(), json!(false));
+                        return Err(error);
+                    }
+                    let digest = encoded.map_err(|mut error| {
+                        error.payload.insert("captureStage".into(), json!("output_encode"));
+                        error.payload.insert("captureOutputCompleted".into(), json!(false));
+                        error
+                    })?;
+                    *png.borrow_mut() = Some(buffer.bytes);
+                    return Ok(digest);
+                }
+                CaptureDestination::File(path) => path,
+            };
+            let (path, file) = create_capture_temp(path).map_err(|mut error| {
                 error.payload.insert("captureStage".into(), json!("output_write"));
                 error.payload.insert("degradedReason".into(), json!("capture_output_write_failed"));
                 error
@@ -1367,8 +1418,9 @@ mod imp {
 
         fn commit(&self) -> Result<(), ProviderError> {
             let Some(path) = self.staged_path() else { return Ok(()); };
+            let CaptureDestination::File(target_path) = &self.destination else { return Ok(()); };
             let source: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            let target: Vec<u16> = self.path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let target: Vec<u16> = target_path.as_os_str().encode_wide().chain(Some(0)).collect();
             // Both paths share a directory. A failed same-volume replacement leaves the old target in place.
             let replaced = unsafe {
                 MoveFileExW(
@@ -1394,6 +1446,9 @@ mod imp {
         }
 
         fn discard_pending(&self) -> Result<(), std::io::Error> {
+            if let CaptureDestination::Memory { png, .. } = &self.destination {
+                png.borrow_mut().take();
+            }
             let Some(path) = self.staged_path() else { return Ok(()); };
             if let Err(error) = fs::remove_file(path)
                 && error.kind() != std::io::ErrorKind::NotFound
@@ -1403,9 +1458,36 @@ mod imp {
             self.pending_path.borrow_mut().take();
             Ok(())
         }
+
+        fn metadata(&self, progress: JsonObject) -> Result<JsonObject, ProviderError> {
+            match &self.destination {
+                CaptureDestination::File(path) => {
+                    let staged = self.staged_path().unwrap_or_else(|| path.to_path_buf());
+                    let mut payload = read_png_metadata(&staged, progress)?;
+                    payload.insert("path".into(), json!(path.display().to_string()));
+                    Ok(payload)
+                }
+                CaptureDestination::Memory { png, .. } => {
+                    let mut payload = progress;
+                    let stored = png.borrow();
+                    let bytes = stored.as_ref().ok_or_else(|| ProviderError::unavailable("Memory PNG output was not prepared."))?;
+                    payload.insert("bytes".into(), json!(bytes.len()));
+                    payload.insert("captureOutputCompleted".into(), json!(true));
+                    mark_memory_output(&mut payload);
+                    Ok(payload)
+                }
+            }
+        }
     }
 
-    impl Drop for FileCaptureOutput<'_> {
+    fn mark_memory_output(payload: &mut JsonObject) {
+        payload.remove("path");
+        payload.insert("fileSaved".into(), json!(false));
+        payload.insert("saveFileRequested".into(), json!(false));
+        payload.insert("pngSource".into(), json!("memory"));
+    }
+
+    impl Drop for CaptureOutput<'_> {
         fn drop(&mut self) {
             if let Some(path) = self.pending_path.get_mut().take() {
                 let _ = fs::remove_file(path);
@@ -1435,7 +1517,7 @@ mod imp {
         target: VisualTarget,
         bounds: NormalizedBounds,
         capture_cursor: bool,
-        output: &FileCaptureOutput<'_>,
+        output: &CaptureOutput<'_>,
     ) -> Result<CaptureOutcome, ProviderError> {
         output.check("before_capture")?;
         let frame_budget = FrameByteBudget::default();
@@ -1469,7 +1551,7 @@ mod imp {
     }
 
     fn capture_window_background_from_wgc_result(
-        target: VisualTarget, bounds: NormalizedBounds, output: &FileCaptureOutput<'_>,
+        target: VisualTarget, bounds: NormalizedBounds, output: &CaptureOutput<'_>,
         wgc_result: Result<wgc::CapturedFrame, wgc::CaptureError>,
         wgc_cleanup: NativeCleanupReport,
         frame_budget: FrameByteBudget,
@@ -1550,7 +1632,7 @@ mod imp {
     }
 
     fn write_print_window_frame(
-        output: &FileCaptureOutput<'_>, mut frame: PrintWindowFrame, wgc_returned_black: bool,
+        output: &CaptureOutput<'_>, mut frame: PrintWindowFrame, wgc_returned_black: bool,
         wgc_error: Option<String>, wgc_cleanup: JsonObject, frame_budget: FrameByteBudget,
     ) -> Result<CaptureOutcome, ProviderError> {
         let mut capture_progress = print_window_frame_evidence(&frame, false, frame_budget);
@@ -1620,13 +1702,37 @@ mod imp {
         window_handle_hash: &str, output_path: &Path, options: CaptureOptions,
         region: Option<CaptureRegion>,
     ) -> Result<JsonObject, ProviderError> {
+        capture_to_output(window_handle_hash, options, region, CaptureDestination::File(output_path)).0
+    }
+
+    pub(crate) fn screenshot_capture_in_memory_with_region(
+        window_handle_hash: &str, options: CaptureOptions, region: Option<CaptureRegion>,
+    ) -> Result<(JsonObject, Vec<u8>), ProviderError> {
+        let (result, bytes) = capture_to_output(window_handle_hash, options, region,
+            CaptureDestination::Memory {
+                png: RefCell::new(None), byte_budget: crate::providers::capture_budget::MAX_PNG_BYTES,
+            });
+        let mut payload = result?;
+        let bytes = bytes.ok_or_else(|| {
+            let mut error = ProviderError::unavailable("Memory PNG output was not delivered after final capture checks.");
+            mark_memory_output(&mut error.payload);
+            error
+        })?;
+        mark_memory_output(&mut payload);
+        Ok((payload, bytes))
+    }
+
+    fn capture_to_output(
+        window_handle_hash: &str, options: CaptureOptions, region: Option<CaptureRegion>,
+        destination: CaptureDestination<'_>,
+    ) -> (Result<JsonObject, ProviderError>, Option<Vec<u8>>) {
         let before = SessionSnapshot::capture();
         let target = visual_target_by_hash(window_handle_hash);
         let minimized = || target.map(|(hwnd, _)| unsafe { IsIconic(hwnd) }.as_bool());
         let minimized_before = minimized();
         let mut wake = None;
-        let output = FileCaptureOutput {
-            path: output_path,
+        let output = CaptureOutput {
+            destination,
             region,
             target_matches: &|| visual_target_by_hash(window_handle_hash).map(|current| Some(current) == target),
             defer_commit: true,
@@ -1639,11 +1745,29 @@ mod imp {
             (result, None)
         };
         let observation = SessionSnapshot::capture().observation_since(before);
-        finish_file_capture(result, options, minimized_before, minimized_after, observation, wake)
+        let result = finish_file_capture(result, options, minimized_before, minimized_after, observation, wake);
+        take_output_bytes(result, &output)
+    }
+
+    fn take_output_bytes(
+        mut result: Result<JsonObject, ProviderError>, output: &CaptureOutput<'_>,
+    ) -> (Result<JsonObject, ProviderError>, Option<Vec<u8>>) {
+        let CaptureDestination::Memory { png, .. } = &output.destination else { return (result, None); };
+        let bytes = png.borrow_mut().take();
+        match &mut result {
+            Ok(payload) => {
+                mark_memory_output(payload);
+                (result, bytes)
+            }
+            Err(error) => {
+                mark_memory_output(&mut error.payload);
+                (result, None)
+            }
+        }
     }
 
     fn check_file_sample(
-        mut result: Result<JsonObject, ProviderError>, minimized: Option<bool>, output: &FileCaptureOutput<'_>,
+        mut result: Result<JsonObject, ProviderError>, minimized: Option<bool>, output: &CaptureOutput<'_>,
     ) -> (Result<JsonObject, ProviderError>, Option<bool>) {
         let minimized_unavailable = minimized.is_none();
         let identity_failed = lost_frame_target(&result);
@@ -1805,7 +1929,7 @@ mod imp {
     }
 
     fn write_placeholder_png(
-        output: &FileCaptureOutput<'_>, progress: &mut JsonObject, reason: &'static str,
+        output: &CaptureOutput<'_>, progress: &mut JsonObject, reason: &'static str,
     ) -> Result<String, ProviderError> {
         progress.insert("allBlackFrame".to_string(), serde_json::Value::Null);
         let result = if let Some(region) = output.region {
@@ -1860,7 +1984,7 @@ mod imp {
     fn screenshot_capture_impl(
         window_handle_hash: &str,
         target: Option<VisualTarget>,
-        output: &FileCaptureOutput<'_>,
+        output: &CaptureOutput<'_>,
         options: CaptureOptions,
         wake_outcome: &mut Option<BackgroundWakeOutcome>,
     ) -> Result<JsonObject, ProviderError> {
@@ -1982,12 +2106,10 @@ mod imp {
         if let Some(reason) = degraded_reason {
             capture_progress.insert("degradedReason".to_string(), json!(reason));
         }
-        let metadata_path = output.staged_path().unwrap_or_else(|| output.path.to_path_buf());
-        let mut out = read_png_metadata(&metadata_path, capture_progress)?;
+        let mut out = output.metadata(capture_progress)?;
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
         out.insert("mode".to_string(), json!("rust-win32"));
-        out.insert("path".to_string(), json!(output.path.display().to_string()));
         out.insert("pngSha256".into(), json!(png_sha256));
         out.insert("width".to_string(), json!(cap_w));
         out.insert("height".to_string(), json!(cap_h));
@@ -2028,8 +2150,125 @@ mod imp {
 
         include!("screenshot_win32_tests.rs");
 
-        fn stable_output(path: &Path) -> FileCaptureOutput<'_> {
-            FileCaptureOutput { path, region: None, target_matches: &|| Some(true), defer_commit: false, pending_path: RefCell::new(None) }
+        fn stable_output(path: &Path) -> CaptureOutput<'_> {
+            CaptureOutput { destination: CaptureDestination::File(path), region: None, target_matches: &|| Some(true), defer_commit: false, pending_path: RefCell::new(None) }
+        }
+
+        fn memory_output(
+            byte_budget: usize, region: Option<CaptureRegion>, target_matches: &dyn Fn() -> Option<bool>,
+        ) -> CaptureOutput<'_> {
+            CaptureOutput {
+                destination: CaptureDestination::Memory { png: RefCell::new(None), byte_budget },
+                region, target_matches, defer_commit: true, pending_path: RefCell::new(None),
+            }
+        }
+
+        #[test]
+        fn memory_png_crops_and_delivers_matching_metadata_without_file_staging() {
+            let output = memory_output(1024, Some(CaptureRegion { left: 1, top: 0, width: 1, height: 2 }), &|| Some(true));
+            let mut rgba = vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
+            let mut progress = JsonObject::new();
+            let frame = output.write_frame(normalize_capture_bounds(-5, 7, -3, 9), false, &mut rgba, &mut progress).unwrap();
+            assert_eq!((frame.bounds.left, frame.bounds.top, frame.bounds.width, frame.bounds.height), (-4, 7, 1, 2));
+            assert!(!frame.all_black);
+            let mut receipt = output.metadata(progress).unwrap();
+            receipt.insert("pngSha256".into(), json!(frame.sha256));
+            assert!(output.staged_path().is_none());
+            let (result, state) = check_file_sample(Ok(receipt), Some(false), &output);
+            assert_eq!(state, Some(false));
+            let (result, bytes) = take_output_bytes(result, &output);
+            let receipt = result.unwrap();
+            let bytes = bytes.unwrap();
+            assert_eq!(receipt["bytes"], bytes.len());
+            assert_eq!(receipt["pngSha256"], format!("{:x}", Sha256::digest(&bytes)));
+            assert_eq!(receipt["fileSaved"], false);
+            assert_eq!(receipt["saveFileRequested"], false);
+            assert_eq!(receipt["pngSource"], "memory");
+            assert!(!receipt.contains_key("path"));
+            assert!(output.staged_path().is_none());
+            let decoded = crate::providers::vision::decode_png_bytes_with_budget(&bytes, 1024).unwrap();
+            assert_eq!((decoded.width, decoded.height), (1, 2));
+            assert_eq!(decoded.rgba, vec![4, 5, 6, 255, 10, 11, 12, 255]);
+        }
+
+        #[test]
+        fn memory_png_enforces_encoded_budget_at_exact_boundary() {
+            let mut encoded = Vec::new();
+            let expected_digest = write_rgba_png_to_writer(&mut encoded, 2, 2, &[255; 16]).unwrap();
+            let output = memory_output(encoded.len(), None, &|| Some(true));
+            assert_eq!(output.write(2, 2, &[255; 16]).unwrap(), expected_digest);
+            let (result, bytes) = take_output_bytes(Ok(output.metadata(JsonObject::new()).unwrap()), &output);
+            assert!(result.is_ok());
+            assert_eq!(bytes.unwrap(), encoded);
+
+            let output = memory_output(encoded.len() - 1, None, &|| Some(true));
+            let error = output.write(2, 2, &[255; 16]).unwrap_err();
+            assert_eq!(error.code, "budget_exceeded");
+            assert_eq!(error.payload["degradedReason"], "inline_png_budget_exceeded");
+            assert_eq!(error.payload["captureStage"], "output_encode");
+            let (result, bytes) = take_output_bytes(Err(error), &output);
+            assert!(result.is_err());
+            assert!(bytes.is_none());
+            assert!(output.staged_path().is_none());
+        }
+
+        #[test]
+        fn bounded_png_buffer_rejects_overflow_before_storing_bytes() {
+            let mut buffer = BoundedPngBuffer { bytes: Vec::new(), limit: 4, exceeded: false };
+            buffer.write_all(&[1, 2]).unwrap();
+            buffer.write_all(&[3, 4]).unwrap();
+            assert!(!buffer.exceeded);
+            assert!(buffer.write_all(&[5]).is_err());
+            assert!(buffer.exceeded);
+            assert_eq!(buffer.bytes, vec![1, 2, 3, 4]);
+        }
+
+        #[test]
+        fn memory_png_discards_output_after_final_identity_or_state_refusal() {
+            use std::cell::Cell;
+
+            for (final_identity, minimized) in [(Some(false), Some(false)), (None, Some(false)), (Some(true), None)] {
+                let matched = Cell::new(Some(true));
+                let matches = || matched.get();
+                let output = memory_output(1024, None, &matches);
+                let digest = output.write(2, 2, &[255; 16]).unwrap();
+                let mut receipt = output.metadata(JsonObject::new()).unwrap();
+                receipt.insert("pngSha256".into(), json!(digest));
+                matched.set(final_identity);
+                let (result, state) = check_file_sample(Ok(receipt), minimized, &output);
+                assert_eq!(state, None);
+                let (result, bytes) = take_output_bytes(result, &output);
+                let error = result.unwrap_err();
+                assert_eq!(error.payload["visualTargetIdentityPhase"], "after_capture");
+                assert_eq!(error.payload["captureOutputDelivered"], false);
+                assert_eq!(error.payload["fileSaved"], false);
+                assert_eq!(error.payload["pngSource"], "memory");
+                assert!(!error.payload.contains_key("pngSha256"));
+                assert!(!error.payload.contains_key("path"));
+                assert!(bytes.is_none());
+                assert!(output.metadata(JsonObject::new()).is_err());
+                assert!(output.staged_path().is_none());
+            }
+        }
+
+        #[test]
+        fn memory_png_placeholder_and_encoding_failure_do_not_leave_pending_output() {
+            let output = memory_output(1024, None, &|| Some(true));
+            let mut progress = JsonObject::new();
+            mark_capture_not_attempted(&mut progress);
+            write_placeholder_png(&output, &mut progress, "minimized_no_frame").unwrap();
+            record_png_output(&mut progress, 200, 100);
+            assert_eq!(progress["pngPlaceholder"], true);
+            assert_eq!(progress["pngDimensions"], json!({"width": 1, "height": 1}));
+            let (_, bytes) = take_output_bytes(Ok(output.metadata(progress).unwrap()), &output);
+            let decoded = crate::providers::vision::decode_png_bytes_with_budget(&bytes.unwrap(), 1024).unwrap();
+            assert_eq!((decoded.width, decoded.height), (1, 1));
+            assert_eq!(decoded.rgba, vec![0; 4]);
+
+            output.write(2, 2, &[255; 16]).unwrap();
+            assert!(output.write(2, 2, &[255; 4]).is_err());
+            assert!(output.metadata(JsonObject::new()).is_err());
+            assert!(output.staged_path().is_none());
         }
 
         // The observer runs only after real capture and its metadata have completed.
@@ -2541,7 +2780,20 @@ pub use imp::{
 #[cfg(windows)]
 pub(crate) use imp::{VisualCapture, VisualWait, capture_bound_frame, capture_checked_frame, capture_interaction_frame, fallback_identity_error, worker_identity_error};
 #[cfg(windows)]
-pub(crate) use imp::{attach_print_window_source_dimensions, screenshot_capture_with_region, serve_print_window_worker};
+pub(crate) use imp::{attach_print_window_source_dimensions, screenshot_capture_in_memory_with_region, screenshot_capture_with_region, serve_print_window_worker};
+
+#[cfg(not(windows))]
+pub(crate) fn screenshot_capture_in_memory_with_region(
+    _window_handle_hash: &str, _options: CaptureOptions, _region: Option<CaptureRegion>,
+) -> Result<(crate::types::JsonObject, Vec<u8>), crate::providers::ProviderError> {
+    let mut error = crate::providers::ProviderError::unavailable(
+        "Win32 screenshot provider is only available on Windows.",
+    );
+    error.payload.insert("fileSaved".into(), serde_json::json!(false));
+    error.payload.insert("saveFileRequested".into(), serde_json::json!(false));
+    error.payload.insert("pngSource".into(), serde_json::json!("memory"));
+    Err(error)
+}
 
 #[cfg(not(windows))]
 pub(crate) fn screenshot_capture_with_region(

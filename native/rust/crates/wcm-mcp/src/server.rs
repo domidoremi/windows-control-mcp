@@ -414,6 +414,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn screenshot_memory_image_keeps_path_absent_in_every_response_level() {
+        for level in ["summary", "standard", "debug"] {
+            let raw = json!({"ok":true,"data":{"pngBase64":"YQ==","fileSaved":false,
+                "pngSource":"memory","pngReadCompleted":false,"pngInlinePrepared":true}})
+                .as_object().unwrap().clone();
+            let response = Server::tool_response(json!(1), raw,
+                &json!({"evidenceLevel":level,"includeImage":true,"saveFile":false}), true);
+            let result = &response["result"];
+            assert_eq!(result["content"][1]["type"], "image");
+            assert_eq!(result["content"][1]["data"], "YQ==");
+            assert_eq!(result["structuredContent"]["summary"]["fileSaved"], false);
+            assert_eq!(result["structuredContent"]["summary"]["pngSource"], "memory");
+            let metadata = serde_json::to_string(&result["structuredContent"]).unwrap();
+            assert!(!metadata.contains("YQ=="));
+            assert!(!metadata.contains("path"));
+        }
+    }
+
+    #[test]
     fn screenshot_image_moves_pixels_once_and_keeps_text_equal_to_metadata() {
         let encoded = "YQ==".repeat(1024);
         let fixture = || json!({"ok":true, "data":{
